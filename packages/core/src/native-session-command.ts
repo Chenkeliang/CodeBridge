@@ -1,4 +1,4 @@
-import type { SessionGoalObservation } from "./types.js";
+import type { AgentAvailableCommand, SessionGoalObservation } from "./types.js";
 
 export const SLASH_COMMAND_ALIASES: Readonly<Record<string, readonly string[]>> = {
   "/help": ["/h"],
@@ -50,6 +50,31 @@ export function canonicalSlashCommand(command: string): string {
 export const NATIVE_SESSION_COMMANDS = ["compact", "goal", "review", "review-branch", "review-commit"] as const;
 export type NativeSessionCommand = typeof NATIVE_SESSION_COMMANDS[number];
 
+export const COMMAND_DIAGNOSTIC_PAGE_SIZE = 10;
+
+export function isAdvertisedAgentCommandName(name: unknown): name is string {
+  return typeof name === "string" && name.length <= 128
+    && /^\$?[\p{L}\p{N}_-]+(?:[.:/][\p{L}\p{N}_-]+)*$/u.test(name);
+}
+
+export function readAdvertisedAgentCommands(value: unknown): AgentAvailableCommand[] {
+  if (!Array.isArray(value)) return [];
+  const byName = new Map<string, AgentAvailableCommand | null>();
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const command = entry as Record<string, unknown>;
+    if (!isAdvertisedAgentCommandName(command.name) || typeof command.description !== "string") continue;
+    const key = command.name.toLowerCase();
+    const hint = (command.input as { hint?: unknown } | undefined)?.hint;
+    byName.set(key, byName.has(key) ? null : {
+      name: command.name,
+      description: command.description.slice(0, 500),
+      ...(typeof hint === "string" ? { input: { hint: hint.slice(0, 240) } } : {}),
+    });
+  }
+  return [...byName.values()].filter((entry): entry is AgentAvailableCommand => entry !== null);
+}
+
 export const NATIVE_COMMAND_UNAVAILABLE = {
   unbound: "当前会话尚未绑定 Provider 会话",
   runner_unavailable: "Runner 暂不可达或尚未提供原生命令状态",
@@ -58,7 +83,7 @@ export const NATIVE_COMMAND_UNAVAILABLE = {
   adapter_changed: "当前适配器与已验证的制品不同",
   not_reported: "当前 Provider 会话尚未确认此命令",
   requires_admin: "当前群聊要求管理员执行此命令",
-  unverified_command: "Agent 已上报，执行合同尚未验证",
+  unverified_command: "Agent 已上报，CodeBridge 尚未验证执行",
 } as const;
 
 export type NativeCommandUnavailableReason = keyof typeof NATIVE_COMMAND_UNAVAILABLE;

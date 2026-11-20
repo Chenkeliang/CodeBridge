@@ -1,4 +1,4 @@
-import { NATIVE_COMMAND_UNAVAILABLE, parseNativeSessionCommand, SLASH_COMMAND_ALIASES } from "@codebridge/core/native-session-command";
+import { COMMAND_DIAGNOSTIC_PAGE_SIZE, NATIVE_COMMAND_UNAVAILABLE, parseNativeSessionCommand, SLASH_COMMAND_ALIASES } from "@codebridge/core/native-session-command";
 import { ComposerAttachments } from "@/components/composer-attachments";
 import { ComposerActions, ModelControls, PermissionControl } from "@/components/composer-controls";
 import { MarkdownComposer, type ComposerPickerKey, type ComposerTrigger } from "@/components/markdown-composer/markdown-composer";
@@ -26,6 +26,7 @@ import { useState } from "react";
 type ComposerProps = {
   attachments: MessageAttachmentInput[];
   commands: AgentCommand[];
+  commandCatalogState?: "loading" | "unavailable";
   contextOpen: boolean;
   workspaceListing: WorkspaceListing | null;
   workspaceLoading: boolean;
@@ -62,10 +63,12 @@ type ComposerProps = {
   running: boolean;
 };
 
-export function Composer({ attachments, commands, contextOpen, workspaceListing, workspaceLoading, disabled, draft, model, modelOption, effort, thoughtLevelOption, configOverrides, speedOption, permissionMode, permissionOption, sending, session, commandOpen, running, onAddFiles, onCommandOpen, onContext, onContextNavigate, onContextOpen, onDraft, onFiles, onModel, onEffort, onConfigOverride, onPermissionMode, onPickDirectory, onRemoveAttachment, onSubmit, onStop }: ComposerProps) {
+export function Composer({ attachments, commands, commandCatalogState, contextOpen, workspaceListing, workspaceLoading, disabled, draft, model, modelOption, effort, thoughtLevelOption, configOverrides, speedOption, permissionMode, permissionOption, sending, session, commandOpen, running, onAddFiles, onCommandOpen, onContext, onContextNavigate, onContextOpen, onDraft, onFiles, onModel, onEffort, onConfigOverride, onPermissionMode, onPickDirectory, onRemoveAttachment, onSubmit, onStop }: ComposerProps) {
   const trigger = composerTrigger(draft);
   const commandQuery = trigger?.kind === "command" ? trigger.query : "";
-  const visibleCommands = filterCommands(commands, commandQuery);
+  const matches = filterCommands(commands, commandQuery);
+  const visibleCommands = matches.filter((command) => command.status !== "discovered");
+  const diagnosticCommands = matches.filter((command) => command.status === "discovered");
   const contextQuery = trigger?.kind === "context" ? trigger.query.toLowerCase() : "";
   const visibleEntries = (workspaceListing?.entries ?? []).filter(
     (entry) => !contextQuery || `${entry.name} ${entry.path}`.toLowerCase().includes(contextQuery),
@@ -142,6 +145,7 @@ export function Composer({ attachments, commands, contextOpen, workspaceListing,
         return true;
       }
     }
+    if (commandOpen && !visibleCommands.length && diagnosticCommands.length && event.key === "Enter") return true;
     if (contextOpen && visibleEntries.length > 0) {
       if (event.key === "ArrowDown") {
         setContextIndex((index) => (index + 1) % visibleEntries.length);
@@ -254,9 +258,12 @@ export function Composer({ attachments, commands, contextOpen, workspaceListing,
       onPick={pickEntry}
       onSelect={setContextIndex}
     />}
-    {commandOpen && visibleCommands.length > 0 && <CommandPicker
+    {commandOpen && <CommandPicker
+      key={commandQuery}
       activeIndex={commandIndex}
       commands={visibleCommands}
+      diagnostics={diagnosticCommands}
+      catalogState={commandCatalogState}
       onPick={pickCommand}
       onSelect={setCommandIndex}
     />}
@@ -314,9 +321,11 @@ function ContextPicker({ activeIndex, entries, listing, loading, onNavigate, onP
   </div>;
 }
 
-function CommandPicker({ activeIndex, commands, onPick, onSelect }: {
+function CommandPicker({ activeIndex, commands, diagnostics, catalogState, onPick, onSelect }: {
   activeIndex: number;
   commands: AgentCommand[];
+  diagnostics: AgentCommand[];
+  catalogState?: ComposerProps["commandCatalogState"];
   onPick: (index: number) => void;
   onSelect: (index: number) => void;
 }) {
@@ -328,7 +337,6 @@ function CommandPicker({ activeIndex, commands, onPick, onSelect }: {
         index === activeIndex && "bg-surface-soft",
       )}
       key={command.name}
-      disabled={command.status === "discovered"}
       onClick={() => onPick(index)}
       onMouseEnter={() => onSelect(index)}
       ref={index === activeIndex ? (node) => node?.scrollIntoView?.({ block: "nearest" }) : undefined}
@@ -337,9 +345,34 @@ function CommandPicker({ activeIndex, commands, onPick, onSelect }: {
       <span className="font-mono text-xs">
         {[`/${command.name}`, ...(SLASH_COMMAND_ALIASES[`/${command.name}`] ?? [])].join(" · ")}
       </span>
-      <span className="truncate text-xs text-muted">{command.status === "discovered"
-        ? command.unavailableReason ? NATIVE_COMMAND_UNAVAILABLE[command.unavailableReason] : "Agent 已上报 · 待验证"
-        : command.description}</span>
+      <span className="truncate text-xs text-muted">{command.description}</span>
     </button>)}
+    {catalogState
+      ? <p className="px-3 py-2 text-xs text-muted" role="status">{catalogState === "loading" ? "正在读取 Agent 命令目录…" : "Agent 命令目录暂不可用，重新打开可重试。"}</p>
+      : !commands.length && <p className="px-3 py-2 text-xs text-muted">没有匹配的可用命令</p>}
+    {!!diagnostics.length && <CommandDiagnostics commands={diagnostics} />}
   </div>;
+}
+
+function CommandDiagnostics({ commands }: { commands: AgentCommand[] }) {
+  const [page, setPage] = useState(1);
+  const pageCount = Math.ceil(commands.length / COMMAND_DIAGNOSTIC_PAGE_SIZE);
+  const displayedPage = Math.min(page, pageCount);
+  const start = (displayedPage - 1) * COMMAND_DIAGNOSTIC_PAGE_SIZE;
+  return <details className="border-t border-line px-3 py-2 text-xs text-muted">
+    <summary className="cursor-pointer">待验证命令（{commands.length}）</summary>
+    <ul className="mt-2 grid gap-2">
+      {commands.slice(start, start + COMMAND_DIAGNOSTIC_PAGE_SIZE).map((command) =>
+        <li key={command.name} className="grid gap-0.5">
+          <span className="break-all font-mono">/{command.name}</span>
+          <span>{NATIVE_COMMAND_UNAVAILABLE[command.unavailableReason ?? "unverified_command"]}</span>
+        </li>,
+      )}
+    </ul>
+    {pageCount > 1 && <div className="mt-2 flex items-center justify-between gap-2">
+      <button disabled={displayedPage === 1} onClick={() => setPage(displayedPage - 1)} type="button" className="py-1 disabled:opacity-40">上一页</button>
+      <span aria-live="polite">{displayedPage} / {pageCount}</span>
+      <button disabled={displayedPage === pageCount} onClick={() => setPage(displayedPage + 1)} type="button" className="py-1 disabled:opacity-40">下一页</button>
+    </div>}
+  </details>;
 }

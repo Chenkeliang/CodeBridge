@@ -1,6 +1,6 @@
 import { AgentRegistry, cloneSetupManifest, projectAgentStatus, projectSetupState } from "@codebridge/agent-registry";
 import type { ChannelSlot, ConfigStore, SessionCompactionResult, SessionObservationKind } from "@codebridge/core";
-import { isNativeSessionCommand, type NativeCommandUnavailableReason, type NativeSessionCommand } from "@codebridge/core/native-session-command";
+import { isNativeSessionCommand, readAdvertisedAgentCommands, type NativeCommandUnavailableReason, type NativeSessionCommand } from "@codebridge/core/native-session-command";
 import { canonicalWorkspaceKey, isSupportedAgentId } from "@codebridge/core";
 import type { ApprovalService, CapabilityRegistry } from "@codebridge/policy";
 import type { ProjectDiscovery } from "@codebridge/project-catalog";
@@ -604,8 +604,6 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
   app.get("/v1/sessions/:session_id/commands", async (c) => {
     const session = options.catalog.getSession(c.req.param("session_id"));
     if (!session) return c.json({ error: "session_not_found" }, 404);
-    const reported = options.workItems.listSessionCommands(session.id);
-    const discovered = discoveredAgentCommands(reported);
     const readiness: { commands: NativeSessionCommand[]; reason?: NativeCommandUnavailableReason } = session.providerSessionId
       ? await options.runner?.nativeSessionCommandStatus?.(session.agentId).catch(() => ({ commands: [], reason: "runner_unavailable" as const }))
         ?? { commands: [], reason: "runner_unavailable" }
@@ -615,6 +613,10 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     const scoped = session.providerSessionId && options.workItems.getProviderObservation(session.id, session.providerSessionId, "available_commands_update");
     const snapshot = scoped ? (scoped.payload as { availableCommands?: unknown } | null)?.availableCommands : null;
     const names = Array.isArray(snapshot) ? snapshot.map((entry: { name?: unknown } | null) => entry?.name) : [];
+    const reported = session.providerSessionId
+      ? readAdvertisedAgentCommands(snapshot)
+      : options.workItems.listSessionCommands(session.id);
+    const discovered = discoveredAgentCommands(reported);
     const available = supported.filter((name) => (pi && name === "compact")
       || (reported.some((entry) => entry.name === name) && names.filter((observed) => observed === name).length === 1));
     return c.json({ commands: [

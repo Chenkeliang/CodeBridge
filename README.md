@@ -139,7 +139,9 @@ This reference describes the current source checkout. Installed builds provide t
 
 Use `/h full` for all aliases or `/cmd <keyword>` to search the current command catalog. Short forms use the same arguments as full names, such as `/st <instruction>` or `/rvb <branch>`.
 
-Send `/commands` (`/cmd`) to see the catalog for the current chat or topic. Add a keyword to filter it. `/menu` (`/mn`) and `/help` (`/h`) show shortcuts for mobile, and `/help full` opens the grouped reference.
+Send `/commands` (`/cmd`) to see available commands for the current chat or topic. Add a keyword to filter it. Users with directory access can run `/cmd --all` to inspect unverified commands and their reasons, ten entries at a time. Use `/cmd --all review` to filter diagnostics or `/cmd --all --page 2` to turn the page.
+
+`/menu` (`/mn`) and `/help` (`/h`) show shortcuts for mobile, and `/help full` opens the grouped reference.
 
 | Command | Use |
 | --- | --- |
@@ -181,7 +183,7 @@ The table covers commands shared by Feishu, Telegram, and the Web Workbench, plu
 
 Context, usage, and goal queries use observations already recorded for the bound provider session. Pi reports an estimate of context usage and cumulative session statistics. A session with no matching report shows that data is unavailable.
 
-The dynamic catalog combines the current provider session’s advertised commands with the Runner’s verified capabilities. Commands marked **Available** can be invoked. Reported entries that cannot run show the reason when available, such as missing release evidence, adapter drift, or group permissions. Native commands require an already-bound provider session. Group execution requires an administrator configured in `access.admins` for Feishu or `telegram.admins` for Telegram.
+The dynamic catalog combines the current provider session’s advertised commands with the Runner’s verified capabilities. In the Web Workbench, enter `/` to show available commands and expand the unverified commands section for reasons and pagination. Native commands require an already-bound provider session. Group execution requires an administrator configured in `access.admins` for Feishu or `telegram.admins` for Telegram.
 
 Managed deployments of these native commands require command protocol 2 evidence from the independent host deployer. Retrying with the same request ID reads the existing receipt, including after a restart. Sending a new command creates a new request. Use the receipt tools above to check an earlier command. Cancellation stays pending until the adapter confirms the outcome.
 

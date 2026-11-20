@@ -1,5 +1,5 @@
 import type { AgentAvailableCommand } from "@codebridge/core";
-import { canonicalSlashCommand, isNativeSessionCommand, NATIVE_COMMAND_UNAVAILABLE, SLASH_COMMAND_ALIASES } from "@codebridge/core/native-session-command";
+import { canonicalSlashCommand, COMMAND_DIAGNOSTIC_PAGE_SIZE, isAdvertisedAgentCommandName, isNativeSessionCommand, NATIVE_COMMAND_UNAVAILABLE, SLASH_COMMAND_ALIASES } from "@codebridge/core/native-session-command";
 
 export interface CommandHelpItem {
   command: string;
@@ -19,7 +19,7 @@ const COMMAND_HELP_GROUPS: CommandHelpGroup[] = [
     items: [
       { command: "/help [full]", summary: "查看快捷菜单或全部命令" },
       { command: "/menu", summary: "查看手机快捷菜单" },
-      { command: "/commands [关键词]", summary: "查看当前会话的命令目录" },
+      { command: "/commands [关键词]", summary: "查看可用命令；用 --all 查看 Agent 诊断" },
       { command: "/context", summary: "查看当前会话最近上报的上下文占用" },
       { command: "/usage", summary: "查看当前会话最近上报的用量和费用" },
       { command: "/goal", summary: "查看当前会话最近上报的目标状态" },
@@ -107,7 +107,14 @@ const bridgeCommandNames = new Set([
 ]);
 
 export function discoveredAgentCommands(commands: readonly AgentAvailableCommand[]) {
-  return commands.filter(({ name }) => !bridgeCommandNames.has(`/${name.toLowerCase()}`))
+  const seen = new Set<string>();
+  return commands.filter(({ name }) => {
+    if (!isAdvertisedAgentCommandName(name)) return false;
+    const key = `/${name.toLowerCase()}`;
+    if (bridgeCommandNames.has(key) || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  })
     .map((command) => ({ ...command, source: "agent" as const, status: "discovered" as const }));
 }
 
@@ -117,7 +124,24 @@ export function formatCommandCatalog(
   groupLimited: boolean,
   format: CommandHelpFormat,
 ): string {
-  const keyword = query.toLowerCase();
+  const parts = query.trim().split(/\s+/).filter(Boolean);
+  const diagnostics = parts[0] === "--all";
+  if (diagnostics && groupLimited) return "当前入口无权查看 Agent 命令诊断。";
+  if (diagnostics) parts.shift();
+  const pageOption = parts.indexOf("--page");
+  let page = 1;
+  if (pageOption >= 0) {
+    const value = parts[pageOption + 1] ?? "";
+    page = Number(value);
+    if (!diagnostics || pageOption !== parts.length - 2 || !/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(page)) {
+      return "用法 · /cmd [关键词] 或 /cmd --all [关键词] [--page 正整数]";
+    }
+    parts.splice(pageOption);
+  }
+  if (parts.some((part) => part === "--all" || part.startsWith("--page="))) {
+    return "用法 · /cmd [关键词] 或 /cmd --all [关键词] [--page 正整数]";
+  }
+  const keyword = parts.join(" ").toLowerCase();
   const commandMatch = (command: string, summary = "") => {
     const name = command.split(" ", 1)[0]!;
     const aliases = SLASH_COMMAND_ALIASES[name] ?? [];
@@ -127,10 +151,25 @@ export function formatCommandCatalog(
     (!groupLimited || isPublicGroupCommand(command.split(" ", 1)[0]!))
     && commandMatch(command, summary)
   ));
-  const available = observed.filter(({ name, status }) => status === "available" && isNativeSessionCommand(name)
+  const available = (groupLimited ? [] : observed).filter(({ name, status }) => status === "available" && isNativeSessionCommand(name)
     && commandMatch(`/${name}`));
-  const discovered = discoveredAgentCommands(observed.filter((entry) => entry.status !== "available"))
-    .filter(({ name }) => commandMatch(`/${name}`));
+  const discovered = groupLimited ? [] : discoveredAgentCommands(observed.filter((entry) => entry.status !== "available"));
+  if (diagnostics) {
+    const matches = discovered.filter(({ name }) => commandMatch(`/${name}`));
+    if (!matches.length) return "没有匹配的待验证命令。";
+    const pageCount = Math.ceil(matches.length / COMMAND_DIAGNOSTIC_PAGE_SIZE);
+    if (page > pageCount) return `待验证命令共 ${pageCount} 页，请使用有效页码。`;
+    const start = (page - 1) * COMMAND_DIAGNOSTIC_PAGE_SIZE;
+    const lines = [
+      heading(`Agent 命令诊断 · 第 ${page}/${pageCount} 页 · 共 ${matches.length} 项`, format),
+      ...matches.slice(start, start + COMMAND_DIAGNOSTIC_PAGE_SIZE).map(({ name, unavailableReason }) =>
+        commandLine({ command: `/${name}`, summary: NATIVE_COMMAND_UNAVAILABLE[unavailableReason ?? "unverified_command"] }, format)),
+    ];
+    if (page < pageCount) lines.push(keyword
+      ? `保留当前关键词，附加 --page ${page + 1} 查看下一页。`
+      : `/cmd --all --page ${page + 1} 查看下一页。`);
+    return lines.join("\n");
+  }
   const lines = builtin.length
     ? [heading("CodeBridge 命令", format), ...builtin.map((item) => commandLine(item, format))]
     : [];
@@ -138,13 +177,14 @@ export function formatCommandCatalog(
     lines.push(heading("当前会话可执行的原生命令", format), ...available.map(({ name }) =>
       commandLine({ command: `/${name}${name === "goal" ? " <操作>" : ""}`, summary: "" }, format)));
   }
+  if (!lines.length) lines.push("没有匹配的可用命令。");
   if (discovered.length) {
-    lines.push(heading("Agent 已上报 · 待验证", format), ...discovered.map(({ name, unavailableReason }) => {
-      return commandLine({ command: `/${name}`, summary: unavailableReason
-        ? NATIVE_COMMAND_UNAVAILABLE[unavailableReason] : "" }, format);
-    }));
+    const matches = keyword ? discovered.filter(({ name }) => commandMatch(`/${name}`)) : discovered;
+    if (matches.length) lines.push(keyword
+      ? `${matches.length} 项待验证结果。用 /cmd --all 加相同关键词查看诊断。`
+      : `${matches.length} 项待验证命令。用 /cmd --all 查看诊断。`);
   }
-  return lines.join("\n") || "没有匹配的命令。";
+  return lines.join("\n");
 }
 
 const COMPACT_COMMANDS: CommandHelpItem[] = [

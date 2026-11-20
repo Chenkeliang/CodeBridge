@@ -63,6 +63,13 @@ import {
   useState,
 } from "react";
 
+const WORKBENCH_READ_COMMANDS: AgentCommand[] = [
+  { name: "context", description: "查看上下文占用" },
+  { name: "usage", description: "查看会话累计用量" },
+  { name: "goal", description: "查看当前会话目标" },
+  { name: "review-result", description: "查看审查报告" },
+];
+
 export function Workbench() {
   const [theme, setTheme] = useState<Theme>(() => readTheme());
   const [area, setArea] = useState<PanelArea>("agents");
@@ -121,9 +128,15 @@ export function Workbench() {
   }), []);
   const sessionView = useSessionView(selectedSessionId);
   const observedCommands = sessionView?.snapshot.commands;
-  const [liveCommands, setLiveCommands] = useState<{ sessionId: string; observed?: AgentCommand[]; commands: AgentCommand[] } | null>(null);
-  const commands = commandOpen && liveCommands?.sessionId === selectedSessionId && liveCommands.observed === observedCommands
-    ? liveCommands.commands : observedCommands ?? [];
+  const [liveCommands, setLiveCommands] = useState<{ sessionId: string; observed?: AgentCommand[]; commands: AgentCommand[]; failed?: boolean } | null>(null);
+  const activeCatalog = liveCommands?.sessionId === selectedSessionId && liveCommands.observed === observedCommands
+    ? liveCommands : null;
+  const agentCommands = activeCatalog?.commands ?? [];
+  const commandCatalogState = !selectedSessionId ? undefined
+    : !activeCatalog ? "loading" : activeCatalog.failed ? "unavailable" : undefined;
+  const commands = selectedSessionId
+    ? [...WORKBENCH_READ_COMMANDS.filter(({ name }) => !agentCommands.some((entry) => entry.name === name && entry.status === "available")), ...agentCommands]
+    : agentCommands;
   useEffect(() => {
     if (!commandOpen || !selectedSessionId) return;
     const sessionId = selectedSessionId;
@@ -131,7 +144,7 @@ export function Workbench() {
     void api.commands(sessionId).then((list) => {
       if (active) setLiveCommands({ sessionId, observed: observedCommands, commands: list });
     }).catch(() => {
-      if (active) setLiveCommands(null);
+      if (active) setLiveCommands({ sessionId, observed: observedCommands, commands: [], failed: true });
     });
     return () => { active = false; };
   }, [commandOpen, selectedSessionId, observedCommands]);
@@ -1145,6 +1158,7 @@ export function Workbench() {
                 key={nativeComposerEpoch}
                 attachments={attachments}
                 commands={commands}
+                commandCatalogState={commandCatalogState}
                 contextOpen={contextOpen}
                 workspaceListing={null}
                 workspaceLoading={false}
@@ -1225,6 +1239,7 @@ export function Workbench() {
                   key={nativeComposerEpoch}
                   attachments={attachments}
                   commands={commands}
+                  commandCatalogState={commandCatalogState}
                   contextOpen={contextOpen}
                   workspaceListing={workspaceListing}
                   workspaceLoading={workspaceLoading}

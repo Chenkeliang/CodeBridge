@@ -1,3 +1,4 @@
+import { readAdvertisedAgentCommands } from "@codebridge/core/native-session-command";
 import type { DatabaseSync } from "node:sqlite";
 import type { DomainEvent } from "./index.js";
 
@@ -295,9 +296,7 @@ function projectCommands(
   sequence: number,
   event: Record<string, unknown>,
 ): void {
-  const commands = Array.isArray(event.availableCommands)
-    ? event.availableCommands
-    : [];
+  const commands = readAdvertisedAgentCommands(event.availableCommands);
   database
     .prepare("DELETE FROM session_commands WHERE session_id = ?")
     .run(sessionId);
@@ -306,33 +305,12 @@ function projectCommands(
       session_id, name, description, input_json, source_sequence
     ) VALUES (?, ?, ?, ?, ?)`,
   );
-  const byName = new Map<string, { name: string; description: string; hint?: string } | null>();
-  for (const value of commands) {
-    if (!value || typeof value !== "object") continue;
-    const command = value as Record<string, unknown>;
-    if (
-      typeof command.name !== "string"
-      || command.name.length > 128
-      || !/^[a-z\d_-]+(?:[:/][a-z\d_-]+)*$/i.test(command.name)
-      || typeof command.description !== "string"
-    ) {
-      continue;
-    }
-    const key = command.name.toLowerCase();
-    const hint = (command.input as { hint?: unknown } | undefined)?.hint;
-    byName.set(key, byName.has(key) ? null : {
-      name: command.name,
-      description: command.description.slice(0, 500),
-      ...(typeof hint === "string" ? { hint: hint.slice(0, 240) } : {}),
-    });
-  }
-  for (const command of byName.values()) {
-    if (!command) continue;
+  for (const command of commands) {
     insert.run(
       sessionId,
       command.name,
       command.description,
-      command.hint === undefined ? null : JSON.stringify({ hint: command.hint }),
+      command.input ? JSON.stringify(command.input) : null,
       sequence,
     );
   }
