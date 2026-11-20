@@ -19,9 +19,15 @@ const dataDir = fs.realpathSync(option("--data-dir", path.join(os.homedir(), ".c
 const rootDir = path.join(dataDir, "deployer");
 const configPath = path.join(rootDir, "config.json");
 const previous = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : {};
-const ownerOpenId = option("--owner", previous.ownerOpenId);
-if (!/^ou_[a-zA-Z0-9]+$/.test(ownerOpenId ?? "")) throw new Error("Supply the verified Feishu owner open_id using --owner");
+const ownerOpenId = option("--owner", previous.ownerOpenId ?? undefined);
+if (ownerOpenId !== undefined && !/^ou_[a-zA-Z0-9]+$/.test(ownerOpenId)) throw new Error("Supply a verified Feishu owner open_id with --owner");
 if (process.platform !== "darwin") throw new Error("The deployer must be installed on the macOS host");
+const localSocket = path.join(rootDir, "local.sock");
+if (Buffer.byteLength(localSocket) >= 104) throw new Error("Data directory path is too long for the macOS release socket");
+const existingSocket = fs.lstatSync(localSocket, { throwIfNoEntry: false });
+if (existingSocket && (!existingSocket.isSocket() || existingSocket.uid !== process.getuid())) {
+  throw new Error("An unexpected file occupies the local release socket path");
+}
 const nodePath = fs.realpathSync(option("--node", process.execPath));
 const pythonPath = option("--python", execFileSync("/usr/bin/which", ["python3"], {encoding: "utf8"}).trim());
 const gitPath = option("--git", execFileSync("/usr/bin/which", ["git"], {encoding: "utf8"}).trim());
@@ -49,17 +55,18 @@ const controllerSource = path.join(sourceRepo, "scripts/host-deployer.py");
 fs.accessSync(controllerSource, fs.constants.R_OK);
 const settings = {
   ...previous, rootDir, dataDir, sourceRepo, ownerOpenId, nodePath, pythonPath, pnpmPath, gitPath,
+  localEnabled: true,
   token: secretRef("deployer.token", controllerToken, previous.token),
   installedControllerHash: createHash("sha256").update(fs.readFileSync(controllerSource)).digest("hex"),
   installerHash: createHash("sha256").update(fs.readFileSync(fileURLToPath(import.meta.url))).digest("hex"),
   bridgePlist, runnerPlist, bridgeLabel: "com.codebridge.bridge", runnerLabel: "com.codebridge.runner",
   apiPort: config.bridge?.apiPort ?? 19790,
   runnerToken: deployerSecret("runner.token", config.runner.token), runnerUrl: config.runner.url,
-  feishu: {appId: config.feishu.appId, appSecret: deployerSecret("feishu.appSecret", config.feishu.appSecret), domain: config.feishu.domain},
+  feishu: ownerOpenId ? {appId: config.feishu.appId, appSecret: deployerSecret("feishu.appSecret", config.feishu.appSecret), domain: config.feishu.domain} : undefined,
   readinessTimeoutSec: 90, drainTimeoutSec: 300, stabilitySec: 10, ackGraceSec: 3,
 };
 if (!args.includes("--install")) {
-  console.log(JSON.stringify({mode: "preview", sourceRepo, dataDir, rootDir, ownerOpenId, nodePath, pythonPath, pnpmPath, gitPath,
+  console.log(JSON.stringify({mode: "preview", sourceRepo, dataDir, rootDir, ownerOpenId, localSocket, nodePath, pythonPath, pnpmPath, gitPath,
     message: "Use --install to install the independent host service; no files changed."}, null, 2));
   process.exit(0);
 }
@@ -119,7 +126,7 @@ for (let i = 0; i < 30; i++) {
     const r = await fetch("http://127.0.0.1:19791/health", {
       headers: {authorization: `Bearer ${controllerToken}`}, signal: AbortSignal.timeout(1000),
     });
-    if (r.ok && (await r.json()).ok) { ready = true; break; }
+    if (r.ok && (await r.json()).ok && fs.existsSync(localSocket) && fs.lstatSync(localSocket).isSocket()) { ready = true; break; }
   } catch {}
   await new Promise((resolve) => setTimeout(resolve, 500));
 }

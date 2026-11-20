@@ -2,6 +2,7 @@
 """Independent localhost deployment supervisor. Run with --config /absolute/config.json."""
 import argparse
 import contextlib
+import ctypes
 import datetime
 import fcntl
 import hashlib
@@ -13,7 +14,9 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import socketserver
 import sqlite3
+import stat
 import subprocess
 import tarfile
 import threading
@@ -27,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MESSAGES = {
     "preparing": "正在准备发布，完成后通知你。", "prepared": "发布准备完成，可以发布了。",
     "draining": "正在等待当前任务和消息交付完成，然后切换版本。", "switching": "正在切换版本。",
-    "verifying": "正在验证新版本和飞书连接。", "published": "发布成功，服务已通过检查。",
+    "verifying": "正在验证新版本和已配置的通道。", "published": "发布成功，服务已通过检查。",
     "rolling_back": "正在恢复上一个版本。", "rolled_back": "已恢复上一个版本，服务检查通过。",
     "recovery_failed": "恢复失败，仍处于维护状态，需要人工处理。", "cancelled": "发布已取消。",
     "failed": "发布未完成，请查看失败原因。", "none": "这个会话还没有发布记录。",
@@ -104,9 +107,11 @@ class Deployer:
     def __init__(self, config, adapter=None, recover=True):
         self.c = config
         self.a = adapter or Adapter()
-        for key in ("token", "ownerOpenId", "sourceRepo", "dataDir", "bridgePlist", "nodePath", "pnpmPath"):
+        for key in ("token", "sourceRepo", "dataDir", "bridgePlist", "nodePath", "pnpmPath"):
             if not config.get(key):
                 raise DeployError("missing config field: " + key)
+        if not config.get("ownerOpenId") and config.get("localEnabled") is not True:
+            raise DeployError("configure a deployment operator")
         self.root = Path(config.get("rootDir", str(Path(config["dataDir"]).expanduser() / "deployer"))).expanduser().resolve()
         self.source = Path(config["sourceRepo"]).expanduser().resolve()
         self.data = Path(config["dataDir"]).expanduser().resolve()
@@ -138,25 +143,74 @@ class Deployer:
             self.save()
 
     def command(self, request):
+        owner = self.c.get("ownerOpenId")
+        if not owner or request.get("actorId") != owner:
+            raise DeployError("only the configured owner may deploy")
+        if not all(isinstance(request.get(k), str) and request[k] for k in ("chatId", "messageId")):
+            raise DeployError("chatId and messageId are required")
+        identity = {key: request[key] for key in ("actorId", "chatId", "messageId")}
+        return self.dispatch_command(request, identity)
+
+    def local_command(self, request, peer_uid):
+        action = request.get("action")
+        if self.c.get("localEnabled") is not True:
+            raise DeployError("local deployment is not enabled")
+        if action == "status" and peer_uid in (0, os.getuid()):
+            with self.mutex:
+                release_id = request.get("releaseId")
+                if release_id is not None and not isinstance(release_id, str):
+                    raise DeployError("invalid release id")
+                latest = max((j for j in self.state["jobs"].values() if j.get("operationSource") == "local"),
+                             key=lambda j: j["requestedAt"], default=None)
+                current = self.state["jobs"].get(self.state["current"])
+                job = self.state["jobs"].get(release_id) if release_id else latest or current
+                if release_id and job is None:
+                    raise DeployError("release not found")
+                return {"state": job["state"] if job else "none",
+                        "releaseId": job["id"] if job else None, "commit": job.get("commit") if job else None,
+                        "stage": job.get("stage") if job else None, "error": job.get("error") if job else None,
+                        "currentReleaseId": self.state["current"], "currentCommit": current.get("commit") if current else None}
+        if peer_uid != 0:
+            raise PermissionError("local release changes require macOS administrator authorization")
+        if action not in ("prepare", "cancel", "rollback"):
+            raise DeployError("unknown local deployment action")
+        request_id = request.get("requestId")
+        if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+            raise DeployError("local request id is required")
+        if action == "prepare":
+            ref = request.get("ref")
+            if not isinstance(ref, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", ref):
+                raise DeployError("local publish requires an exact commit hash")
+            request = {"action": "prepare", "ref": ref, "publishAfterPrepare": True}
+        if action == "rollback" and request.get("releaseId"):
+            raise DeployError("local rollback targets the current release")
+        return self.dispatch_command(request, {"actorId": "local:root", "requestId": request_id, "peerUid": peer_uid})
+
+    def dispatch_command(self, request, identity):
         with self.mutex:
-            if request.get("actorId") != self.c["ownerOpenId"]:
-                raise DeployError("only the configured owner may deploy")
-            if not all(isinstance(request.get(k), str) and request[k] for k in ("chatId", "messageId")):
-                raise DeployError("chatId and messageId are required")
-            key = ":".join((request["actorId"], request["messageId"], str(request.get("action", "")), str(request.get("releaseId", ""))))
-            if request.get("action") != "status" and key in self.state["messages"]:
-                return self.state["messages"][key]
+            local = "peerUid" in identity
             action = request.get("action")
             if action not in ("prepare", "publish", "status", "cancel", "rollback"):
                 raise DeployError("unknown deployment action")
-            job = None
             release_id = request.get("releaseId")
+            if release_id is not None and not isinstance(release_id, str):
+                raise DeployError("invalid release id")
+            key = ":".join((identity["actorId"], identity["requestId" if local else "messageId"], action, release_id or ""))
+            if action != "status" and key in self.state["messages"]:
+                return self.state["messages"][key]
+
+            def belongs(job):
+                if local:
+                    return job.get("operationSource") == "local"
+                return (job.get("operationSource") != "local" and job.get("actorId") == identity["actorId"]
+                        and job.get("chatId") == identity["chatId"])
+
+            job = None
             if release_id:
                 job = self.state["jobs"].get(release_id)
-                if not job or job["actorId"] != request["actorId"] or job["chatId"] != request["chatId"]:
+                if not job or not belongs(job):
                     raise DeployError("release not found in this conversation")
-            candidates = [j for j in self.state["jobs"].values()
-                          if j["actorId"] == request["actorId"] and j["chatId"] == request["chatId"]]
+            candidates = [j for j in self.state["jobs"].values() if belongs(j)]
             active = any(j["state"] in self.ACTIVE for j in self.state["jobs"].values())
             launch = None
             if action in ("prepare", "publish") and any(j["state"] == "recovery_failed" for j in self.state["jobs"].values()):
@@ -165,8 +219,7 @@ class Deployer:
                 if active:
                     raise DeployError("another release is active")
                 release_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
-                job = {"id": release_id, "actorId": request["actorId"], "chatId": request["chatId"],
-                       "messageId": request["messageId"], "requestedAt": time.time(), "state": "preparing",
+                job = {"id": release_id, **identity, "requestedAt": time.time(), "state": "preparing",
                        "ref": request.get("ref") or "HEAD", "publishAfterPrepare": bool(request.get("publishAfterPrepare"))}
                 self.state["jobs"][release_id] = job
                 launch = self.prepare
@@ -178,7 +231,7 @@ class Deployer:
                     raise DeployError("release cannot be cancelled after switching")
                 job["cancelRequested"] = True
                 if job["state"] == "prepared":
-                    self.change(job, "cancelled")
+                    job.update(state="cancelled", updatedAt=time.time())
             else:
                 if active:
                     raise DeployError("another release is active")
@@ -194,17 +247,29 @@ class Deployer:
                         raise DeployError("only the current release with a known previous version can roll back")
                     previous = plistlib.loads(Path(job["previousPlist"]).read_bytes())
                     self.require_task_features(previous.get("WorkingDirectory"))
-                job["messageId"] = request["messageId"]
+                if not local:
+                    job["messageId"] = identity["messageId"]
+                    job["operationSource"] = "feishu"
                 job["requestedAt"] = time.time()
                 job["manualRollback"] = action == "rollback"
                 job["cancelRequested"] = False
-                self.change(job, "draining")
+                job.update(state="draining", updatedAt=time.time())
                 launch = self.publish
+            if local:
+                job["operationSource"] = "local"
+                self.state.setdefault("localAudit", []).append({
+                    "at": time.time(), "peerUid": identity["peerUid"], "serviceUid": os.getuid(),
+                    "requestId": identity["requestId"],
+                    "action": "publish" if action == "prepare" else action,
+                    "releaseId": job["id"], "commit": job.get("commit") or job.get("ref"),
+                })
             result = {"message": MESSAGES.get(job["state"] if job else "none"),
                       "state": job["state"] if job else "none"}
             if job:
                 result["releaseId"] = job["id"]
-                if action == "cancel" and job.get("cancelRequested") and job["state"] != "cancelled":
+                if local and action == "prepare":
+                    result["message"] = "已受理本机发布，可用 status 查询进度。"
+                elif action == "cancel" and job.get("cancelRequested") and job["state"] != "cancelled":
                     result["message"] = "已收到取消请求，将在安全检查点停止，不会切换服务。"
                 elif job.get("error") and job["state"] in ("failed", "recovery_failed", "rolled_back"):
                     result["message"] += " 原因：" + job["error"]
@@ -384,7 +449,19 @@ class Deployer:
         base = "http://127.0.0.1:" + str(self.c.get("apiPort", 19790))
         token = self.secret(self.c["runnerToken"])
         result = self.a.http(base + "/deploy/readiness", token)
-        if result.get("ok") is not True or result.get("feishuConnected") is not True:
+        if self.c.get("localEnabled") is True:
+            if result.get("ok") is not True:
+                raise DeployError("Bridge not ready")
+            channels = self.a.http(base + "/v1/management/connections", token).get("channels")
+            if (not isinstance(channels, list) or not all(isinstance(item, dict)
+                    and item.get("channel") in ("feishu", "telegram") for item in channels)
+                    or {item.get("channel") for item in channels} != {"feishu", "telegram"} or len(channels) != 2
+                    or not all(isinstance(item.get("configured"), bool) for item in channels)):
+                raise DeployError("invalid channel readiness response")
+            for channel in channels:
+                if channel["configured"] and channel.get("connected") is not True:
+                    raise DeployError(channel["channel"] + " disconnected")
+        elif result.get("ok") is not True or result.get("feishuConnected") is not True:
             raise DeployError("Bridge not ready or Feishu disconnected")
         if release_id and (result.get("releaseId") != release_id or result.get("commit") != commit):
             raise DeployError("Bridge release identity mismatch")
@@ -696,6 +773,8 @@ class Deployer:
 
     def notify(self, job):
         with self.mutex:
+            if job.get("operationSource") == "local" or not job.get("messageId"):
+                return
             notification_id = str(uuid.uuid5(uuid.NAMESPACE_URL, job["id"] + ":" + job["state"]))
             if not any(n["id"] == notification_id for n in self.state["notifications"]):
                 self.state["notifications"].append({"id": notification_id, "messageId": job["messageId"],
@@ -740,8 +819,20 @@ def notification_loop(deployer, stop):
         stop.wait(10)
 
 
-def create_server(deployer, port=19791):
+def local_peer_uid(connection):
+    uid, gid = ctypes.c_uint32(), ctypes.c_uint32()
+    getpeereid = ctypes.CDLL(None, use_errno=True).getpeereid
+    if getpeereid(connection.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+        raise PermissionError("could not verify local peer identity")
+    return uid.value
+
+
+def create_server(deployer, port=19791, local_socket=None):
     class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(10)
+            super().setup()
+
         def log_message(self, *args):
             pass
 
@@ -760,11 +851,11 @@ def create_server(deployer, port=19791):
                 return False
 
         def do_GET(self):
-            allowed = self.authorized() and self.path == "/health"
+            allowed = local_socket is None and self.authorized() and self.path == "/health"
             self.reply(200 if allowed else 403, deployer.health_status() if allowed else {"ok": False})
 
         def do_POST(self):
-            if not self.authorized():
+            if local_socket is None and not self.authorized():
                 self.reply(403, {"message": "unauthorized", "state": "rejected"})
                 return
             try:
@@ -774,11 +865,39 @@ def create_server(deployer, port=19791):
                 request = json.loads(self.rfile.read(length))
                 if not isinstance(request, dict):
                     raise DeployError("invalid command")
-                self.reply(200, deployer.command(request))
+                result = (deployer.command(request) if local_socket is None
+                          else deployer.local_command(request, local_peer_uid(self.connection)))
+                self.reply(200, result)
+            except PermissionError as error:
+                self.reply(403, {"message": str(error), "state": "rejected"})
             except Exception as error:
                 self.reply(400, {"message": str(error) if isinstance(error, DeployError) else "invalid request", "state": "rejected"})
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    if local_socket is None:
+        return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+    class LocalServer(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    local_socket = Path(local_socket)
+    if local_socket.parent != deployer.root:
+        raise DeployError("local release socket must be in the private deployer directory")
+    try:
+        existing = local_socket.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISSOCK(existing.st_mode) or existing.st_uid != os.getuid():
+            raise DeployError("refusing to replace an unexpected local release socket entry")
+        local_socket.unlink()
+    server = LocalServer(str(local_socket), Handler)
+    try:
+        local_socket.chmod(0o600)
+        return server
+    except OSError:
+        server.server_close()
+        local_socket.unlink(missing_ok=True)
+        raise
 
 
 def main():
@@ -788,13 +907,21 @@ def main():
     deployer = Deployer(json.loads(Path(args.config).read_text()))
     server = create_server(deployer)
     stop = threading.Event()
-    notifier = threading.Thread(target=notification_loop, args=(deployer, stop), daemon=True)
-    notifier.start()
+    local_server = None
+    socket_path = deployer.root / "local.sock"
     try:
+        if deployer.c.get("localEnabled") is True:
+            local_server = create_server(deployer, local_socket=socket_path)
+            threading.Thread(target=local_server.serve_forever, daemon=True).start()
+        threading.Thread(target=notification_loop, args=(deployer, stop), daemon=True).start()
         server.serve_forever()
     finally:
         stop.set()
         server.server_close()
+        if local_server is not None:
+            local_server.shutdown()
+            local_server.server_close()
+            socket_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
