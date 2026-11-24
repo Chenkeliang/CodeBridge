@@ -967,7 +967,7 @@ describe("/thinking", () => {
     expect((continued as { text: string }).text).toContain("已恢复队列");
     expect(resumedSessions).toEqual(["sess_current"]);
     expect((status as { text: string }).text).toContain("**sessionId**: sess_current");
-    expect((stopped as { text: string }).text).toContain("已停止");
+    expect((stopped as { text: string }).text).toContain("已发送停止请求");
     expect((backend as { text: string }).text).toContain("已切换 backend: cursor");
     expect((approved as { text: string }).text).toContain("已允许");
     expect((denied as { text: string }).text).toContain("已拒绝");

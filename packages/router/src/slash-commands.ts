@@ -210,7 +210,7 @@ export async function handleSlashCommand(
         return {
           type: "reply",
           text: stopped
-            ? "已停止当前正在执行的 Agent 任务。"
+            ? "已发送停止请求，请等待任务状态更新。"
             : "当前没有正在运行的任务。",
         };
       }

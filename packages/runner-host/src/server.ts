@@ -910,9 +910,13 @@ export class RunnerHost {
       previous && !previous.completed ? previous : this.createRunLifecycle(request.runId);
     lifecycle.started = true;
     if (lifecycle.expiry) clearTimeout(lifecycle.expiry);
+    let doneEvent: Extract<AgentEvent, { type: "done" }> | undefined;
     try {
       if (lifecycle.cancelRequested) return;
-      yield* this.executeRunInner(request, lifecycle);
+      for await (const event of this.executeRunInner(request, lifecycle)) {
+        if (event.type === "done") doneEvent = event;
+        else yield event;
+      }
     } finally {
       lifecycle.completed = true;
       lifecycle.finish();
@@ -926,6 +930,9 @@ export class RunnerHost {
       }, 60_000);
       lifecycle.expiry.unref();
     }
+    // The consumer may close the stream at any event, including completion.
+    // Report done only after the inner run has released its resources.
+    if (doneEvent) yield doneEvent;
   }
 
   private async *executeRunInner(
@@ -1181,16 +1188,16 @@ export class RunnerHost {
       }
       this.pendingPermissions.delete(runId);
       this.active.delete(runId);
-      if (lockLostError) {
-        yield {
-          type: "error",
-          message: `ACP session 锁异常丢失，任务已立即停止：${lockLostError.message}`,
-          fatal: true,
-        };
-        exitCode = 1;
-      }
-      yield { type: "done", exitCode };
     }
+    if (lockLostError) {
+      yield {
+        type: "error",
+        message: `ACP session 锁异常丢失，任务已立即停止：${lockLostError.message}`,
+        fatal: true,
+      };
+      exitCode = 1;
+    }
+    yield { type: "done", exitCode };
   }
 
   private async *executePiRun(
@@ -1234,8 +1241,8 @@ export class RunnerHost {
       exitCode = 1;
     } finally {
       this.active.delete(runId);
-      yield { type: "done", exitCode };
     }
+    yield { type: "done", exitCode };
   }
 
   /** runner 退出前清场：杀池内空闲进程 + 取消在飞 run（子进程 detached，不清就孤儿） */
