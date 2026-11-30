@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 const FCB_SCRIPT = `#!/usr/bin/env node
 // fcb — 在 CodeBridge Agent 任务里把文件/消息发回当前聊天
 // 任务: fcb tasks help；创建或修改计划必须由用户明确要求。
-// 用法: fcb send <文件路径> | fcb say <消息> | fcb mention <对象引用> <消息> | fcb alert status <状态> <证据或待办> | fcb deploy prepare [--publish] [--ref <commit>] | fcb deploy apply/status/cancel/rollback [release]
+// 用法: fcb send <文件路径> | fcb say <消息> | fcb mention <对象引用> <消息> | fcb mention --bot <名称> <消息> | fcb alert status <状态> <证据或待办> | fcb deploy prepare [--publish] [--ref <commit>] | fcb deploy apply/status/cancel/rollback [release]
 const path = require("node:path");
 const fs = require("node:fs");
 
@@ -74,6 +74,9 @@ async function main() {
       runId,
       markdown: rest.join(" "),
     });
+  } else if (cmd === "mention" && rest[0] === "--bot") {
+    if (!rest[1] || rest.length < 3) fail("用法: fcb mention --bot <群内机器人名称> <消息>");
+    await post("/outbound/mention", { runId, botName: rest[1], text: rest.slice(2).join(" ") });
   } else if (cmd === "mention" && rest[0] && rest.length > 1) {
     const refs = rest[0].split(",");
     if (refs.some(ref => !/^[ub][1-9][0-9]*$/.test(ref)) || refs.length > 20) fail("fcb: mention需要当前对话已登记的对象引用；多人用逗号分隔");
@@ -121,7 +124,7 @@ async function main() {
     const notify = names.length === 1 ? names[0] : names.length ? names : undefined;
     await post("/outbound/alert-status", {runId, status: rest[1], summary: parts.join(" "), ...(ruleId ? {ruleId} : {}), ...(notify ? {notify} : {}), ...(closureMode ? {closure: {mode: closureMode, sourceRef, ...(proposalId ? {proposalId} : {}), ...(incidentIds.length ? {incidentIds} : {}), ...(subject ? {subject} : {})}} : {})});
   } else {
-    fail("用法: fcb send <文件路径> | fcb say <消息> | fcb mention <对象引用> <消息> | fcb alert status <状态> <证据或待办> | fcb deploy prepare [--publish] [--ref <commit>] | fcb deploy apply/status/cancel/rollback [release]");
+    fail("用法: fcb send <文件路径> | fcb say <消息> | fcb mention <对象引用> <消息> | fcb mention --bot <名称> <消息> | fcb alert status <状态> <证据或待办> | fcb deploy prepare [--publish] [--ref <commit>] | fcb deploy apply/status/cancel/rollback [release]");
   }
 }
 

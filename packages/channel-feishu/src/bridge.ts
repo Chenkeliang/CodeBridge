@@ -1,3 +1,4 @@
+import { FeishuCli } from "./feishu-cli.js";
 import { canonicalSlashCommand, parseNativeSessionCommand } from "@codebridge/core/native-session-command";
 import type { FeishuAlertMessage, FeishuAlertPage, FeishuAlertReply, FeishuAlertReaction } from "./alert-types.js";
 import { setAlertReaction, findHumanDoneReaction } from "./alert-reactions.js";
@@ -947,6 +948,9 @@ export class FeishuBridge {
       instructions,
       hasContext && agentPrompt !== msg.content ? `【本轮执行说明】\n${agentPrompt}` : undefined,
       mentionGuidance,
+      msg.chatType === "group" && msg.senderKind === "user"
+        ? '用户要求你 @ 同群机器人并传话时，直接执行 fcb mention --bot "机器人名称" "消息"。后端会自动用飞书 CLI 在当前群查找并在原消息下原生 @；即使本轮名单没有这个机器人也可以用。'
+        : undefined,
       FEISHU_OUTPUT_STYLE_GUIDANCE,
       contextPrefix,
     ].filter(Boolean).join("\n\n");
@@ -1741,6 +1745,26 @@ export class FeishuBridge {
       throw new Error(response.msg || "飞书未确认原消息的定向提醒");
     }
     return { messageId: response.data.message_id };
+  }
+
+  async mentionGroupBot(chatId: string, topicId: string, sourceMessageId: string, actorId: string, name: string, text: string, isCurrent: () => boolean): Promise<void> {
+    const source = await this.readAlertUserMessage(sourceMessageId).catch(() => { throw new Error("无法读取本次群聊的原始消息，未发送提醒"); });
+    if (source?.chatId !== chatId || source.senderId !== actorId) throw new Error("无法核实当前群消息的发送者");
+    const cli = new FeishuCli({ dataDir: this.options.dataDir, ...this.config.feishu });
+    const result = await cli.members(chatId, "bot") as { ok: boolean; data?: {
+      chat_id: string; has_more: boolean; truncations: unknown[]; bots: Array<{ name: string; member_id: string; app_id: string }>;
+    } };
+    const directory = result.data;
+    if (!result.ok || directory?.chat_id !== chatId || !Array.isArray(directory.bots)
+      || directory.has_more !== false || directory.truncations?.length !== 0) throw new Error("没有取得当前群的完整机器人名单，未发送提醒");
+    const matches = new Map(directory.bots.filter(bot => bot.name.trim() === name).map(bot => [bot.member_id, bot]));
+    if (matches.size !== 1) throw new Error(matches.size ? "当前群有同名机器人，请核对名称" : "当前群未找到这个机器人，请核对名称");
+    const bot = [...matches.values()][0]!;
+    if (!bot.member_id?.startsWith("ou_") || bot.app_id === this.config.feishu.appId) throw new Error("请选择群内另一位可识别的机器人");
+    const options = await this.outboundSendOptions(chatId, topicId, sourceMessageId);
+    if (!isCurrent()) throw new Error("当前任务已结束，未发送机器人提醒");
+    this.mentionRegistry.register({ chatId, topicId }, { channel: "feishu", kind: "bot", id: bot.member_id, name: bot.name });
+    await this.replyWithMentions([{ id: bot.member_id }], text, options);
   }
 
   async sendOutboundMention(

@@ -608,6 +608,8 @@ program
               : bridge
                 ? bridge.sendOutboundMarkdown(chatId, markdown, topicId, sourceMessageId)
                 : Promise.reject(new Error("飞书通道未配置")),
+          mentionGroupBot: (chatId, topicId, source, actorId, name, text, isCurrent) => bridge
+            ? bridge.mentionGroupBot(chatId, topicId, source, actorId, name, text, isCurrent) : Promise.reject(new Error("飞书通道未配置")),
           sendOutboundMention: (chatId, ref, text, topicId, sourceMessageId) =>
             chatId.startsWith("telegram:")
               ? telegram

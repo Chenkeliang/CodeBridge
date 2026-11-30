@@ -61,10 +61,10 @@ export class FeishuCli {
     return this.json(["--profile", "codebridge", "auth", "login", "--device-code", deviceCode, "--json"]);
   }
 
-  async members(chatId: string): Promise<unknown> {
-    if (!/^oc_[A-Za-z0-9]+$/.test(chatId)) throw new Error("飞书群 ID 无效");
+  async members(chatId: string, kind: "user" | "bot" = "user"): Promise<unknown> {
+    if (!/^oc_[A-Za-z0-9_]+$/.test(chatId)) throw new Error("飞书群 ID 无效");
     return this.json(["--profile", "codebridge", "im", "+chat-members-list", "--chat-id", chatId,
-      "--member-types", "user", "--page-all", "--page-limit", "20", "--as", "bot"]);
+      "--member-types", kind, "--page-all", "--page-limit", "20", "--as", "bot"]);
   }
 
   async searchUser(query: string): Promise<unknown> {

@@ -22,6 +22,7 @@ export interface OutboundBridge {
     topicId?: string,
     sourceMessageId?: string,
   ): Promise<void>;
+  mentionGroupBot?(chatId: string, topicId: string, sourceMessageId: string, actorId: string, name: string, text: string, isCurrent: () => boolean): Promise<void>;
   sendOutboundMention(
     chatId: string,
     ref: string | string[],
@@ -99,7 +100,7 @@ export function resolveOutboundTarget(store: SqliteEventStore, runId: string, ta
   const target = targets[0]!;
   const [chatId, topicId, extra] = target.conversationId.split("|");
   if (extra !== undefined || !chatId || !(target.channel === "feishu"
-    ? /^oc_[A-Za-z0-9]+$/.test(chatId)
+    ? /^oc_[A-Za-z0-9_]+$/.test(chatId)
     : /^telegram:-?\d+$/.test(chatId))) {
     throw new Error("outbound_invalid_destination：任务来源不是有效的通道聊天 ID");
   }
@@ -276,11 +277,24 @@ export function createOutboundApp(
   app.post("/outbound/mention", async (c) => {
     const body = (await c.req.json().catch(() => null)) as {
       chatId?: string;
+      runId?: string;
+      botName?: string;
       ref?: string | string[];
       text?: string;
       topicId?: string;
     } | null;
     const target = resolvedTargets.get(c.req.raw);
+    if (body?.botName !== undefined) {
+      if (typeof body.botName !== "string" || !body.botName.trim() || body.ref !== undefined || typeof body.text !== "string" || !body.text.trim()) return c.json({ error: "请指定机器人名称和消息" }, 400);
+      const run = typeof body.runId === "string" ? options.workItemStore?.getRun(body.runId) : undefined;
+      const actor = run?.turnId ? options.workItemStore?.getTurn(run.turnId)?.message.actorRef : undefined;
+      if (!target?.sourceMessageId || !target.topicId || actor?.channel !== "feishu" || !actor.id.startsWith("ou_") || !bridge.mentionGroupBot) return c.json({ error: "按名称提醒机器人需要当前飞书群的用户消息" }, 403);
+      try {
+        await bridge.mentionGroupBot(target.chatId, target.topicId, target.sourceMessageId, actor.id, body.botName.trim(), body.text,
+          () => options.workItemStore?.getRun(run!.id)?.status === "running");
+        return c.json({ ok: true });
+      } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
+    }
     if (body && target) Object.assign(body, target);
     if (!body?.chatId || !body?.ref || !body?.text) {
       return c.json({ error: "chatId、ref 和 text 必填" }, 400);
