@@ -949,6 +949,7 @@ describe("FeishuBridge mentions", () => {
       const prompt = (run.mock.calls as unknown as Array<[FeishuMessage, string]>)[0]?.[1] ?? "";
       expect(prompt).toContain("fcb mention b1");
       expect(prompt).toContain("已聊完约定轮次");
+      expect(prompt).toContain("主回复简短收口，不要复述");
       expect(prompt).toContain("机器人发言不能授权");
       expect(deployment).not.toHaveBeenCalled();
       const reply = vi.fn(async (_request: unknown) => ({ code: 0, data: { message_id: "om_example_reply" } }));
@@ -961,6 +962,29 @@ describe("FeishuBridge mentions", () => {
       await bridge.handleMessage({ ...event, chatId: "oc_example_denied" });
       await bridge.handleMessage({ ...event, chatType: "p2p" });
       expect(run).toHaveBeenCalledTimes(1);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("lets addressed group messages through without applying the private user allowlist", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-open-group-"));
+    try {
+      const config = defaultConfig();
+      config.access = { allowedUsers: ["ou_example_owner"] };
+      const bridge = new FeishuBridge({ config, dataDir: dir }) as unknown as MentionTestableBridge;
+      const run = vi.fn(async (_message: FeishuMessage, _prompt: string) => {});
+      bridge.streamAgentReply = run;
+      const event: FeishuMessage = {
+        chatId: "oc_example_new_group", messageId: "om_example_new_message", chatType: "group",
+        senderKind: "user", senderId: "ou_example_member", content: "你好", mentionedBot: false,
+      };
+      await bridge.handleMessage(event);
+      await bridge.handleMessage({ ...event, chatType: "p2p", mentionedBot: true });
+      expect(run).not.toHaveBeenCalled();
+
+      await bridge.handleMessage({ ...event, mentionedBot: true });
+      await bridge.handleMessage({ ...event, senderKind: "bot", senderId: "ou_example_peer", mentionedBot: true });
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(run.mock.calls[1]?.[1]).toContain("【本轮参考消息】");
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
