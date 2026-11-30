@@ -33,6 +33,7 @@ export function createDeploymentMcpServer(deployment?: DeploymentMcpContext): Mc
       description: tool.description, inputSchema: tool.schema,
       annotations: { readOnlyHint: tool.name === "codebridge_feishu", destructiveHint: false, idempotentHint: false, openWorldHint: false },
     }, async (input: Record<string, unknown>) => {
+      if (!deployment.runId || !deployment.token || !deployment.api) return { isError: true, content: [{ type: "text" as const, text: "飞书工具缺少当前任务身份或连接配置，已拒绝执行。" }] };
       try {
         const response = await fetch(deployment.api + tool.route, { method: "POST", redirect: "error",
           headers: { authorization: `Bearer ${deployment.token}`, "content-type": "application/json" },

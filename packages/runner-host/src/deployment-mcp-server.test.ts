@@ -105,9 +105,11 @@ describe("deployment MCP transport", () => {
   });
   it("serves a strict deployment tool over stdio using only its trusted environment identity", async () => {
     const requests: { body: unknown; auth?: string }[] = [];
+    const routes: string[] = [];
     let status = 200;
     const httpServer = http.createServer(async (req, res) => {
       const chunks = []; for await (const chunk of req) chunks.push(chunk);
+      routes.push(req.url!);
       requests.push({ body: JSON.parse(Buffer.concat(chunks).toString()), auth: req.headers.authorization });
       res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify({ message: status === 200 ? "准备完成" : "explicit_publish_intent_required" }));
     });
@@ -128,6 +130,15 @@ describe("deployment MCP transport", () => {
       const result = await client.callTool({ name: "codebridge_deploy", arguments: { action: "prepare", publishAfterPrepare: true, ref: "HEAD" } });
       expect(result.isError).toBe(false);
       expect(requests).toEqual([{ body: { action: "prepare", publishAfterPrepare: true, ref: "HEAD", runId: "run_native" }, auth: "Bearer private-token" }]);
+      for (const [name,args] of [["codebridge_feishu",{args:["im","+chat-members-list"]}],["codebridge_mention",{ref:["u1","b1"],text:"一起查看"}]] as const) {
+        const before=requests.length;
+        expect((await client.callTool({name,arguments:{...args,runId:"forged"}})).isError).toBe(true);
+        expect(requests).toHaveLength(before);
+        expect((await client.callTool({name,arguments:args})).isError).toBe(false);
+        expect(requests.at(-1)).toMatchObject({body:{...args,runId:"run_native"},auth:"Bearer private-token"});
+        expect(routes.at(-1)).toBe(name === "codebridge_feishu" ? "/v1/feishu-cli/exec" : "/outbound/mention");
+        requests.splice(before);
+      }
       const alertSpoof = await client.callTool({ name: "codebridge_alert_status", arguments: { status: "waiting", summary: "核账", notify: "示例成员甲", runId: "forged" } });
       expect(alertSpoof.isError).toBe(true);
       expect(requests).toHaveLength(1);
@@ -143,16 +154,21 @@ describe("deployment MCP transport", () => {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     }
   });
-  it("rejects missing run identity before any HTTP request", async () => {
+  it.each(["FCB_RUN_ID", "FCB_TOKEN", "FCB_API"])("rejects missing %s before any HTTP request", async (missing) => {
     const client = new Client({ name: "deployment-missing-run-test", version: "1.0.0" });
     const transport = new StdioClientTransport({ command: process.execPath, args: [builtServerPath], env: {
-      FCB_API: "http://127.0.0.1:1", FCB_TOKEN: "private-token", FCB_RUN_ID: "",
+      FCB_API: "http://127.0.0.1:1", FCB_TOKEN: "private-token", FCB_RUN_ID: "run_example", [missing]: "",
     }, stderr: "pipe" });
     try {
       await client.connect(transport);
       const result = await client.callTool({ name: "codebridge_deploy", arguments: { action: "status" } });
       expect(result.isError).toBe(true);
       expect(JSON.stringify(result.content)).toContain("缺少当前任务身份");
+      for (const [name,args] of [["codebridge_feishu",{args:["skills","list"]}],["codebridge_mention",{ref:"u1",text:"test"}]] as const) {
+        const missing=await client.callTool({name,arguments:args});
+        expect(missing.isError).toBe(true);
+        expect(JSON.stringify(missing.content)).toContain("缺少当前任务身份");
+      }
     } finally { await client.close(); }
   });
 });

@@ -977,3 +977,40 @@ describe("FeishuBridge mentions", () => {
     );
   });
 });
+
+describe("CLI directory references", () => {
+  it("registers a complete scoped directory, excludes self, and rejects partial or cancelled reads", async () => {
+    const { FeishuCli } = await import("./feishu-cli.js");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(),"cb-directory-"));
+    const config=defaultConfig(), bridge = new FeishuBridge({config,dataDir:root});
+    const data={chat_id:"oc_example_group",has_more:false,truncations:[] as unknown[],users:[{member_id:"ou_example_user",name:"示例成员"}],
+      bots:[{member_id:"ou_example_bot",app_id:"cli_other",name:"示例机器人"},{member_id:"ou_self",app_id:config.feishu.appId,name:"本机器人"}]};
+    const read=vi.spyOn(FeishuCli.prototype,"read").mockResolvedValue({members:true,output:{ok:true,data}});
+    try {
+      const context={chatId:data.chat_id,topicId:"omt_example",isCurrent:()=>true};
+      const result=await bridge.readFeishuCli(["im","+chat-members-list"],context) as {references:Array<{ref:string;kind:string;id:string}>};
+      expect(result.references.map(r=>r.kind)).toEqual(["user","bot"]);
+      expect(result.references.map(r=>r.ref)).toEqual(["u1","b1"]);
+      expect(JSON.stringify(result.references)).not.toContain("ou_self");
+      const reply=vi.fn(async () => ({code:0,data:{message_id:"om_sent"}}));
+      const harness=bridge as unknown as { channel: unknown; sessionIngress: unknown };
+      harness.channel={rawClient:{im:{v1:{message:{reply}}}}};
+      harness.sessionIngress={listDeliveries:async()=>[{conversationId:"oc_example_group|omt_example",replyToMessageId:"om_source",replyContext:{threadId:"omt_example",senderId:"ou_example_user"}}]};
+      await bridge.sendOutboundMention(data.chat_id,result.references.map(r=>r.ref),"请一起查看",context.topicId,"om_source");
+      expect(reply).toHaveBeenCalledTimes(1);
+      const request=reply.mock.calls[0] as unknown as [{path:{message_id:string};data:{content:string;reply_in_thread:boolean}}];
+      expect(request[0].path.message_id).toBe("om_source");
+      expect(request[0].data.reply_in_thread).toBe(true);
+      expect(JSON.parse(request[0].data.content).zh_cn.content[0]).toEqual([{tag:"at",user_id:"ou_example_user"},{tag:"at",user_id:"ou_example_bot"}]);
+      const registry=(bridge as unknown as {mentionRegistry:import("@codebridge/core").MentionRegistry}).mentionRegistry;
+      expect(registry.list({chatId:data.chat_id,topicId:"other"})).toEqual([]);
+      for(const partial of [{...data,has_more:true},{...data,truncations:["capped"]}]){
+        read.mockResolvedValueOnce({members:true,output:{ok:true,data:partial}});
+        await expect(bridge.readFeishuCli(["im","+chat-members-list"],{...context,topicId:"partial"})).rejects.toThrow("完整群目录");
+        expect(registry.list({chatId:data.chat_id,topicId:"partial"})).toEqual([]);
+      }
+      await expect(bridge.readFeishuCli(["im","+chat-members-list"],{...context,topicId:"cancelled",isCurrent:()=>false})).rejects.toThrow("已结束");
+      expect(registry.list({chatId:data.chat_id,topicId:"cancelled"})).toEqual([]);
+    } finally {read.mockRestore();fs.rmSync(root,{recursive:true,force:true});}
+  });
+});

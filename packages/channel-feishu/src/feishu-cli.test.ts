@@ -42,3 +42,37 @@ it("generates an authorization QR using the original URL and a relative output p
   expect(vi.mocked(execFile).mock.calls[0]![1]).toEqual(expect.arrayContaining(["auth", "qrcode", url, "--output"]));
   await expect(cli.authorizationQr("https://unrelated.example/auth")).rejects.toThrow("官方授权链接");
 });
+
+it("checks every gateway command and flag before spawning the CLI", async () => {
+  for (const args of [
+    ["auth","login"], ["config","show"], ["api","GET"], ["im","+messages-send"],
+    ["im","+chat-members-list","--profile","other"], ["im","+chat-members-list","--as","user"],
+    ["im","+chat-members-list","--chat-id","oc_other"], ["im","+chat-members-list","--chat-id","oc_example","--chat-id","oc_example"],
+    ["im","+chat-messages-list","--download-resources"], ["im","+chat-messages-list","--user-id","ou_example"],
+    ["im","+chat-messages-list","--page-size","51"], ["skills","read","../outside"],
+  ]) await expect(cli.read(args,"oc_example")).rejects.toThrow();
+  expect(execFile).not.toHaveBeenCalled();
+  await expect(cli.read(["im","+chat-members-list","--chat-id","oc_other"],"oc_example")).rejects.toMatchObject({status:403});
+  await cli.read(["im","+chat-members-list"],"oc_example_group");
+  expect(vi.mocked(execFile).mock.calls[0]![1]).toEqual(expect.arrayContaining(["--chat-id","oc_example_group","--as","bot","--page-all"]));
+});
+
+it("returns local discovery and redacts credentials without destroying page cursors", async () => {
+  vi.mocked(execFile).mockImplementation(((_cmd: unknown,_args:unknown,_options:unknown,callback:(error:unknown,stdout:string)=>void)=>{
+    queueMicrotask(()=>callback(null,JSON.stringify({ok:true,data:{page_token:"next",access_token:"private",nested:{cookie:"private",authorization:"private"}}})));
+    return {stdin:{end:input}};
+  }) as never);
+  for (const args of [["skills","list"],["schema","im","chat.members","get"],["im","+chat-members-list","--help"]]) {
+    const {output} = await cli.read(args);
+    expect(output).toEqual({ok:true,data:{page_token:"next",access_token:"[REDACTED]",nested:{cookie:"[REDACTED]",authorization:"[REDACTED]"}}});
+  }
+});
+
+it("rejects oversized output and native CLI errors", async () => {
+  for (const payload of [{ok:true,data:"x".repeat(65536)},{ok:false,error:"permission denied"}]) {
+    vi.mocked(execFile).mockImplementation(((_cmd:unknown,_args:unknown,_options:unknown,callback:(error:unknown,stdout:string)=>void)=>{
+      queueMicrotask(()=>callback(null,JSON.stringify(payload)));return {stdin:{end:input}};
+    }) as never);
+    await expect(cli.read(["skills","list"])).rejects.toThrow();
+  }
+});

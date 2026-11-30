@@ -365,3 +365,26 @@ undefined,
     expect(calls.markdown).toEqual([]);
   });
 });
+
+describe("Feishu CLI gateway caller boundary", () => {
+  it("binds L1 to a running Feishu delivery and keeps L0 independent of a channel", async () => {
+    let status = "running", channel = "feishu";
+    const calls: unknown[] = [];
+    const { bridge } = makeApp({ readFeishuCli: async (args, context) => { calls.push({args,context}); return {ok:true}; } });
+    const store = {
+      getRun: () => ({id:"run_example",status,turnId:"turn_example"}),
+      listDeliveries: (kind: string) => kind === channel ? [{runId:"run_example",turnId:"turn_example",conversationId:channel === "feishu" ? "oc_example_group|omt_example" : "telegram:123|topic",replyToMessageId:"om_example"}] : [],
+    } as unknown as SqliteEventStore;
+    const app = createOutboundApp(bridge,TOKEN,{workItemStore:store});
+    const query = (args: string[]) => app.request(post("/v1/feishu-cli/exec",{runId:"run_example",args,chatId:"oc_forged"}));
+    expect((await query(["im","+chat-members-list"])).status).toBe(200);
+    expect(calls[0]).toMatchObject({context:{chatId:"oc_example_group",topicId:"omt_example"}});
+    channel="telegram";
+    expect((await query(["im","+chat-messages-list"])).status).toBe(403);
+    expect((await query(["skills","list"])).status).toBe(200);
+    status="succeeded";
+    expect((await query(["skills","list"])).status).toBe(403);
+    expect(calls).toHaveLength(2);
+    expect((await app.request(post("/v1/feishu-cli/exec",{runId:"run_example",args:["skills","list"]},"wrong"))).status).toBe(401);
+  });
+});
