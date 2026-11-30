@@ -22,6 +22,7 @@ export interface OutboundBridge {
     topicId?: string,
     sourceMessageId?: string,
   ): Promise<void>;
+  readFeishuCli?(args: string[], context: { chatId?: string; topicId?: string; isCurrent: () => boolean }): Promise<unknown>;
   mentionGroupBot?(chatId: string, topicId: string, sourceMessageId: string, actorId: string, name: string, text: string, isCurrent: () => boolean): Promise<void>;
   sendOutboundMention(
     chatId: string,
@@ -172,6 +173,25 @@ export function createOutboundApp(
       return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
     }
     await next();
+  });
+
+  app.post("/v1/feishu-cli/exec", async c => {
+    const body = await c.req.json().catch(() => null) as { runId?: string; args?: string[] } | null;
+    if (!body || !Array.isArray(body.args) || !body.runId || !options.workItemStore || !bridge.readFeishuCli) return c.json({ error: "需要当前任务身份和 CLI 参数" }, 400);
+    const store = options.workItemStore, run = store.getRun(body.runId);
+    if (run?.status !== "running") return c.json({ error: "当前任务未运行" }, 403);
+    try {
+      const discovery = ["schema", "skills"].includes(body.args[0] ?? "") || body.args.at(-1) === "--help";
+      let target: ReturnType<typeof resolveOutboundTarget> | undefined;
+      if (!discovery) {
+        target = resolveOutboundTarget(store, body.runId);
+        if (target.chatId.startsWith("telegram:") || !target.topicId) return c.json({ error: "当前会话不是飞书群聊" }, 403);
+      }
+      return c.json(await bridge.readFeishuCli(body.args, { chatId: target?.chatId, topicId: target?.topicId,
+        isCurrent: () => store.getRun(body.runId!)?.status === "running" }));
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, error && typeof error === "object" && "status" in error && error.status === 403 ? 403 : 400);
+    }
   });
 
   app.post("/outbound/alert-status", async (c) => {

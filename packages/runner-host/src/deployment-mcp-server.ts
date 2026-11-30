@@ -20,6 +20,27 @@ const DeploymentInputSchema = z.object({
 
 export function createDeploymentMcpServer(deployment?: DeploymentMcpContext): McpServer {
   const server = new McpServer({ name: "codebridge-internal", version: "1.0.0" });
+  if (deployment) {
+    const tools = [
+      { name: "codebridge_feishu", route: "/v1/feishu-cli/exec",
+        description: "通过官方飞书 CLI 查命令和当前群信息。args 为参数数组，使用 skills list/read、schema、--help 发现用法。当前开放 im +chat-members-list（完整目录返回 uN/bN 引用）及 im +chat-messages-list；群由后端绑定。个人数据和外部写操作尚未开放。",
+        schema: z.object({ args: z.array(z.string().min(1).max(1000)).min(1).max(40) }).strict() },
+      { name: "codebridge_mention", route: "/outbound/mention",
+        description: "在当前群原话题原生 @ 已登记的成员和机器人。先查 codebridge_feishu 的 im +chat-members-list，按姓名唯一选择 references，再传 ref 或引用数组和 text；支持一条消息同时 @ 多位。正文不要放 @ 标签。",
+        schema: z.object({ ref: z.union([z.string(), z.array(z.string()).min(1).max(20)]), text: z.string().min(1) }).strict() },
+    ];
+    for (const tool of tools) server.registerTool(tool.name, {
+      description: tool.description, inputSchema: tool.schema,
+      annotations: { readOnlyHint: tool.name === "codebridge_feishu", destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    }, async (input: Record<string, unknown>) => {
+      try {
+        const response = await fetch(deployment.api + tool.route, { method: "POST", redirect: "error",
+          headers: { authorization: `Bearer ${deployment.token}`, "content-type": "application/json" },
+          body: JSON.stringify({ ...input, runId: deployment.runId }), signal: AbortSignal.timeout(125000) });
+        return { isError: !response.ok, content: [{ type: "text" as const, text: await response.text() }] };
+      } catch { return { isError: true, content: [{ type: "text" as const, text: "飞书工具结果尚未确认，请检查任务状态。" }] }; }
+    });
+  }
   if (deployment) server.registerTool("codebridge_deploy", {
     description: "CodeBridge 安全发布：准备候选、按用户明确授权上线、查询状态、取消或回滚。身份由当前任务绑定；无需 shell 网络或放宽沙箱。发布与回滚仍由 Bridge 校验飞书原始授权。",
     inputSchema: DeploymentInputSchema,

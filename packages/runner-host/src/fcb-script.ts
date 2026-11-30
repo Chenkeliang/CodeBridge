@@ -74,6 +74,8 @@ async function main() {
       runId,
       markdown: rest.join(" "),
     });
+  } else if (cmd === "feishu") {
+    await post("/v1/feishu-cli/exec", { runId, args: rest });
   } else if (cmd === "mention" && rest[0] === "--bot") {
     if (!rest[1] || rest.length < 3) fail("用法: fcb mention --bot <群内机器人名称> <消息>");
     await post("/outbound/mention", { runId, botName: rest[1], text: rest.slice(2).join(" ") });

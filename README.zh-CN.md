@@ -262,3 +262,6 @@ pnpm test
 ## License
 
 [MIT](LICENSE)
+
+
+飞书会话可通过 `codebridge_feishu` MCP 或 `fcb feishu` 读取官方 CLI 文档、当前群目录和消息。查询完整群目录后返回当前话题的成员/机器人引用，使用 `codebridge_mention` 或 `fcb mention` 在原话题提醒。首期只开放命令发现与当前群只读，个人数据查询及外部写操作按后续阶段接入。按名称提醒机器人的独立入口见 `fcb mention --bot <名称> <消息>`。

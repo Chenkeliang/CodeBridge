@@ -264,3 +264,6 @@ The monorepo contains `core`, `backends`, `work-items`, `policy`, `run-executor`
 ## License
 
 [MIT](LICENSE)
+
+
+Feishu runs can use the `codebridge_feishu` MCP tool or `fcb feishu` to read the official CLI documentation, current chat directory, and messages. Complete directory results include scoped user/bot references for `codebridge_mention` or `fcb mention`. This stage enables discovery and current-chat reads. Personal data and external writes remain assigned to later phases. The independent name lookup command is `fcb mention --bot <name> <message>`.

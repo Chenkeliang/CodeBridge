@@ -120,9 +120,9 @@ describe("deployment MCP transport", () => {
     try {
       await client.connect(transport);
       const tools = (await client.listTools()).tools;
-      expect(tools.map((tool) => tool.name)).toEqual(["codebridge_deploy", "codebridge_alert_status", "codebridge_followup"]);
-      expect(tools[0]?.inputSchema.additionalProperties).toBe(false);
-      expect(Object.keys(tools[0]?.inputSchema.properties ?? {})).toEqual(["action", "ref", "releaseId", "publishAfterPrepare"]);
+      expect(tools.map((tool) => tool.name)).toEqual(["codebridge_feishu", "codebridge_mention", "codebridge_deploy", "codebridge_alert_status", "codebridge_followup"]);
+      expect(tools.find(tool => tool.name === "codebridge_deploy")?.inputSchema.additionalProperties).toBe(false);
+      expect(Object.keys(tools.find(tool => tool.name === "codebridge_deploy")?.inputSchema.properties ?? {})).toEqual(["action", "ref", "releaseId", "publishAfterPrepare"]);
       const spoof = await client.callTool({ name: "codebridge_deploy", arguments: { action: "status", runId: "forged" } });
       expect(spoof.isError).toBe(true); expect(requests).toHaveLength(0);
       const result = await client.callTool({ name: "codebridge_deploy", arguments: { action: "prepare", publishAfterPrepare: true, ref: "HEAD" } });

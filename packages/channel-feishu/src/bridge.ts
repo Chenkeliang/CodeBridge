@@ -949,7 +949,7 @@ export class FeishuBridge {
       hasContext && agentPrompt !== msg.content ? `【本轮执行说明】\n${agentPrompt}` : undefined,
       mentionGuidance,
       msg.chatType === "group" && msg.senderKind === "user"
-        ? '用户要求你 @ 同群机器人并传话时，直接执行 fcb mention --bot "机器人名称" "消息"。后端会自动用飞书 CLI 在当前群查找并在原消息下原生 @；即使本轮名单没有这个机器人也可以用。'
+        ? '需要飞书能力时先用 codebridge_feishu 或 fcb feishu 查询 CLI 文档。按姓名通知当前群成员或机器人时，调用 args=["im","+chat-members-list"] 查完整名单及 references，唯一匹配姓名后用 codebridge_mention 或 fcb mention 的引用发送。名单未登记也应先查目录，不要求用户先手动 @ 对方。'
         : undefined,
       FEISHU_OUTPUT_STYLE_GUIDANCE,
       contextPrefix,
@@ -1745,6 +1745,28 @@ export class FeishuBridge {
       throw new Error(response.msg || "飞书未确认原消息的定向提醒");
     }
     return { messageId: response.data.message_id };
+  }
+
+  async readFeishuCli(args: string[], context: { chatId?: string; topicId?: string; isCurrent: () => boolean }): Promise<unknown> {
+    const cli = new FeishuCli({ dataDir: this.options.dataDir, ...this.config.feishu });
+    const { output, members } = await cli.read(args, context.chatId);
+    if (!context.isCurrent()) throw new Error("当前任务已结束，查询结果未登记");
+    if (!members) return output;
+    const result = output as { ok: boolean; data?: { chat_id: string; has_more: boolean; truncations: unknown[];
+      users: Array<{ member_id: string; name: string }>; bots: Array<{ member_id: string; name: string; app_id: string }> } };
+    const data = result.data;
+    if (!result.ok || !data || data.chat_id !== context.chatId || data.has_more !== false || data.truncations?.length !== 0
+      || !Array.isArray(data.users) || !Array.isArray(data.bots)) throw new Error("没有获得完整群目录，未登记通知引用");
+    const targets = [...data.users.map(user => ({ ...user, kind: "user" as const })),
+      ...data.bots.filter(bot => bot.app_id !== this.config.feishu.appId).map(bot => ({ ...bot, kind: "bot" as const }))];
+    if (targets.some(target => !target.member_id?.startsWith("ou_") || typeof target.name !== "string")) throw new Error("群目录缺少可核实的身份");
+    const seen = new Set<string>();
+    const refs = targets.filter(target => { const key = target.kind + target.member_id; if (seen.has(key)) return false; seen.add(key); return true; })
+      .map(target => this.mentionRegistry.register({ chatId: context.chatId!, topicId: context.topicId },
+        { channel: "feishu", kind: target.kind, id: target.member_id, name: target.name }));
+    const response = { ...result, references: refs };
+    if (Buffer.byteLength(JSON.stringify(response)) > 65536) throw new Error("群目录及通知引用超过 64KB，请按成员类型缩小范围");
+    return response;
   }
 
   async mentionGroupBot(chatId: string, topicId: string, sourceMessageId: string, actorId: string, name: string, text: string, isCurrent: () => boolean): Promise<void> {
