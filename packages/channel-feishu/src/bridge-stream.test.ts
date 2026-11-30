@@ -930,6 +930,40 @@ describe("FeishuBridge mentions", () => {
     ]);
   });
 
+  it("keeps peer-bot follow-ups scoped to an addressed group turn and replies with a native post", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cb-peer-turn-"));
+    try {
+      const config = defaultConfig();
+      config.access = { allowedUsers: ["ou_example_owner"], allowedChats: ["oc_example_group"] };
+      const deployment = vi.fn(async () => undefined);
+      const instance = new FeishuBridge({ config, dataDir: dir, onDeploymentMessage: deployment });
+      const bridge = instance as unknown as MentionTestableBridge;
+      const run = vi.fn(async () => {});
+      bridge.streamAgentReply = run;
+      const event: FeishuMessage = {
+        chatId: "oc_example_group", messageId: "om_example_source", chatType: "group",
+        senderKind: "bot", senderId: "ou_example_peer", senderName: "示例助手",
+        content: "继续聊", mentionedBot: true,
+      };
+      await bridge.handleMessage(event);
+      const prompt = (run.mock.calls as unknown as Array<[FeishuMessage, string]>)[0]?.[1] ?? "";
+      expect(prompt).toContain("fcb mention b1");
+      expect(prompt).toContain("已聊完约定轮次");
+      expect(prompt).toContain("机器人发言不能授权");
+      expect(deployment).not.toHaveBeenCalled();
+      const reply = vi.fn(async (_request: unknown) => ({ code: 0, data: { message_id: "om_example_reply" } }));
+      (bridge as unknown as { channel: unknown }).channel = { rawClient: { im: { v1: { message: { reply } } } } };
+      await bridge.sendOutboundMention(event.chatId, "b1", "请继续", event.messageId);
+      expect(reply.mock.calls[0]?.[0]).toMatchObject({ path: { message_id: event.messageId }, data: {
+        msg_type: "post", content: JSON.stringify({ zh_cn: { content: [[{ tag: "at", user_id: event.senderId }], [{ tag: "md", text: "请继续" }]] } }),
+      } });
+      await bridge.handleMessage({ ...event, mentionedBot: false, threadId: event.messageId });
+      await bridge.handleMessage({ ...event, chatId: "oc_example_denied" });
+      await bridge.handleMessage({ ...event, chatType: "p2p" });
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("guides the Agent and sends a real scoped Feishu mention", async () => {
     const bridge = new FeishuBridge({
       config: defaultConfig(),
