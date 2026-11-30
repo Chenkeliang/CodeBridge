@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { createServer } from "node:net";
 import path from "node:path";
 import os from "node:os";
 import { randomBytes, createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { ConfigStore, isSecretRef, resolveSecretRef, keychainServiceFor, storeKeychainSecret } from "../packages/core/dist/index.js";
+import { DeployerPortSchema, ConfigStore, isSecretRef, resolveSecretRef, keychainServiceFor, storeKeychainSecret } from "../packages/core/dist/index.js";
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => {
@@ -19,6 +20,8 @@ const dataDir = fs.realpathSync(option("--data-dir", path.join(os.homedir(), ".c
 const rootDir = path.join(dataDir, "deployer");
 const configPath = path.join(rootDir, "config.json");
 const previous = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : {};
+const previousPort = DeployerPortSchema.parse(previous.port);
+const port = DeployerPortSchema.parse(Number(option("--port", previousPort)));
 const ownerOpenId = option("--owner", previous.ownerOpenId ?? undefined);
 if (ownerOpenId !== undefined && !/^ou_[a-zA-Z0-9]+$/.test(ownerOpenId)) throw new Error("Supply a verified Feishu owner open_id with --owner");
 if (process.platform !== "darwin") throw new Error("The deployer must be installed on the macOS host");
@@ -54,7 +57,7 @@ const installedScript = path.join(rootDir, "host-deployer.py");
 const controllerSource = path.join(sourceRepo, "scripts/host-deployer.py");
 fs.accessSync(controllerSource, fs.constants.R_OK);
 const settings = {
-  ...previous, rootDir, dataDir, sourceRepo, ownerOpenId, nodePath, pythonPath, pnpmPath, gitPath,
+  ...previous, rootDir, dataDir, sourceRepo, ownerOpenId, port, nodePath, pythonPath, pnpmPath, gitPath,
   localEnabled: true,
   token: secretRef("deployer.token", controllerToken, previous.token),
   installedControllerHash: createHash("sha256").update(fs.readFileSync(controllerSource)).digest("hex"),
@@ -66,7 +69,7 @@ const settings = {
   readinessTimeoutSec: 90, drainTimeoutSec: 300, stabilitySec: 10, ackGraceSec: 3,
 };
 if (!args.includes("--install")) {
-  console.log(JSON.stringify({mode: "preview", sourceRepo, dataDir, rootDir, ownerOpenId, localSocket, nodePath, pythonPath, pnpmPath, gitPath,
+  console.log(JSON.stringify({mode: "preview", port, sourceRepo, dataDir, rootDir, ownerOpenId, localSocket, nodePath, pythonPath, pnpmPath, gitPath,
     message: "Use --install to install the independent host service; no files changed."}, null, 2));
   process.exit(0);
 }
@@ -74,20 +77,29 @@ const label = "com.codebridge.deployer";
 const domain = `gui/${process.getuid()}`;
 const exists = () => spawnSync("/bin/launchctl", ["print", `${domain}/${label}`], {stdio: "ignore"}).status === 0;
 const wasRunning = exists();
+const plistPath = path.join(os.homedir(), `Library/LaunchAgents/${label}.plist`);
 if (wasRunning) {
   // Updating the rescue controller is deliberately separate from ordinary releases.
-  const response = await fetch("http://127.0.0.1:19791/health", {
-    headers: {authorization: `Bearer ${controllerToken}`}, signal: AbortSignal.timeout(3000),
+  const response = await fetch(`http://127.0.0.1:${previousPort}/health`, {
+    headers: {authorization: `Bearer ${controllerToken}`}, redirect: "error", signal: AbortSignal.timeout(3000),
   });
   if (!response.ok) throw new Error("Existing deployer is unhealthy; inspect it before replacing the rescue controller");
   const health = await response.json();
   if (health.active) throw new Error("A deployment is active; do not replace its controller");
 }
+if (!wasRunning || port !== previousPort) {
+  // Check the new listener before stopping a healthy controller.
+  await new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once("error", reject);
+    probe.listen(port, "127.0.0.1", () => probe.close(error => error ? reject(error) : resolve()));
+  });
+}
 for (const [service, value] of pendingSecrets) {
   storeKeychainSecret(service, value);
   if (resolveSecretRef(`keychain:${service}`) !== value) throw new Error("Deployer keychain verification failed; installed config unchanged");
 }
-if (wasRunning) {
+async function stopController() {
   execFileSync("/bin/launchctl", ["bootout", `${domain}/${label}`]);
   const deadline = Date.now() + 15000;
   while (exists()) {
@@ -95,17 +107,33 @@ if (wasRunning) {
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
 }
-fs.mkdirSync(rootDir, {recursive: true, mode: 0o700});
-fs.chmodSync(rootDir, 0o700);
-if (fs.existsSync(installedScript)) fs.copyFileSync(installedScript, `${installedScript}.previous`);
-fs.copyFileSync(controllerSource, installedScript);
-fs.chmodSync(installedScript, 0o700);
-fs.writeFileSync(`${configPath}.tmp`, JSON.stringify(settings, null, 2), {mode: 0o600});
-fs.renameSync(`${configPath}.tmp`, configPath);
-fs.chmodSync(configPath, 0o600);
-const escape = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-const hostPath = [...new Set([path.dirname(nodePath), path.dirname(pnpmPath), "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(":");
-const plist = `<?xml version="1.0" encoding="UTF-8"?>
+async function waitForController(port, requireLocalSocket) {
+  for (let i = 0; i < 30; i++) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/health`, {
+        headers: {authorization: `Bearer ${controllerToken}`}, redirect: "error", signal: AbortSignal.timeout(1000),
+      });
+      if (response.ok && (await response.json()).ok && (!requireLocalSocket || fs.lstatSync(localSocket, { throwIfNoEntry: false })?.isSocket())) return;
+    } catch { /* The listener may still be starting. */ }
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  throw new Error(`Deployer did not become healthy; inspect ${rootDir}/service.err.log`);
+}
+const restore = [installedScript, `${installedScript}.previous`, configPath, plistPath].map(file =>
+  fs.existsSync(file) ? {file, data: fs.readFileSync(file), mode: fs.statSync(file).mode & 0o777} : {file});
+if (wasRunning) await stopController();
+try {
+  fs.mkdirSync(rootDir, {recursive: true, mode: 0o700});
+  fs.chmodSync(rootDir, 0o700);
+  if (fs.existsSync(installedScript)) fs.copyFileSync(installedScript, `${installedScript}.previous`);
+  fs.copyFileSync(controllerSource, installedScript);
+  fs.chmodSync(installedScript, 0o700);
+  fs.writeFileSync(`${configPath}.tmp`, JSON.stringify(settings, null, 2), {mode: 0o600});
+  fs.renameSync(`${configPath}.tmp`, configPath);
+  fs.chmodSync(configPath, 0o600);
+  const escape = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const hostPath = [...new Set([path.dirname(nodePath), path.dirname(pnpmPath), "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(":");
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>${label}</string>
@@ -116,19 +144,25 @@ const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <key>StandardOutPath</key><string>${escape(path.join(rootDir, "service.log"))}</string>
 <key>StandardErrorPath</key><string>${escape(path.join(rootDir, "service.err.log"))}</string>
 </dict></plist>`;
-const plistPath = path.join(os.homedir(), `Library/LaunchAgents/${label}.plist`);
-fs.writeFileSync(plistPath, plist, {mode: 0o600});
-execFileSync("/usr/bin/plutil", ["-lint", plistPath], {stdio: "pipe"});
-execFileSync("/bin/launchctl", ["bootstrap", domain, plistPath]);
-let ready = false;
-for (let i = 0; i < 30; i++) {
-  try {
-    const r = await fetch("http://127.0.0.1:19791/health", {
-      headers: {authorization: `Bearer ${controllerToken}`}, signal: AbortSignal.timeout(1000),
-    });
-    if (r.ok && (await r.json()).ok && fs.existsSync(localSocket) && fs.lstatSync(localSocket).isSocket()) { ready = true; break; }
-  } catch {}
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  fs.writeFileSync(plistPath, plist, {mode: 0o600});
+  execFileSync("/usr/bin/plutil", ["-lint", plistPath], {stdio: "pipe"});
+  execFileSync("/bin/launchctl", ["bootstrap", domain, plistPath]);
+  await waitForController(settings.port, settings.localEnabled);
+} catch (failure) {
+  if (exists()) await stopController();
+  for (const {file, data, mode} of restore) {
+    if (data === undefined) {
+      fs.rmSync(file, {force: true});
+      continue;
+    }
+    fs.writeFileSync(`${file}.tmp`, data, {mode});
+    fs.chmodSync(`${file}.tmp`, mode);
+    fs.renameSync(`${file}.tmp`, file);
+  }
+  if (wasRunning) {
+    execFileSync("/bin/launchctl", ["bootstrap", domain, plistPath]);
+    await waitForController(previousPort, previous.localEnabled);
+  }
+  throw failure;
 }
-if (!ready) throw new Error(`Deployer did not become healthy; inspect ${rootDir}/service.err.log`);
 console.log(JSON.stringify({installed: true, healthy: true, sourceRepo, rootDir, label, message: "Host deployer ready; Bridge/Runner not restarted."}));

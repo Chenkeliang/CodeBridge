@@ -9,11 +9,12 @@ export interface FollowupObservation {
   summary: string; key?: string; notifyNames?: string[];
   caseStatus?: "resolved" | "no_action" | "waiting" | "blocked";
 }
+export interface FollowupRecipient { name: string; id: string; kind: "user" | "bot" }
 export interface AgentTaskFollowup {
   origin: { runId: string; sourceMessageId: string; creatorId: string; managerIds: string[]; isGroup: boolean };
   deadlineAt: string;
   status: "waiting" | "completed" | "blocked" | "expired" | "cancelled";
-  recipients: Array<{ name: string; id: string }>;
+  recipients: FollowupRecipient[];
   defaultRecipientIds: string[];
   lastSummary?: string;
   lastObservedAt?: string;
@@ -46,6 +47,8 @@ export interface AgentTaskDefinition extends AgentTaskDraft {
   parsedSchedule: AgentTaskSchedule;
   nextRunAt: string | null; activeAttemptId: string | null;
   lastRunAt: string | null; pausedReason: string | null;
+  /** Omitted when clear. Null means an old interrupted task has no surviving attempt record. */
+  pendingReviewAttemptId?: string | null;
 }
 export type AgentTaskAttemptStatus = "claimed" | "queued" | "running" | "waiting" | "succeeded" | "failed" | "cancelled" | "interrupted" | "skipped";
 export type TaskNoticeState = "sending" | "sent" | "failed" | "unknown" | "acknowledged" | "suppressed";

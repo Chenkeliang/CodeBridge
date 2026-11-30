@@ -184,7 +184,7 @@ function AlertForm({ value, channels, occupiedChats, change, busy, revision, onN
   const [draft, setDraft] = useState({ ...value, responsibleOpenIds: value.responsibleOpenIds ?? value.approverOpenIds });
   const [rules, setRules] = useState(false), [advanced, setAdvanced] = useState(false), [refresh, setRefresh] = useState(0);
   const [directory, setDirectory] = useState<{ chats: ManagedChat[]; loading: boolean; error?: string }>({ chats: [], loading: true });
-  const [detail, setDetail] = useState<{ chatId: string; members: Array<{ id: string; name: string }>; sources: ManagedAlertSource[]; loading: boolean; errors: string[] } | null>(null);
+  const [detail, setDetail] = useState<{ chatId: string; members: Array<{ id: string; name: string }>; sources: ManagedAlertSource[]; nextPageToken?: string; loadingMore?: boolean; pageError?: string; loading: boolean; errors: string[] } | null>(null);
   const channel = channels.find((item) => item.channel === "feishu");
   const occupiedKey = occupiedChats.join("|");
   const trustedDefaults = (channel?.administrators ?? []).filter((id) => !channel?.allowedUsers.length || channel.allowedUsers.includes(id)).join("|");
@@ -215,9 +215,9 @@ function AlertForm({ value, channels, occupiedChats, change, busy, revision, onN
       const members = people.status === "fulfilled" ? people.value.members : [];
       const sources = bots.status === "fulfilled" ? bots.value.sources : [];
       const errors = [people.status === "rejected" ? `群成员：${people.reason instanceof Error ? people.reason.message : "读取失败"}` : "", bots.status === "rejected" ? `告警来源：${bots.reason instanceof Error ? bots.reason.message : "读取失败"}` : ""].filter(Boolean);
-      setDetail({ chatId, members, sources, loading: false, errors });
+      setDetail({ chatId, members, sources, nextPageToken: bots.status === "fulfilled" ? bots.value.nextPageToken : undefined, loading: false, errors });
       if (!value.chatId) setDraft((previous) => ({ ...previous,
-        senderAppIds: previous.senderAppIds.length || sources.length !== 1 ? previous.senderAppIds : [sources[0]!.id],
+        senderAppIds: previous.senderAppIds.length || bots.status !== "fulfilled" || bots.value.nextPageToken || sources.length !== 1 ? previous.senderAppIds : [sources[0]!.id],
         approverOpenIds: previous.approverOpenIds.length ? previous.approverOpenIds : trustedDefaults.split("|").filter((id) => members.some((member) => member.id === id)),
       }));
     });
@@ -226,8 +226,23 @@ function AlertForm({ value, channels, occupiedChats, change, busy, revision, onN
   const context = detail?.chatId === draft.chatId ? detail : null;
   const members = context?.members ?? [];
   const selectedChat = directory.chats.find((chat) => chat.id === draft.chatId);
-  const sources = context?.sources ?? [];
-  const missingSources = draft.senderAppIds.filter((id) => !sources.some((source) => source.id === id));
+  const observed = context?.sources ?? [];
+  const savedIds = new Set([...value.senderAppIds, ...draft.senderAppIds]);
+  const sources = [...observed, ...[...savedIds].filter(id => !observed.some(source => source.id === id))
+    .map(id => ({ id, preview: `已配置来源 · ${id}` }))];
+  async function loadMoreSources() {
+    if (!context?.nextPageToken || context.loadingMore) return;
+    const loading = { ...context, loadingMore: true, pageError: undefined };
+    setDetail(loading);
+    try {
+      const page = await api.managementAlertSources(loading.chatId, context.nextPageToken);
+      const byId = new Map(context.sources.map(source => [source.id, source]));
+      for (const source of page.sources) if (!byId.has(source.id)) byId.set(source.id, source);
+      setDetail(current => current === loading ? { ...current, sources: [...byId.values()], nextPageToken: page.nextPageToken, loadingMore: false } : current);
+    } catch (error) {
+      setDetail(current => current === loading ? { ...current, loadingMore: false, pageError: error instanceof Error ? error.message : "读取更早的来源失败" } : current);
+    }
+  }
   const name = draft.name?.trim() || (selectedChat ? `${selectedChat.name}告警` : "飞书告警");
   const missing = !draft.chatId ? "请选择告警群" : !draft.responsibleOpenIds.length ? "请选择告警负责人" : !draft.senderAppIds.length ? "请选择告警来源；尚无消息时可在高级设置中指定" : !draft.approverOpenIds.length ? "请在高级设置中选择审批人" : null;
   const pending = Boolean(draft.chatId && (!context || context.loading));
@@ -240,7 +255,7 @@ function AlertForm({ value, channels, occupiedChats, change, busy, revision, onN
     {pending && <p className="text-sm text-muted" role="status">正在读取群成员和近期告警来源…</p>}
     {context?.errors.map((error) => <p className="text-sm text-danger" key={error} role="alert">{error}。请检查群成员或群消息读取权限后重试；已保存设置保留。</p>)}
     {draft.chatId && <><MemberChoices label="告警负责人" members={members} onValue={(responsibleOpenIds) => setDraft((previous) => ({ ...previous, responsibleOpenIds }))} role="负责人" value={draft.responsibleOpenIds} /><p className="-mt-3 text-xs leading-5 text-muted">排查失败、中断或受阻时 @ 所选成员。负责人不会自动获得审批权限。</p>
-      <fieldset className="grid min-w-0 gap-2"><legend className="mb-2 text-sm font-medium text-ink">告警来源</legend><p className="text-xs leading-5 text-muted">从最近50条群消息识别机器人。按最近消息辨认来源，所选机器人此后的新消息会进入排查。</p>{sources.map((source) => <label className="flex min-h-11 cursor-pointer items-start gap-3 py-2 text-sm text-ink" key={source.id} title={source.id}><input aria-label={`采集来源：${source.preview}`} checked={draft.senderAppIds.includes(source.id)} className="mt-1" onChange={(event) => setDraft((previous) => ({ ...previous, senderAppIds: event.target.checked ? [...new Set([...previous.senderAppIds, source.id])] : previous.senderAppIds.filter((id) => id !== source.id) }))} type="checkbox" /><span className="min-w-0 break-words">{source.preview}</span></label>)}{missingSources.map((id) => <p className="break-words text-xs text-muted" key={id} title={id}>已保存来源 · …{id.slice(-6)}（近期没有可读消息，设置保留）</p>)}{!pending && !sources.length && !missingSources.length && <p className="text-sm text-muted">尚未发现机器人消息。收到新告警后刷新，或在高级设置中指定来源。</p>}</fieldset>
+      <fieldset className="grid min-w-0 gap-2"><legend className="mb-2 text-sm font-medium text-ink">告警来源</legend><p className="text-xs leading-5 text-muted">勾选要采集的机器人，可按群消息辨认来源。</p>{sources.map((source) => <label className="flex min-h-11 cursor-pointer items-start gap-3 py-2 text-sm text-ink" key={source.id} title={source.id}><input aria-label={`采集来源：${source.preview}`} checked={draft.senderAppIds.includes(source.id)} className="mt-1" onChange={(event) => setDraft((previous) => ({ ...previous, senderAppIds: event.target.checked ? [...new Set([...previous.senderAppIds, source.id])] : previous.senderAppIds.filter((id) => id !== source.id) }))} type="checkbox" /><span className="min-w-0 break-words">{source.preview}</span></label>)}{context?.pageError && <p role="alert" className="text-sm text-danger">{context.pageError}</p>}{context?.nextPageToken && <Button type="button" variant="outline" size="sm" onClick={() => void loadMoreSources()} disabled={context.loadingMore}>{context.loadingMore ? "正在读取…" : "查看更早的来源"}</Button>}{!pending && !sources.length && !context?.nextPageToken && <p className="text-sm text-muted">尚未发现机器人消息。收到新告警后刷新，或在高级设置中指定来源。</p>}</fieldset>
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4"><p className="text-xs leading-5 text-muted">操作审批：{draft.approverOpenIds.length ? draft.approverOpenIds.map((id) => members.find((member) => member.id === id)?.name ?? "已保存审批人").join("、") : "尚未设置"}。需要操作批准时 @ 这些人。</p><Button onClick={() => setAdvanced(true)} size="sm" type="button" variant="ghost">调整审批人</Button></div></>}
     <details className="border-t border-line pt-4" onToggle={(event) => setAdvanced(event.currentTarget.open)} open={advanced}><summary className="cursor-pointer text-sm text-ink">高级设置</summary><div className="mt-5 grid gap-5">
       <TextField hint={`留空自动使用“${selectedChat?.name ?? "群名"}告警”。`} label="任务名称（可选）" onValue={(taskName) => setDraft((previous) => ({ ...previous, name: taskName }))} value={draft.name ?? ""} />

@@ -21,7 +21,7 @@ export interface ChatBinding {
   claudePermissionMode?: ClaudePermissionMode;
   additionalDirectories?: string[];
   acpConfig?: Record<string, string | boolean>;
-  /** 卡片是否展示思考/工具过程；缺省=true（显示）。纯展示偏好，切 backend 不清除 */
+  /** 卡片是否展示思考/工具过程；缺省时使用通道默认值。纯展示偏好，切 backend 不清除 */
   showThinking?: boolean;
 }
 

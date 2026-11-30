@@ -9,7 +9,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
-import { ConfigSchema, ConfigStore, type ManagedChat, type ManagedAlertSource } from "@codebridge/core";
+import { ConfigSchema, ConfigStore, type ManagedChat, type ManagedAlertSourcePage } from "@codebridge/core";
 import { listPublishers, updatePublisher, publishersPath } from "./outbound-publishers.js";
 import { fileRevision } from "./management-files.js";
 import { ManagedRunbooks } from "./managed-runbooks.js";
@@ -37,7 +37,7 @@ export interface ManagementOptions {
   incidents?: (chatId: string) => AlertIncidentView[] | Promise<AlertIncidentView[]>;
   feishuConnected?: () => boolean;
   chats?: () => Promise<ManagedChat[]>;
-  sources?: (chatId: string) => Promise<ManagedAlertSource[]>;
+  sources?: (chatId: string, pageToken?: string) => Promise<ManagedAlertSourcePage>;
   members?: (chatId: string) => Promise<Array<{ id: string; name: string }>>;
   readAlertAuthorization?: (messageId: string) => Promise<FeishuMessage | undefined>;
 }
@@ -173,7 +173,7 @@ export function createManagementApp(options: ManagementOptions): Hono {
     const chat = c.req.param("chat");
     if (!await canReadChat(chat)) return c.json({ error: "chat_not_configured", message: "请选择机器人已加入且允许访问的群" }, 403);
     if (!options.sources) return c.json({ error: "feishu_not_connected", message: "飞书尚未连接" }, 503);
-    return c.json({ sources: await options.sources(chat) });
+    return c.json(await options.sources(chat, c.req.query("pageToken")));
   });
   app.put("/v1/management/alerts/:chat", async (c) => {
     const chat = c.req.param("chat"), body = record(await c.req.json());

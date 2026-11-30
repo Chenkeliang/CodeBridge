@@ -34,6 +34,15 @@ export class AgentTaskStore {
       CREATE INDEX IF NOT EXISTS task_attempts_by_run ON agent_task_attempts(run_id);
       CREATE TABLE IF NOT EXISTS agent_task_notices (id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL REFERENCES agent_task_attempts(id), data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS agent_task_files (id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL REFERENCES agent_task_attempts(id), stored_path TEXT NOT NULL, data TEXT NOT NULL);`);
+    // Each legacy row is converted once, including rows created during a rollback.
+    this.db.exec(`UPDATE agent_tasks SET data=json_set(data, '$.pendingReviewAttemptId',
+        (SELECT max(CASE WHEN a.state='interrupted' OR json_extract(a.data,'$.outcomeUncertain')=1 THEN a.id END)
+         FROM agent_task_attempts a WHERE a.task_id=agent_tasks.id AND a.state!='skipped'
+         AND a.created_at=json_extract(agent_tasks.data,'$.lastRunAt') HAVING count(*)=1),
+        '$.enabled',json('false'),'$.nextRunAt',NULL)
+        WHERE json_type(data,'$.pendingReviewAttemptId') IS NULL AND json_extract(data,'$.enabled')=0
+          AND (json_type(data,'$.followup') IS NULL OR json_extract(data,'$.followup.status')='waiting')
+          AND json_extract(data,'$.pausedReason') LIKE '执行结果不明%';`);
     if (databasePath !== ":memory:") for (const suffix of ["-wal", "-shm"]) if (fs.existsSync(databasePath + suffix)) fs.chmodSync(databasePath + suffix, 0o600);
   }
   close(): void { this.db.close(); }
@@ -88,7 +97,7 @@ export class AgentTaskStore {
     return this.transaction(() => {
       const task = this.require(id, expectedVersion);
       if (task.followup) throw new TaskConflictError("跟进来源、期限及通知范围固定；请停止后在原会话重新发起");
-      if (draft.enabled && task.pausedReason?.startsWith("执行结果不明")) throw new TaskConflictError("请先核对上次执行结果，再明确恢复调度");
+      if (draft.enabled && task.pendingReviewAttemptId !== undefined) throw new TaskConflictError("请先核对上次执行结果，再明确恢复调度");
       const changedSchedule = task.schedule !== draft.schedule || task.timezone !== draft.timezone;
       const next = { ...task, ...taskDraft(draft), schedule: schedule.kind === "once" ? schedule.at : draft.schedule, parsedSchedule: schedule, version: task.version + 1, updatedAt: now.toISOString(),
         nextRunAt: !draft.enabled ? null : changedSchedule || !task.enabled ? nextTaskRun(schedule, draft.timezone, now) : task.nextRunAt,
@@ -96,26 +105,33 @@ export class AgentTaskStore {
       this.write(next); return next;
     });
   }
-  setEnabled(id: string, expectedVersion: number, enabled: boolean, now: Date, acknowledgeUnknown = false): AgentTaskDefinition {
+  setEnabled(id: string, expectedVersion: number, enabled: boolean, now: Date, acknowledgedAttemptId?: string): AgentTaskDefinition {
     return this.transaction(() => {
       const task = this.require(id, expectedVersion);
       if (task.followup && (task.followup.status !== "waiting" || new Date(task.followup.deadlineAt) <= now)) throw new TaskConflictError("跟进已结束，不能恢复或延长期限");
-      if (enabled && task.pausedReason?.startsWith("执行结果不明") && !acknowledgeUnknown) throw new TaskConflictError("上次执行结果不明，请核对后勾选确认再恢复");
+      if (enabled && task.pendingReviewAttemptId !== acknowledgedAttemptId) throw new TaskConflictError("上次执行结果不明，请核对后勾选确认再恢复");
       const nextRunAt = enabled ? nextTaskRun(task.parsedSchedule, task.timezone, now) : null;
       if (enabled && !nextRunAt) throw new Error("一次性计划时间已过，请先调整计划；运行一次仍可显式触发");
       const next = { ...task, enabled, nextRunAt, pausedReason: enabled ? null : "已暂停未来触发，进行中的任务继续运行", version: task.version + 1, updatedAt: now.toISOString() };
+      if (enabled) delete next.pendingReviewAttemptId;
       this.write(next); return next;
     });
   }
   claim(id: string, input: { key: string; trigger: AgentTaskAttempt["trigger"]; scheduledAt: string; now: Date; expectedVersion?: number;
-    retryOf?: string; definition?: AgentTaskDraft; skipReason?: string; acknowledgeUnknown?: boolean }): AgentTaskAttempt | null {
+    retryOf?: string; definition?: AgentTaskDraft; skipReason?: string; acknowledgedAttemptId?: string }): AgentTaskAttempt | null {
     return this.transaction(() => {
       const previous = this.db.prepare("SELECT data FROM agent_task_attempts WHERE trigger_key=?").get(`${id}:${input.key}`) as { data: string } | undefined;
       if (previous) return JSON.parse(previous.data);
       const task = this.require(id, input.expectedVersion);
       if (task.followup && !input.skipReason && (task.followup.status !== "waiting" || new Date(task.followup.deadlineAt) <= input.now)) throw new TaskConflictError("跟进已到期或结束，未调用Agent");
       if (input.trigger === "scheduled" && (!task.enabled || task.nextRunAt !== input.scheduledAt)) return null;
-      if (input.trigger !== "scheduled" && task.pausedReason?.startsWith("执行结果不明") && !input.acknowledgeUnknown) throw new TaskConflictError("请先核对上次执行结果，再明确确认重新执行");
+      if (input.trigger === "scheduled" && task.pendingReviewAttemptId !== undefined) return null;
+      if (task.pendingReviewAttemptId !== undefined && input.acknowledgedAttemptId !== task.pendingReviewAttemptId) {
+        throw new TaskConflictError("请先核对上次执行结果，再明确确认重新执行");
+      }
+      if (input.acknowledgedAttemptId !== undefined && input.acknowledgedAttemptId !== (input.retryOf ?? task.pendingReviewAttemptId)) {
+        throw new TaskConflictError("已核对的运行与当前操作不符，请刷新后重试");
+      }
       if (task.activeAttemptId && input.trigger !== "scheduled") throw new TaskConflictError("此任务仍有一轮运行或等待审批，请结束后重试");
       const skipped = input.skipReason ?? (task.activeAttemptId ? "上一轮尚未结束，本次重叠计划已跳过" : null);
       const attemptId = `taskrun_${randomUUID().replaceAll("-", "")}`;
@@ -126,10 +142,11 @@ export class AgentTaskStore {
         definition, retryOf: input.retryOf ?? null, result: "", deliveryState: definition.target.channel === "local" ? "local" : skipped ? "suppressed" : "pending" };
       this.db.prepare("INSERT INTO agent_task_attempts(id,task_id,trigger_key,session_id,state,created_at,data) VALUES(?,?,?,?,?,?,?)")
         .run(attempt.id, id, `${id}:${input.key}`, attempt.sessionId, attempt.status, attempt.startedAt, JSON.stringify(attempt));
-      const reviewed = input.acknowledgeUnknown && task.pausedReason?.startsWith("执行结果不明");
+      const reviewed = task.pendingReviewAttemptId !== undefined;
       const next = { ...task, ...(reviewed ? { pausedReason: "已核对上次执行结果，未来调度仍暂停", version: task.version + 1 } : {}), updatedAt: input.now.toISOString(), activeAttemptId: skipped ? task.activeAttemptId : attempt.id,
         lastRunAt: skipped ? task.lastRunAt : input.now.toISOString(),
         nextRunAt: input.trigger === "scheduled" ? nextTaskRun(task.parsedSchedule, task.timezone, input.now) : task.nextRunAt };
+      if (reviewed) delete next.pendingReviewAttemptId;
       this.write(next); return attempt;
     });
   }
@@ -167,7 +184,7 @@ export class AgentTaskStore {
         const task = this.require(next.taskId);
         if (task.activeAttemptId === id) {
           task.activeAttemptId = null;
-          if (next.outcomeUncertain && (!task.followup || task.followup.status === "waiting")) { task.enabled = false; task.nextRunAt = null; task.pausedReason = "执行结果不明：本次已中断，请核对实际结果后再恢复或重新执行"; task.version++; }
+          if (next.outcomeUncertain && (!task.followup || task.followup.status === "waiting")) { task.enabled = false; task.nextRunAt = null; task.pendingReviewAttemptId = id; task.pausedReason = "执行结果不明：本次已中断，请核对实际结果后再恢复或重新执行"; task.version++; }
           this.write(task);
         }
       }

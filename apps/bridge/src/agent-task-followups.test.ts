@@ -39,7 +39,7 @@ function fixture() {
     agents: () => [{ agentId: "codex", displayName: "Example Agent", adapter: "acp" as const, status: "healthy" as const, models: [], capabilities: ["session" as const], sessionFeatures: ["resume" as const] }],
     runner: { authorizeDirectory: async (cwd: string) => ({ ok: true, path: cwd }), listTaskSkills: async () => ({ skills: [], targets: [], summary: { total: 0, sources: 0, linked: 0, issues: 0 }, scanned_at: now.toISOString() }) },
     connected: () => true, send: vi.fn(async () => {}), sendFollowup,
-    feishuMembers: vi.fn(async () => [{ id: "ou_example_a", name: "示例成员甲" }, { id: "ou_example_b", name: "示例成员乙" }]), dataDir: root, now: () => now };
+    followupRecipients: vi.fn(async () => [{ id: "ou_example_a", kind: "user" as const, name: "示例成员甲" }, { id: "ou_example_b", kind: "user" as const, name: "示例成员乙" }]), dataDir: root, now: () => now };
   Object.assign(options, { followupIsClosed: () => control.closed ?? false, isMaintenance: () => control.maintenance ?? false });
   service = new AgentTaskService(options);
   fs.writeFileSync(path.join(root, "config.yaml"), JSON.stringify(config));
@@ -86,7 +86,7 @@ describe("bounded followup runtime", () => {
     f.advance(1); await f.service.tick(); await f.settle();
     expect(f.tasks.get(task.id)?.followup?.status).toBe("completed"); expect(f.tasks.get(task.id)?.enabled).toBe(false);
     expect(f.sendFollowup).toHaveBeenCalledTimes(1);
-    expect(f.sendFollowup.mock.calls[0]).toEqual([task.target, expect.stringContaining("证据内容。".repeat(500)), expect.objectContaining({ recipientOpenIds: ["ou_example_b"], sourceMessageId: "om_source_ou_example_a" })]);
+    expect(f.sendFollowup.mock.calls[0]).toEqual([task.target, expect.stringContaining("证据内容。".repeat(500)), expect.objectContaining({ recipients: [{ id: "ou_example_b", kind: "user" }], sourceMessageId: "om_source_ou_example_a" })]);
     f.advance(10); await f.service.tick(); expect(f.executor.execute).toHaveBeenCalledTimes(2);
   });
   it("expires after a restart without running or replaying missed queries", async () => {
@@ -131,17 +131,17 @@ describe("bounded followup runtime", () => {
   });
   it("does not replace a missing named recipient with the requester", async () => {
     const f = fixture(); await f.service.createFollowup(f.original.run!.id, f.request);
-    f.options.feishuMembers.mockResolvedValue([{ id: "ou_example_a", name: "示例成员甲" }]);
+    f.options.followupRecipients.mockResolvedValue([{ id: "ou_example_a", kind: "user" as const, name: "示例成员甲" }]);
     f.observe({ status: "completed", summary: "已有结果", notifyNames: ["示例成员乙"] }); f.advance(1); await f.service.tick(); await f.settle();
-    expect(f.sendFollowup.mock.calls[0]).toEqual([expect.anything(), expect.stringContaining("未发送定向提醒"), expect.objectContaining({ recipientOpenIds: [] })]);
+    expect(f.sendFollowup.mock.calls[0]).toEqual([expect.anything(), expect.stringContaining("未发送定向提醒"), expect.objectContaining({ recipients: [] })]);
     expect(f.tasks.attempts().items[0]?.deliveryState).toBe("failed");
   });
-  it("rechecks a named default recipient when group membership becomes ambiguous", async () => {
+  it("keeps the frozen default recipient when another member takes the same name", async () => {
     const f = fixture(); await f.service.createFollowup(f.original.run!.id, { ...f.request, notifyNames: ["示例成员乙"] });
-    f.options.feishuMembers.mockResolvedValue([{ id: "ou_example_a", name: "示例成员甲" }, { id: "ou_example_b", name: "示例成员乙" }, { id: "ou_example_c", name: "示例成员乙" }]);
+    f.options.followupRecipients.mockResolvedValue([{ id: "ou_example_a", kind: "user" as const, name: "示例成员甲" }, { id: "ou_example_b", kind: "user" as const, name: "示例成员乙" }, { id: "ou_example_c", kind: "user" as const, name: "示例成员乙" }]);
     f.observe({ status: "completed", summary: "已有结果" }); f.advance(1); await f.service.tick(); await f.settle();
-    expect(f.sendFollowup).toHaveBeenCalledWith(expect.anything(), expect.stringContaining("无法唯一确认"), expect.objectContaining({ recipientOpenIds: [] }));
-    expect(f.tasks.attempts().items[0]?.deliveryState).toBe("failed");
+    expect(f.sendFollowup).toHaveBeenCalledWith(expect.anything(), expect.any(String), expect.objectContaining({ recipients: [{ id: "ou_example_b", kind: "user" }] }));
+    expect(f.tasks.attempts().items[0]?.deliveryState).toBe("sent");
   });
   it("cancels an in-flight query at its deadline and does not accept its late result", async () => {
     const f = fixture(); let release!: () => void;
@@ -175,7 +175,7 @@ describe("bounded followup runtime", () => {
   });
   it("rejects ambiguous members and stops on revoked requester access", async () => {
     const f = fixture();
-    f.options.feishuMembers.mockResolvedValueOnce([{ id: "ou_example_a", name: "示例成员甲" }, { id: "ou_example_b", name: "示例成员乙" }, { id: "ou_example_c", name: "示例成员乙" }]);
+    f.options.followupRecipients.mockResolvedValueOnce([{ id: "ou_example_a", kind: "user" as const, name: "示例成员甲" }, { id: "ou_example_b", kind: "user" as const, name: "示例成员乙" }, { id: "ou_example_c", kind: "user" as const, name: "示例成员乙" }]);
     await expect(f.service.createFollowup(f.original.run!.id, f.request)).rejects.toThrow("同名");
     expect(f.tasks.list()).toEqual([]);
     const task = await f.service.createFollowup(f.original.run!.id, f.request);

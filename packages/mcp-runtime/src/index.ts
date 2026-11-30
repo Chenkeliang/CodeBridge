@@ -20,6 +20,12 @@ import {
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as
   typeof import("node:sqlite");
 
+export class McpResourceNotFoundError extends Error {
+  constructor(readonly resource: "server" | "candidate", id: string) {
+    super(`MCP ${resource} not found: ${id}`);
+  }
+}
+
 export type McpTransport = "stdio" | "http";
 export type McpHealthStatus = "unknown" | "healthy" | "unavailable";
 export type McpCandidateStatus = "candidate" | "accepted" | "rejected" | "stale";
@@ -214,7 +220,7 @@ export class McpServerRegistry {
   }
 
   recordHealth(id: string, status: McpHealthStatus, error: string | null = null): McpServerRecord {
-    if (!this.getServer(id)) throw new Error(`MCP server not found: ${id}`);
+    if (!this.getServer(id)) throw new McpResourceNotFoundError("server", id);
     this.database.prepare(
       "UPDATE mcp_servers SET health_status = ?, health_checked_at = ?, health_error = ?, updated_at = ? WHERE id = ?",
     ).run(status, new Date().toISOString(), error, new Date().toISOString(), id);
@@ -222,7 +228,7 @@ export class McpServerRegistry {
   }
 
   recordTools(serverId: string, tools: McpTool[]): McpCapabilityCandidate[] {
-    if (!this.getServer(serverId)) throw new Error(`MCP server not found: ${serverId}`);
+    if (!this.getServer(serverId)) throw new McpResourceNotFoundError("server", serverId);
     const normalized = tools.map(normalizeTool);
     const currentNames = new Set(normalized.map((tool) => tool.name));
     const now = new Date().toISOString();
@@ -288,7 +294,7 @@ export class McpServerRegistry {
 
   approveCandidate(id: string, input: ApproveMcpCandidateInput = {}): McpCapabilityCandidate {
     const candidate = this.getCandidate(id);
-    if (!candidate) throw new Error(`MCP capability candidate not found: ${id}`);
+    if (!candidate) throw new McpResourceNotFoundError("candidate", id);
     if (candidate.status !== "candidate") throw new Error(`MCP capability candidate is not reviewable: ${id}`);
     this.database.prepare(
       "UPDATE mcp_capability_candidates SET suggested_capability_id = ?, risk = ?, status = 'accepted', reviewed_at = ? WHERE id = ?",
@@ -298,7 +304,7 @@ export class McpServerRegistry {
 
   rejectCandidate(id: string): McpCapabilityCandidate {
     const candidate = this.getCandidate(id);
-    if (!candidate) throw new Error(`MCP capability candidate not found: ${id}`);
+    if (!candidate) throw new McpResourceNotFoundError("candidate", id);
     this.database.prepare("UPDATE mcp_capability_candidates SET status = 'rejected', reviewed_at = ? WHERE id = ?").run(new Date().toISOString(), id);
     return this.getCandidate(id)!;
   }
@@ -343,9 +349,9 @@ export class McpRuntime {
 
   async approveCandidate(id: string, input: ApproveMcpCandidateInput = {}): Promise<McpCapabilityCandidate> {
     const current = this.registry.getCandidate(id);
-    if (!current) throw new Error(`MCP capability candidate not found: ${id}`);
+    if (!current) throw new McpResourceNotFoundError("candidate", id);
     const server = this.registry.getServer(current.serverId);
-    if (!server) throw new Error(`MCP server not found: ${current.serverId}`);
+    if (!server) throw new McpResourceNotFoundError("server", current.serverId);
     const accepted = this.registry.approveCandidate(id, input);
     const capabilityId = accepted.suggestedCapabilityId;
     const adapter = accepted.adapterId;
@@ -379,7 +385,7 @@ export class McpRuntime {
     const current = this.clients.get(serverId);
     if (current) return current;
     const server = this.registry.getServer(serverId);
-    if (!server) throw new Error(`MCP server not found: ${serverId}`);
+    if (!server) throw new McpResourceNotFoundError("server", serverId);
     if (server.enabled === false) throw new Error(`MCP server is disabled: ${serverId}`);
     const client = await this.factory.connect(server);
     this.clients.set(serverId, client);

@@ -1,3 +1,4 @@
+import { normalizeNotificationNames } from "@codebridge/core";
 import type { AppConfig, FollowupRequest, FollowupObservation, AgentTaskFollowup, AgentTaskTarget } from "@codebridge/core";
 import type { SqliteEventStore } from "@codebridge/work-items";
 import type { SessionCatalogStore } from "@codebridge/session-catalog";
@@ -12,8 +13,10 @@ const text = (value: unknown, max: number): string => {
 };
 export function followupNames(value: unknown): string[] | undefined {
   if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.length > 20 || value.some((v) => typeof v !== "string" || !v.trim() || v.length > 100 || /[\x00-\x1f<>@]/u.test(v))) throw new Error("通知对象须为本群姓名，不能指定ID或其他目标");
-  return [...new Set(value.map((v: string) => v.trim()))].sort();
+  if (!Array.isArray(value)) throw new Error("通知对象须为本群姓名列表");
+  if (!value.length) return [];
+  const names = normalizeNotificationNames(value)!;
+  return typeof names === "string" ? [names] : names;
 }
 export function readFollowupRequest(value: unknown): FollowupRequest {
   const v = object(value);

@@ -42,7 +42,7 @@ it("shows a bounded followup and stops it without editing, replaying or extendin
   const value = structuredClone(task);
   value.enabled = true; value.pausedReason = null;
   value.followup = { origin: { runId: "run_example", sourceMessageId: "om_example", creatorId: "ou_example_a", managerIds: ["ou_example_a"], isGroup: true },
-    deadlineAt: "2026-12-01T09:30:00Z", status: "waiting", recipients: [{ id: "ou_example_b", name: "示例成员乙" }], defaultRecipientIds: ["ou_example_b"], lastSummary: "等待外部单号" };
+    deadlineAt: "2026-12-01T09:30:00Z", status: "waiting", recipients: [{ kind: "user", id: "ou_example_b", name: "示例成员乙" }], defaultRecipientIds: ["ou_example_b"], lastSummary: "等待外部单号" };
   vi.mocked(api.agentTask).mockResolvedValue({ revision: "fixture-revision", task: value, runs: [], total: 0, nextOffset: null });
   vi.mocked(api.agentTaskAction).mockImplementation(async () => {
     const stopped = structuredClone(value); stopped.followup!.status = "cancelled"; stopped.enabled = false;
@@ -93,7 +93,7 @@ it("requires acknowledgement before retrying an interrupted run and hides an una
   await act(async () => root.render(<AgentTasksPage initial={{ taskId: task.id, attemptId: detail.attempt.id }} onNotify={vi.fn()} onOpenSession={vi.fn()} />));
   expect(button("重新执行这次").disabled).toBe(true); expect(button("进入会话处理")).toBeUndefined();
   await act(async () => (host.querySelector('[aria-label="已核对中断执行结果"]') as HTMLInputElement).click()); await click("重新执行这次");
-  expect(api.agentTaskAction).toHaveBeenCalledWith(task.id, "retry", "fixture-revision", expect.objectContaining({ acknowledgeUnknown: true }), expect.any(String), detail.attempt.id);
+  expect(api.agentTaskAction).toHaveBeenCalledWith(task.id, "retry", "fixture-revision", expect.objectContaining({ acknowledgedAttemptId: detail.attempt.id }), expect.any(String), detail.attempt.id);
 });
 it("uses exact permission identity, keeps stale errors visible and routes other work to its original destination", async () => {
   const open = vi.fn().mockResolvedValue(undefined), openTask = vi.fn();

@@ -64,7 +64,7 @@ describe("Agent scheduled task runtime", () => {
     expect(f.requests).toHaveLength(1); expect(f.requests[0]).toMatchObject({ model: "fixture-model", effort: "high", mode: undefined });
     expect((await f.service.runNow(task.id, task.version, "first")).id).toBe(first.id);
     expect(f.requests).toHaveLength(1);
-    const retry = await f.service.runNow(task.id, task.version, "retry", false, first.id); await f.finish(retry.id);
+    const retry = await f.service.runNow(task.id, task.version, "retry", undefined, first.id); await f.finish(retry.id);
     expect(retry.sessionId).not.toBe(first.sessionId); expect(retry.retryOf).toBe(first.id);
     expect(f.catalog.listSessions()).toHaveLength(2); expect(f.tasks.getAttempt(first.id)?.status).toBe("succeeded");
   });
@@ -173,9 +173,9 @@ it("pauses after an interrupted outcome and only retries in a new session after 
     await f.service.tick(); expect(f.tasks.get(task.id)?.enabled).toBe(false); expect(f.tasks.get(task.id)?.pausedReason).toContain("结果不明");
     f.setNow("2026-10-17T00:00:00Z"); await f.service.tick(); expect(f.requests).toHaveLength(1);
     const current = f.tasks.get(task.id)!;
-    await expect(f.service.runNow(task.id, current.version, "retry-denied", false, first.id)).rejects.toThrow("核对");
+    await expect(f.service.runNow(task.id, current.version, "retry-denied", undefined, first.id)).rejects.toThrow("核对");
     release(); await vi.waitFor(() => expect(f.executor.isExecuting(first.runId!)).toBe(false));
-    const retried = await f.service.runNow(task.id, current.version, "retry-reviewed", true, first.id); await f.finish(retried.id);
+    const retried = await f.service.runNow(task.id, current.version, "retry-reviewed", first.id, first.id); await f.finish(retried.id);
     expect(retried.sessionId).not.toBe(first.sessionId); expect(f.tasks.getAttempt(first.id)?.status).toBe("interrupted");
     expect(f.tasks.get(task.id)?.enabled).toBe(false); expect(f.tasks.get(task.id)?.pausedReason).not.toContain("结果不明");
   } finally { release(); }

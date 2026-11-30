@@ -31,7 +31,7 @@ describe("deployment ingress", () => {
     const bridge = instance as unknown as { handleMessage(message: FeishuMessage): Promise<void>; submitAndStream: ReturnType<typeof vi.fn>; sendMarkdown: ReturnType<typeof vi.fn> };
     bridge.submitAndStream = vi.fn(async () => {}); bridge.sendMarkdown = vi.fn(async () => {});
     await bridge.handleMessage({ ...message, content: "上线吧" });
-    expect(bridge.submitAndStream).toHaveBeenCalledWith(expect.objectContaining({ content: "上线吧" }), expect.stringContaining("上线吧"), undefined);
+    expect(bridge.submitAndStream).toHaveBeenCalledWith(expect.objectContaining({ content: "上线吧" }), expect.stringContaining("上线吧"), undefined, false);
     expect(f.request).not.toHaveBeenCalled();
     bridge.submitAndStream.mockClear();
     await bridge.handleMessage({ ...message, messageId: "om_explicit", content: "CodeBridge 上线吧" });

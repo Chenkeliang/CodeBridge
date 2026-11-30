@@ -48,7 +48,9 @@ describe("durable Agent task ledger", () => {
     expect(task.enabled).toBe(false); expect(task.activeAttemptId).toBeNull();
     expect(() => f.store.setEnabled(task.id, task.version, true, now)).toThrow("核对");
     expect(() => f.store.claim(task.id, { key: "manual:two", trigger: "manual", scheduledAt: now.toISOString(), now })).toThrow("核对");
-    expect(f.store.setEnabled(task.id, task.version, true, now, true).enabled).toBe(true);
+    expect(task.pendingReviewAttemptId).toBe(run.id);
+    expect(() => f.store.setEnabled(task.id, task.version, true, now, "taskrun_other")).toThrow("核对");
+    expect(f.store.setEnabled(task.id, task.version, true, now, run.id).enabled).toBe(true);
     expect(() => f.store.updateAttempt(run.id, { status: "succeeded" })).toThrow("不可改写");
   });
   it("pauses future triggers without cancelling the current run and reanchors on resume", () => {

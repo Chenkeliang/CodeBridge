@@ -18,7 +18,7 @@ describe("Feishu persisted mention recovery", () => {
       const inbound = original as unknown as InboundHarness;
       inbound.submitAndStream = vi.fn(async () => {});
       await inbound.handleMessage({ messageId: "om_initial", chatId: "oc_report", chatType: "group",
-        senderId: "ou_report_owner", senderName: "报告接收人", content: "test", mentionedBot: true,
+        senderKind: "user", senderId: "ou_report_owner", senderName: "报告接收人", content: "test", mentionedBot: true,
         threadId: "omt_report" });
 
       const restarted = new FeishuBridge({ config: defaultConfig(), dataDir });

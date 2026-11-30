@@ -500,8 +500,16 @@ class Deployer:
             return
         try:
             with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-                required = any(isinstance(json.loads(row[0]).get("followup"), dict)
-                               for row in db.execute("SELECT data FROM agent_tasks"))
+                required = set()
+                for (payload,) in db.execute("SELECT data FROM agent_tasks"):
+                    task = json.loads(payload)
+                    if "pendingReviewAttemptId" in task:
+                        required.add("attempt-review-id")
+                    followup = task.get("followup")
+                    if isinstance(followup, dict):
+                        required.add("bounded-followups")
+                        if any(target.get("kind") == "bot" for target in followup.get("recipients", [])):
+                            required.add("typed-followup-recipients")
         except Exception as error:
             raise DeployError("cannot verify persisted task feature requirements") from error
         if not required:
@@ -511,8 +519,9 @@ class Deployer:
             features = json.loads(package.read_text()).get("codebridgeTaskFeatures", []) if package else []
         except (OSError, ValueError):
             features = []
-        if "bounded-followups" not in features:
-            raise DeployError("persisted bounded followups require a compatible task reader; target release is unsupported")
+        missing = required.difference(features)
+        if missing:
+            raise DeployError("persisted tasks require a compatible task reader: " + ", ".join(sorted(missing)))
 
     def compatible(self, job, old):
         env = old.get("EnvironmentVariables", {})
@@ -827,7 +836,7 @@ def local_peer_uid(connection):
     return uid.value
 
 
-def create_server(deployer, port=19791, local_socket=None):
+def create_server(deployer, port=None, local_socket=None):
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             self.request.settimeout(10)
@@ -905,7 +914,7 @@ def main():
     parser.add_argument("--config", default=str(Path.home() / ".codebridge/deployer/config.json"))
     args = parser.parse_args()
     deployer = Deployer(json.loads(Path(args.config).read_text()))
-    server = create_server(deployer)
+    server = create_server(deployer, port=deployer.c["port"])
     stop = threading.Event()
     local_server = None
     socket_path = deployer.root / "local.sock"

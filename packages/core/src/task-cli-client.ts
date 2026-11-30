@@ -11,13 +11,13 @@ export const TASK_COMMAND_HELP = `CodeBridge任务命令（配置检查版本，
   tasks follow --file <跟进JSON>       当前飞书请求登记有期限的跟进；来源由后端绑定
   tasks observe --file <观察JSON>      后台仅上报本轮waiting/progress/completed/blocked
   tasks edit <任务ID> --file <任务JSON>
-  tasks pause|resume|run <任务ID> [--acknowledge-unknown] [--key <操作标识>]
+  tasks pause|resume|run <任务ID> [--acknowledge-unknown <已核对的运行记录ID>] [--key <操作标识>]
   tasks result <任务ID> <运行记录ID>
-  tasks retry|resend|acknowledge <任务ID> <运行记录ID> [--acknowledge-unknown] [--key <操作标识>]
+  tasks retry|resend|acknowledge <任务ID> <运行记录ID> [--acknowledge-unknown <已核对的运行记录ID>] [--key <操作标识>]
   tasks output <文件路径>              仅登记当前正在执行的任务结果，不发送消息
 任务JSON必填：name、prompt、agentId、cwd、schedule、timezone；可选skills、model、effort、permissionMode、target、notification、catchUp、enabled。
 例：schedule可填“每天09:00”“每30分钟”“30分钟后”或五段Cron。target默认仅本地，通知默认最终结果。
-retry创建新会话重新执行；resend只发送已保存结果。acknowledge只在人核对后标记无需补发，不代表平台已读。结果不明时须先核对，再显式使用--acknowledge-unknown。`;
+retry创建新会话重新执行；resend只发送已保存结果。acknowledge只在人核对后标记无需补发，不代表平台已读。结果不明时须先核对，再显式提供--acknowledge-unknown及已核对的运行记录ID。`;
 
 /** Shared by the installed CLI and the actual fcb injected into Agent PATH. */
 export async function runTaskCommand(args: string[], context: { api: string; token: string; runId?: string; fetch?: typeof fetch }): Promise<unknown> {
@@ -26,8 +26,7 @@ export async function runTaskCommand(args: string[], context: { api: string; tok
   const positionals: string[] = [], flags: Record<string, string | boolean> = {};
   for (let i = 0; i < rest.length; i++) {
     const value = rest[i]!;
-    if (value === "--acknowledge-unknown") flags.acknowledge = true;
-    else if (["--file", "--key", "--offset", "--run-id"].includes(value) && rest[i + 1] && !rest[i + 1]!.startsWith("--")) flags[value.slice(2)] = rest[++i]!;
+    if (["--acknowledge-unknown", "--file", "--key", "--offset", "--run-id"].includes(value) && rest[i + 1] && !rest[i + 1]!.startsWith("--")) flags[value.slice(2)] = rest[++i]!;
     else if (value.startsWith("--")) throw new Error(`未识别的任务参数：${value}`);
     else positionals.push(value);
   }
@@ -75,7 +74,7 @@ export async function runTaskCommand(args: string[], context: { api: string; tok
   }
   if (["pause", "resume", "run", "retry", "resend", "acknowledge"].includes(action!)) {
     const current = await read(requireTask());
-    const body = { version: current.task.version, acknowledgeUnknown: flags.acknowledge === true };
+    const body = { version: current.task.version, acknowledgedAttemptId: flags["acknowledge-unknown"] };
     if (action === "retry" || action === "resend" || action === "acknowledge") return read(`${requireAttempt()}/${action}`, "POST", body, revision);
     return read(`${requireTask()}/${action}`, "POST", body, revision);
   }

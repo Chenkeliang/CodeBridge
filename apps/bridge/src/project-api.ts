@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { ProjectCandidateNotFoundError } from "@codebridge/project-catalog";
 import type {
   DiscoveryTask,
   ProjectCatalogGitRepository,
@@ -42,7 +43,7 @@ export function createProjectCatalogApp(
       }), 201);
     } catch (error) {
       const message = messageOf(error);
-      const code = message.includes("not found") ? "candidate_not_found" : "catalog_proposal_failed";
+      const code = error instanceof ProjectCandidateNotFoundError ? "candidate_not_found" : "catalog_proposal_failed";
       return c.json({ error: { code, message } }, code === "candidate_not_found" ? 404 : 409);
     }
   });
@@ -64,7 +65,8 @@ export function createProjectCatalogApp(
     try {
       return c.json(catalog.previewCandidate(c.req.param("candidate_id")));
     } catch (error) {
-      return c.json({ error: { code: "candidate_not_found", message: messageOf(error) } }, 404);
+      if (error instanceof ProjectCandidateNotFoundError) return c.json({ error: { code: "candidate_not_found", message: messageOf(error) } }, 404);
+      throw error;
     }
   });
 
@@ -72,7 +74,8 @@ export function createProjectCatalogApp(
     try {
       return c.json(toApiProject(catalog.acceptCandidate(c.req.param("candidate_id"))), 201);
     } catch (error) {
-      return c.json({ error: { code: "candidate_not_found", message: messageOf(error) } }, 404);
+      if (error instanceof ProjectCandidateNotFoundError) return c.json({ error: { code: "candidate_not_found", message: messageOf(error) } }, 404);
+      throw error;
     }
   });
 

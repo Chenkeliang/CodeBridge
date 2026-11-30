@@ -52,7 +52,7 @@ it("derives source choices from recent app messages without mistaking titles for
   const bridge = Object.create(FeishuBridge.prototype);
   bridge.config = { feishu: { appId: "cli_self" } };
   bridge.channel = { rawClient: { im: { v1: { message: { list } } } } };
-  expect(await bridge.listManagedAlertSources("oc_fixture")).toEqual([{ id: "cli_alarm", preview: "Synthetic alarm" }]);
+  expect(await bridge.listManagedAlertSources("oc_fixture")).toEqual({ sources: [{ id: "cli_alarm", preview: "Synthetic alarm" }] });
   expect(list.mock.calls[0][0].params).toMatchObject({ container_id: "oc_fixture", sort_type: "ByCreateTimeDesc", page_size: 50 });
 });
 

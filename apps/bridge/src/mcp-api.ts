@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { McpResourceNotFoundError } from "@codebridge/mcp-runtime";
 import type {
   ApproveMcpCandidateInput,
   McpRuntime,
@@ -35,7 +36,7 @@ export function createMcpApp(
       return c.json({ candidates: candidates.map(toApiCandidate) });
     } catch (error) {
       const message = messageOf(error);
-      const status = message.includes("not found") ? 404 : 503;
+      const status = error instanceof McpResourceNotFoundError ? 404 : 503;
       return c.json({ error: { code: status === 404 ? "mcp_server_not_found" : "mcp_discovery_failed", message } }, status);
     }
   });
@@ -59,8 +60,8 @@ export function createMcpApp(
       return c.json(toApiCandidate(await runtime.approveCandidate(c.req.param("candidate_id"), input)));
     } catch (error) {
       const message = messageOf(error);
-      const status = message.includes("not found") ? 404 : 409;
-      return c.json({ error: { code: status === 404 ? "mcp_candidate_not_found" : "mcp_candidate_not_reviewable", message } }, status);
+      const status = error instanceof McpResourceNotFoundError ? 404 : 409;
+      return c.json({ error: { code: error instanceof McpResourceNotFoundError ? `mcp_${error.resource}_not_found` : "mcp_candidate_not_reviewable", message } }, status);
     }
   });
 
@@ -68,7 +69,8 @@ export function createMcpApp(
     try {
       return c.json(toApiCandidate(registry.rejectCandidate(c.req.param("candidate_id"))));
     } catch (error) {
-      return c.json({ error: { code: "mcp_candidate_not_found", message: messageOf(error) } }, 404);
+      if (error instanceof McpResourceNotFoundError) return c.json({ error: { code: `mcp_${error.resource}_not_found`, message: messageOf(error) } }, 404);
+      throw error;
     }
   });
 

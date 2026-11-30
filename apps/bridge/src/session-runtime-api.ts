@@ -56,7 +56,9 @@ export function registerSessionRuntimeCommandRoutes(
     if (replyContext !== undefined && (origin !== "channel" || !delivery
       || delivery.channel !== "feishu" || actorRef?.channel !== "feishu"
       || !replyContext || typeof replyContext !== "object"
-      || typeof replyContext.senderId !== "string" || replyContext.senderId !== actorRef.id
+      || (replyContext.senderId === undefined
+        ? actorRef.id !== "unknown" || typeof replyContext.threadId !== "string" || !replyContext.threadId
+        : typeof replyContext.senderId !== "string" || replyContext.senderId !== actorRef.id)
       || (replyContext.threadId !== undefined && typeof replyContext.threadId !== "string"))) {
       return c.json({ error: "invalid_reply_context" }, 400);
     }
@@ -77,8 +79,9 @@ export function registerSessionRuntimeCommandRoutes(
           actorRef: origin === "web"
             ? { channel: "web", id: "local" }
             : actorRef,
-          ...(replyContext ? { replyContext: { senderId: String(replyContext.senderId),
-            ...(typeof replyContext.threadId === "string" ? { threadId: replyContext.threadId } : {}) } } : {}),
+          ...(replyContext ? { replyContext: typeof replyContext.senderId === "string"
+            ? { senderId: replyContext.senderId, ...(typeof replyContext.threadId === "string" ? { threadId: replyContext.threadId } : {}) }
+            : { threadId: String(replyContext.threadId) } } : {}),
           executionKind: "agent",
           plan: null,
         },

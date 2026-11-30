@@ -11,6 +11,8 @@ import type { SqliteEventStore } from "@codebridge/work-items";
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as
   typeof import("node:sqlite");
 
+export class ProjectCandidateNotFoundError extends Error {}
+
 export type CandidateStatus = "candidate" | "accepted" | "rejected";
 export type ProjectStatus = "registered" | "deprecated";
 export type DiscoveryConfidence = "low" | "medium" | "high";
@@ -279,7 +281,7 @@ export class ProjectCatalogStore {
 
   acceptCandidate(id: string): ProjectRecord {
     const candidate = this.getCandidate(id);
-    if (!candidate) throw new Error(`Project candidate not found: ${id}`);
+    if (!candidate) throw new ProjectCandidateNotFoundError(`Project candidate not found: ${id}`);
     const existing = this.getProject(candidate.projectId);
     if (!existing) {
       const registeredAt = new Date().toISOString();
@@ -320,7 +322,7 @@ export class ProjectCatalogStore {
 
   projectsForCandidate(id: string): ProjectRecord[] {
     const candidate = this.getCandidate(id);
-    if (!candidate) throw new Error(`Project candidate not found: ${id}`);
+    if (!candidate) throw new ProjectCandidateNotFoundError(`Project candidate not found: ${id}`);
     const existing = this.getProject(candidate.projectId);
     const openDrift = this.listDrifts(candidate.projectId)[0];
     const proposed = openDrift ? applyDriftValues(candidate, openDrift.changes) : candidate;
@@ -435,7 +437,7 @@ export class ProjectCatalogStore {
 
   previewCandidate(id: string): { path: string; before: string; after: string; unified: string } {
     const candidate = this.getCandidate(id);
-    if (!candidate) throw new Error(`Project candidate not found: ${id}`);
+    if (!candidate) throw new ProjectCandidateNotFoundError(`Project candidate not found: ${id}`);
     const existing = this.getProject(candidate.projectId);
     const before = existing ? renderProjectYaml(existing) : "";
     const openDrift = this.listDrifts(candidate.projectId)[0];

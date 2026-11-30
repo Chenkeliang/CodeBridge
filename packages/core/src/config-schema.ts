@@ -4,6 +4,8 @@ import { z } from "zod";
 export const ACP_CLAUDE_AGENT_ACP_VERSION = "0.81.1";
 export const ACP_CODEX_ACP_VERSION = "1.13.1";
 
+export const DeployerPortSchema = z.number().int().min(1).max(65535).default(19791);
+
 export const PolicyScenarioSchema = z.object({
   name: z.string(),
   chats: z.array(z.string()),

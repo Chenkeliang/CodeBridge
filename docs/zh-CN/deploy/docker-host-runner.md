@@ -10,7 +10,7 @@ Bridge 与 Runner 是两个进程，但独立进程不意味着所有调用都�
 | --- | --- | --- |
 | Bridge → Runner | Compose 指向 `http://host.docker.internal:19789` | Runner 默认绑定宿主机 `127.0.0.1`；此绑定是否可被容器访问须实际验证，不能假定 Docker 网络已解决 |
 | Runner / Agent → Bridge | `FCB_API` 指向 Runner 所在主机的 `127.0.0.1:<bridge.apiPort>` | 容器中的 Bridge 默认只监听容器内部回环地址，Compose 未发布 Bridge 端口；文件、消息、@ 等反向出站链路不完整 |
-| Bridge → 发布控制器 | 固定本机 `127.0.0.1:19791`，控制器依赖宿主机 launchd | 容器回环地址不是宿主机，安全发布不作为已可用能力 |
+| Bridge → 发布控制器 | 本机回环地址，端口由控制器安装配置指定（默认 `19791`），控制器依赖宿主机 launchd | 容器回环地址不是宿主机，安全发布不作为已可用能力 |
 | 浏览器 → Web | Bridge 默认本地监听，Web 默认关闭 | Compose 未提供完整浏览器访问路径；不能直接按本机工作台地址访问容器 |
 
 因此只检查 Runner 健康不等于部署验收。当前推荐 Bridge 和 Runner 一起在同一台 Mac 运行；不建议临时开放 `0.0.0.0` 或取消鉴权来补齐链路。

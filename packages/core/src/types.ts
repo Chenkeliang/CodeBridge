@@ -175,11 +175,10 @@ export interface ChannelRuntimeApproval {
   expiresAt: string | null;
 }
 
-export interface ChannelReplyContext {
-  senderId: string;
-  /** Present only when the incoming message already belongs to a Feishu thread. */
-  threadId?: string;
-}
+/** A thread-only reply has a destination but does not mention or authorize a sender. */
+export type ChannelReplyContext =
+  | { senderId: string; threadId?: string }
+  | { senderId?: never; threadId: string };
 
 export interface ChannelSessionMessage {
   channel: string;

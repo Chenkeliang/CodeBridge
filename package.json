@@ -2,7 +2,7 @@
   "name": "@graychennpm/codebridge",
   "version": "0.1.0",
   "private": true,
-  "codebridgeTaskFeatures": ["bounded-followups"],
+  "codebridgeTaskFeatures": ["bounded-followups", "typed-followup-recipients", "attempt-review-id"],
   "codebridgeCommandProtocol": 2,
   "description": "自托管多通道 ACP 网关：从飞书或 Telegram 远程驱动本机 Cursor、Claude Code、Codex",
   "license": "MIT",

@@ -32,8 +32,8 @@ it("routes actual CLI arguments and operation keys to the local management API",
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve)); const address = server.address(); if (!address || typeof address === "string") throw new Error("missing port");
   try {
-    const response = await exec(process.execPath, [cli, "tasks", "run", "task_fixture", "--key", "fixture-cli-intent", "--data-dir", root], { env: { PATH: process.env.PATH, HOME: root, UNIT_CLI_TOKEN: "fixture-cli-token", FCB_API: `http://127.0.0.1:${address.port}` } });
+    const response = await exec(process.execPath, [cli, "tasks", "run", "task_fixture", "--acknowledge-unknown", "taskrun_fixture", "--key", "fixture-cli-intent", "--data-dir", root], { env: { PATH: process.env.PATH, HOME: root, UNIT_CLI_TOKEN: "fixture-cli-token", FCB_API: `http://127.0.0.1:${address.port}` } });
     expect(response.stdout).toContain("taskrun_fixture"); expect(requests).toHaveLength(3);
-    expect(requests[2]).toMatchObject({ path: "/v1/management/agent-tasks/task_fixture/run", method: "POST", body: { version: 7, acknowledgeUnknown: false }, version: "fixture-revision", key: "fixture-cli-intent" });
+    expect(requests[2]).toMatchObject({ path: "/v1/management/agent-tasks/task_fixture/run", method: "POST", body: { version: 7, acknowledgedAttemptId: "taskrun_fixture" }, version: "fixture-revision", key: "fixture-cli-intent" });
   } finally { await new Promise<void>((resolve) => server.close(() => resolve())); }
 });

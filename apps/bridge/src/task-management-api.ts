@@ -13,6 +13,11 @@ function version(value: unknown): number {
   if (!Number.isInteger(value) || Number(value) < 1) throw new Error("请提供任务当前版本");
   return Number(value);
 }
+function acknowledgedAttemptId(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !value.trim()) throw new Error("请提供已核对的运行记录 ID");
+  return value;
+}
 function pageNumber(value: string | undefined, fallback: number, max: number): number {
   if (value === undefined) return fallback;
   if (!/^\d+$/.test(value) || Number(value) > max) throw new Error("分页参数无效");
@@ -98,12 +103,12 @@ export function registerTaskManagementRoutes(app: Hono, options: {
   });
   for (const action of ["pause", "resume"] as const) app.post(`/v1/management/agent-tasks/:id/${action}`, async (c) => {
     const id = c.req.param("id"), body = object(await c.req.json()); task(id);
-    const saved = await tasks().setEnabled(id, version(body.version), action === "resume", () => options.checkRevision(c.req.header("if-match")), body.acknowledgeUnknown === true);
+    const saved = await tasks().setEnabled(id, version(body.version), action === "resume", () => options.checkRevision(c.req.header("if-match")), acknowledgedAttemptId(body.acknowledgedAttemptId));
     return c.json({ revision: options.revision(), task: saved });
   });
   app.post("/v1/management/agent-tasks/:id/run", async (c) => {
     const id = c.req.param("id"), body = object(await c.req.json()); task(id);
-    const value = await tasks().runNow(id, version(body.version), actionKey(c.req.header("idempotency-key")), body.acknowledgeUnknown === true);
+    const value = await tasks().runNow(id, version(body.version), actionKey(c.req.header("idempotency-key")), acknowledgedAttemptId(body.acknowledgedAttemptId));
     return c.json({ revision: options.revision(), attempt: value }, 202);
   });
   app.get("/v1/management/agent-tasks/:id/runs/:attempt", (c) => {
@@ -112,7 +117,7 @@ export function registerTaskManagementRoutes(app: Hono, options: {
   });
   app.post("/v1/management/agent-tasks/:id/runs/:attempt/retry", async (c) => {
     const value = attempt(c.req.param("id"), c.req.param("attempt")), body = object(await c.req.json());
-    const retried = await tasks().runNow(value.taskId, version(body.version), actionKey(c.req.header("idempotency-key")), body.acknowledgeUnknown === true, value.id);
+    const retried = await tasks().runNow(value.taskId, version(body.version), actionKey(c.req.header("idempotency-key")), acknowledgedAttemptId(body.acknowledgedAttemptId), value.id);
     return c.json({ revision: options.revision(), attempt: retried }, 202);
   });
   app.post("/v1/management/agent-tasks/:id/runs/:attempt/resend", async (c) => {

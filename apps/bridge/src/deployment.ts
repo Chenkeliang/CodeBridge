@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { isSecretRef, resolveSecretRef, type SecretOptions } from "@codebridge/core";
+import { DeployerPortSchema, isSecretRef, resolveSecretRef, type SecretOptions } from "@codebridge/core";
 import path from "node:path";
 import os from "node:os";
 import type { Hono } from "hono";
@@ -14,6 +14,7 @@ export interface DeploymentCommand {
   publishAfterPrepare?: boolean;
 }
 interface DeployerConfig {
+  port?: number;
   token: string;
   ownerOpenId?: string;
   pairingNonce?: string;
@@ -85,8 +86,8 @@ export class DeploymentService {
     if (!config?.token) return "安全发布还没有配置，请先在主机完成安装。普通对话可以继续。";
     if (!config.ownerOpenId || config.ownerOpenId !== context.actorId) return "只有已绑定的发布负责人可以操作安全发布。";
     try {
-      const response = await (this.options.fetch ?? fetch)("http://127.0.0.1:19791/command", {
-        method: "POST",
+      const response = await (this.options.fetch ?? fetch)(`http://127.0.0.1:${DeployerPortSchema.parse(config.port)}/command`, {
+        method: "POST", redirect: "error",
         headers: { authorization: `Bearer ${isSecretRef(config.token) ? resolveSecretRef(config.token, this.options.secrets) : config.token}`, "content-type": "application/json" },
         body: JSON.stringify({ ...command, ...context }),
         signal: AbortSignal.timeout(10_000),

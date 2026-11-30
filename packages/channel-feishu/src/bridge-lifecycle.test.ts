@@ -544,7 +544,7 @@ describe("FeishuBridge stream lifecycle", () => {
     } as unknown as TestableBridge["channel"];
     bridge.orchestrator = {
       router: {
-        getBinding: () => ({ showThinking: false, backendId: "pi", cwd: "/tmp/p" }) as never,
+        getBinding: () => ({ backendId: "pi", cwd: "/tmp/p" }) as never,
         buildSlot: () => ({ agentId: "pi", workspaceKey: "/tmp/p", generation: 0 }) as never,
       },
       cancelActiveForChat: async () => false,

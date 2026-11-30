@@ -513,7 +513,7 @@ program
       connected: (channel) => channel === "feishu" ? bridge?.isConnected ?? false : telegram?.isConnected ?? false,
       feishuChats: () => bridge ? bridge.listManagedChats() : Promise.reject(new Error("飞书尚未连接")),
       pendingPermissions: () => runnerClient.listPendingPermissions(),
-      feishuMembers: (chatId) => bridge ? bridge.listManagedChatMembers(chatId) : Promise.reject(new Error("飞书未连接")),
+      followupRecipients: (chatId, topicId) => bridge ? bridge.listFollowupRecipients(chatId, topicId) : Promise.reject(new Error("飞书未连接")),
       followupOptions: (target) => {
         if (!bridge || !target.chatId) throw new Error("原飞书会话不可用");
         return bridge.taskRunOptions(target.chatId, target.topicId);
@@ -636,7 +636,7 @@ skillApp,
       incidents: (chatId) => readAlertIncidents(alertMonitor, workItemStore, sessionCatalog, chatId),
       members: (chatId) => bridge ? bridge.listManagedChatMembers(chatId) : Promise.reject(new Error("飞书尚未连接")),
       chats: () => bridge ? bridge.listManagedChats() : Promise.reject(new Error("飞书尚未连接")),
-      sources: (chatId) => bridge ? bridge.listManagedAlertSources(chatId) : Promise.reject(new Error("飞书尚未连接")),
+      sources: (chatId, token) => bridge ? bridge.listManagedAlertSources(chatId, token) : Promise.reject(new Error("飞书尚未连接")),
       readAlertAuthorization: (messageId) => bridge ? bridge.readAlertUserMessage(messageId) : Promise.reject(new Error("飞书尚未连接")),
     }));
     mountDeploymentRoutes(apiApp, deployment, workItemStore);

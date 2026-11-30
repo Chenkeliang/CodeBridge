@@ -1,5 +1,5 @@
 import type { AgentTaskDraft, AgentTaskDefinition, AgentTaskAttempt, AgentTaskAttemptDetail, AgentTaskOptions, TaskPreflight, TaskAttentionItem, AlertIncidentView } from "@codebridge/core";
-import type { ManagementSnapshot, ManagedRule, ManagedChat, ManagedAlertSource, ManagedChannel, ChannelVerification } from "@codebridge/core";
+import type { ManagementSnapshot, ManagedRule, ManagedChat, ManagedAlertSourcePage, ManagedChannel, ChannelVerification } from "@codebridge/core";
 import type { SessionCompactionResult, SessionObservationKind } from "@codebridge/core";
 import type { NativeSessionCommand } from "@codebridge/core/native-session-command";
 import { parseSessionEventWire } from "@codebridge/core/session-event-wire";
@@ -245,7 +245,7 @@ export const api = {
   channelConnections: () => request<{ channels: Array<Pick<ManagedChannel, "channel" | "configured" | "connected" | "connection">> }>("/v1/management/connections"),
   testChannelConnection: (channel: ManagedChannel["channel"], revision: string, body: unknown) => request<ChannelVerification>(`/v1/management/connections/${channel}/test`, { method: "POST", headers: { "If-Match": revision }, body: JSON.stringify(body) }),
   managementChats: () => request<{ chats: ManagedChat[] }>("/v1/management/feishu/chats"),
-  managementAlertSources: (chat: string) => request<{ sources: ManagedAlertSource[] }>(`/v1/management/feishu/sources/${encodeURIComponent(chat)}`),
+  managementAlertSources: (chat: string, pageToken?: string) => request<ManagedAlertSourcePage>(`/v1/management/feishu/sources/${encodeURIComponent(chat)}${pageToken ? "?" + new URLSearchParams({ pageToken }) : ""}`),
   managementMembers: (chat: string) => request<{ members: Array<{ id: string; name: string }> }>(`/v1/management/feishu/members/${encodeURIComponent(chat)}`),
   availableLocalTasks: () => request<{ tasks: Array<{ source: string; label: string }> }>("/v1/management/local/available"),
   managedRule: (chat: string, file?: string) => request<ManagedRule>(`/v1/management/alerts/${encodeURIComponent(chat)}/rules${file ? `?file=${encodeURIComponent(file)}` : ""}`),

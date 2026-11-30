@@ -944,7 +944,7 @@ describe("FeishuBridge mentions", () => {
       messageId: "message-1",
       chatId: "chat-1",
       chatType: "group",
-      senderId: "ou_requester",
+      senderKind: "user", senderId: "ou_requester",
       senderName: "示例成员",
       content: "请完成后通知 @张三",
       mentionedBot: true,

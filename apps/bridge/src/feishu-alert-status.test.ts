@@ -41,7 +41,7 @@ describe("alert status and runbook", () => {
     expect(f.transport.notifyAlertOwner).toHaveBeenCalledWith("oc_alert", "om_root", ["ou_owner"], "**需要你确认**\n请确认补货计划", "om_root", expect.any(Function));
     await f.monitor.setStatus("oc_alert", "om_root", "waiting", "请确认补货计划");
     expect(f.transport.notifyAlertOwner).toHaveBeenCalledTimes(1);
-    await f.monitor.prepareReply({ messageId: "om_reply", chatId: "oc_alert", chatType: "group", senderId: "ou_owner", content: "继续查" }, "om_root");
+    await f.monitor.prepareReply({ messageId: "om_reply", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", content: "继续查" }, "om_root");
     await f.monitor.setStatus("oc_alert", "om_root", "waiting", "请确认补货计划");
     expect(f.transport.notifyAlertOwner).toHaveBeenCalledTimes(2);
   });
@@ -63,7 +63,7 @@ describe("alert status and runbook", () => {
     const f = await fixture(false, true);
     expect(f.transport.investigateAlert).toHaveBeenCalledWith(f.message, ["ou_owner"], expect.stringContaining("Runbook v1"));
     fs.writeFileSync(f.runbookPath, "# Runbook v2\nUpdated alarm matrix rules.");
-    const reply = await f.monitor.prepareReply({ messageId: "om_reply", chatId: "oc_alert", chatType: "group", senderId: "ou_owner", content: "继续" }, "om_root");
+    const reply = await f.monitor.prepareReply({ messageId: "om_reply", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", content: "继续" }, "om_root");
     expect(reply?.instructions).toContain("Runbook v2");
   });
   it("rejects cross-conversation or invalid states", async () => {
@@ -83,12 +83,12 @@ describe("alert status and runbook", () => {
     const saved = JSON.parse(fs.readFileSync(f.options.statePath, "utf8"));
     expect(saved.oc_alert.activatedAt).toBe(1_061_000);
     expect(saved.oc_alert.incidents.om_root).toBeDefined();
-    expect(await resumed.prepareReply({ messageId: "om_other", chatId: "oc_alert", chatType: "group", senderId: "ou_other", content: "批准" }, "om_root")).toMatchObject({ allowed: true, instructions: expect.stringContaining("不构成新的写操作授权") });
+    expect(await resumed.prepareReply({ messageId: "om_other", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_other", content: "批准" }, "om_root")).toMatchObject({ allowed: true, instructions: expect.stringContaining("不构成新的写操作授权") });
   });
 
   it("closes every duplicate card as owner-dismissed and ignores late Agent status reports", async () => {
     const f = await fixture(true);
-    const response = await f.monitor.prepareReply({ messageId: "om_owner_close", chatId: "oc_alert", chatType: "group", senderId: "ou_owner", rootId: "om_duplicate", content: "无需处理" }, "omt_native");
+    const response = await f.monitor.prepareReply({ messageId: "om_owner_close", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", rootId: "om_duplicate", content: "无需处理" }, "omt_native");
     expect(response).toMatchObject({ allowed: true, handled: true, topicId: "om_duplicate" });
     for (const id of ["om_root", "om_duplicate"]) expect(f.transport.setAlertMessageReaction).toHaveBeenCalledWith(id, "DONE", expect.any(Array));
     await f.monitor.setStatus("oc_alert", "om_root", "waiting", "late result");
@@ -103,10 +103,10 @@ describe("alert status and runbook", () => {
     const f = await fixture();
     await expect(f.monitor.setStatus("oc_alert", "om_root", "dismissed", "owner said no action")).rejects.toThrow();
     for (const content of ["如果无需处理就结束", "不是无需处理，继续查", "他说无需处理"]) {
-      const reply = await f.monitor.prepareReply({ messageId: "om_context", chatId: "oc_alert", chatType: "group", senderId: "ou_owner", content }, "om_root");
+      const reply = await f.monitor.prepareReply({ messageId: "om_context", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", content }, "om_root");
       expect(reply?.handled).not.toBe(true);
     }
-    expect(await f.monitor.prepareReply({ messageId: "om_other", chatId: "oc_alert", chatType: "group", senderId: "ou_other", content: "无需处理" }, "om_root")).toMatchObject({ allowed: true, handled: true });
+    expect(await f.monitor.prepareReply({ messageId: "om_other", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_other", content: "无需处理" }, "om_root")).toMatchObject({ allowed: true, handled: true });
     const incident = JSON.parse(fs.readFileSync(f.options.statePath, "utf8")).oc_alert.incidents.om_root;
     expect(incident.dismissal).toMatchObject({ ownerOpenId: "ou_other", messageId: "om_other" });
     expect(incident.summary).toContain("群成员确认无需处理");
@@ -125,7 +125,7 @@ describe("alert status and runbook", () => {
 
   it("keeps future duplicates closed after restart while preserving distinct business entities", async () => {
     const f = await fixture();
-    await f.monitor.prepareReply({ messageId: "om_close", chatId: "oc_alert", chatType: "group", senderId: "ou_owner", content: "不用处理" }, "om_root");
+    await f.monitor.prepareReply({ messageId: "om_close", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", content: "不用处理" }, "om_root");
     for (let i = 0; i < 31; i++) f.advance();
     f.transport.readAlertMessages.mockResolvedValueOnce({ hasMore: false, messages: [
       { ...f.message, messageId: "om_late_duplicate", createdAt: f.options.now(), content: "failure\n告警时间: 2026-09-23 20:01:00" },
@@ -153,7 +153,7 @@ describe("alert status and runbook", () => {
     const f = await fixture(); f.transport.isAlertActive.mockResolvedValue(true);
     f.transport.readAlertMessages.mockResolvedValueOnce({ hasMore: false, messages: [{ ...f.message, messageId: "om_inflight", content: "new issue" }] });
     f.transport.investigateAlert.mockImplementationOnce(async () => {
-      await f.monitor.prepareReply({ messageId: "om_close_inflight", chatId: "oc_alert", chatType: "group", senderId: "ou_owner", content: "无需处理" }, "om_inflight");
+      await f.monitor.prepareReply({ messageId: "om_close_inflight", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", content: "无需处理" }, "om_inflight");
     });
     f.advance(); await f.monitor.tick();
     const incident = JSON.parse(fs.readFileSync(f.options.statePath, "utf8")).oc_alert.incidents.om_inflight;
@@ -173,11 +173,11 @@ describe("alert status and runbook", () => {
     const f = await fixture(true);
     for (const reaction of [
       { operatorOpenId: "cli_bot", emojiType: "DONE", action: "added" as const },
-      { operatorOpenId: "ou_owner", emojiType: "DONE", action: "removed" as const },
-      { operatorOpenId: "ou_owner", emojiType: "THUMBSUP", action: "added" as const },
+      { operatorOpenId: "ou_owner", operatorType: "user", emojiType: "DONE", action: "removed" as const },
+      { operatorOpenId: "ou_owner", operatorType: "user", emojiType: "THUMBSUP", action: "added" as const },
     ]) await f.monitor.prepareReaction({ messageId: "om_duplicate", ...reaction });
     expect(JSON.parse(fs.readFileSync(f.options.statePath, "utf8")).oc_alert.incidents.om_root.dismissal).toBeUndefined();
-    await f.monitor.prepareReaction({ messageId: "om_duplicate", operatorOpenId: "ou_other", emojiType: "DONE", action: "added", actionTime: f.options.now() });
+    await f.monitor.prepareReaction({ messageId: "om_duplicate", operatorOpenId: "ou_other", operatorType: "user", emojiType: "DONE", action: "added", actionTime: f.options.now() });
     const incident = JSON.parse(fs.readFileSync(f.options.statePath, "utf8")).oc_alert.incidents.om_root;
     expect(incident.dismissal).toMatchObject({ ownerOpenId: "ou_other", messageId: "om_duplicate", via: "reaction" });
     for (const id of ["om_root", "om_duplicate"]) expect(f.transport.setAlertMessageReaction).toHaveBeenCalledWith(id, "DONE", expect.any(Array));
@@ -186,19 +186,19 @@ describe("alert status and runbook", () => {
 
   it("posts one thread receipt per dismissal naming who closed it and how", async () => {
     const f = await fixture(true);
-    await f.monitor.prepareReaction({ messageId: "om_duplicate", operatorOpenId: "ou_other", emojiType: "DONE", action: "added", actionTime: f.options.now() });
+    await f.monitor.prepareReaction({ messageId: "om_duplicate", operatorOpenId: "ou_other", operatorType: "user", emojiType: "DONE", action: "added", actionTime: f.options.now() });
     expect(f.transport.alertMemberName).toHaveBeenCalledWith("oc_alert", "ou_other");
     expect(f.transport.postAlertThreadNotice).toHaveBeenCalledTimes(1);
     expect(f.transport.postAlertThreadNotice).toHaveBeenLastCalledWith("oc_alert", "om_duplicate", expect.stringContaining("已结案：由 张三 点 DONE确认"));
     expect(f.transport.postAlertThreadNotice).toHaveBeenLastCalledWith("oc_alert", "om_duplicate", expect.stringContaining("不代表故障已修复"));
     // A second close on an already-closed case records nothing new in the thread.
-    await f.monitor.prepareReply({ messageId: "om_again", chatId: "oc_alert", chatType: "group", senderId: "ou_owner", content: "无需处理" }, "om_root");
+    await f.monitor.prepareReply({ messageId: "om_again", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", content: "无需处理" }, "om_root");
     expect(f.transport.postAlertThreadNotice).toHaveBeenCalledTimes(1);
     // Reopened and closed again: a new receipt; name lookup failure falls back to the role.
     f.advance();
-    await f.monitor.prepareReply({ messageId: "om_reopen", chatId: "oc_alert", chatType: "group", senderId: "ou_other", content: "重新排查" }, "om_root");
+    await f.monitor.prepareReply({ messageId: "om_reopen", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_other", content: "重新排查" }, "om_root");
     f.transport.alertMemberName.mockRejectedValueOnce(new Error("no scope"));
-    await f.monitor.prepareReply({ messageId: "om_close2", chatId: "oc_alert", chatType: "group", senderId: "ou_owner", content: "无需处理" }, "om_root");
+    await f.monitor.prepareReply({ messageId: "om_close2", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", content: "无需处理" }, "om_root");
     expect(f.transport.postAlertThreadNotice).toHaveBeenCalledTimes(2);
     expect(f.transport.postAlertThreadNotice).toHaveBeenLastCalledWith("oc_alert", "om_root", expect.stringContaining("已结案：由 审批人 回复无需处理确认"));
   });
@@ -206,7 +206,7 @@ describe("alert status and runbook", () => {
   it("strips markup from the closer's display name so it cannot inject mentions", async () => {
     const f = await fixture();
     f.transport.alertMemberName.mockResolvedValueOnce('<at user_id="ou_victim">x</at>**李四**');
-    await f.monitor.prepareReply({ messageId: "om_close", chatId: "oc_alert", chatType: "group", senderId: "ou_other", content: "无需处理" }, "om_root");
+    await f.monitor.prepareReply({ messageId: "om_close", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_other", content: "无需处理" }, "om_root");
     const text = (f.transport.postAlertThreadNotice.mock.calls[0] as unknown as [string, string, string])[2];
     expect(text).not.toMatch(/[<>*]/u); expect(text).toContain("李四");
   });
@@ -214,7 +214,7 @@ describe("alert status and runbook", () => {
   it("keeps the dismissal when the thread receipt fails", async () => {
     const f = await fixture();
     f.transport.postAlertThreadNotice.mockRejectedValueOnce(new Error("send failed"));
-    expect(await f.monitor.prepareReply({ messageId: "om_close", chatId: "oc_alert", chatType: "group", senderId: "ou_other", content: "无需处理" }, "om_root")).toMatchObject({ handled: true });
+    expect(await f.monitor.prepareReply({ messageId: "om_close", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_other", content: "无需处理" }, "om_root")).toMatchObject({ handled: true });
     expect(JSON.parse(fs.readFileSync(f.options.statePath, "utf8")).oc_alert.incidents.om_root.status).toBe("dismissed");
     expect(f.transport.setAlertMessageReaction).toHaveBeenCalledWith("om_root", "DONE", expect.any(Array));
     expect(f.options.log).toHaveBeenCalledWith(expect.stringContaining("结案回执发送失败"));
@@ -223,13 +223,13 @@ describe("alert status and runbook", () => {
   it("recovers a missed owner DONE while collection is paused and keeps old reactions from reclosing an explicitly reopened case", async () => {
     const f = await fixture(); f.config.enabled = false;
     const oldTime = f.options.now();
-    f.transport.readAlertDone.mockResolvedValue({ messageId: "om_root", operatorOpenId: "ou_owner", emojiType: "DONE", action: "added", actionTime: oldTime });
+    f.transport.readAlertDone.mockResolvedValue({ messageId: "om_root", operatorOpenId: "ou_owner", operatorType: "user", emojiType: "DONE", action: "added", actionTime: oldTime });
     const restarted = new FeishuAlertMonitor(f.options); await restarted.tick();
     expect(JSON.parse(fs.readFileSync(f.options.statePath, "utf8")).oc_alert.incidents.om_root.status).toBe("dismissed");
-    f.advance(); await restarted.prepareReply({ messageId: "om_reopen", chatId: "oc_alert", chatType: "group", senderId: "ou_owner", content: "重新排查" }, "om_root");
-    await restarted.prepareReaction({ messageId: "om_root", operatorOpenId: "ou_owner", emojiType: "DONE", action: "added", actionTime: oldTime });
+    f.advance(); await restarted.prepareReply({ messageId: "om_reopen", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", content: "重新排查" }, "om_root");
+    await restarted.prepareReaction({ messageId: "om_root", operatorOpenId: "ou_owner", operatorType: "user", emojiType: "DONE", action: "added", actionTime: oldTime });
     expect(JSON.parse(fs.readFileSync(f.options.statePath, "utf8")).oc_alert.incidents.om_root.status).toBe("investigating");
-    await restarted.prepareReaction({ messageId: "om_root", operatorOpenId: "ou_owner", emojiType: "DONE", action: "added", actionTime: f.options.now() + 1 });
+    await restarted.prepareReaction({ messageId: "om_root", operatorOpenId: "ou_owner", operatorType: "user", emojiType: "DONE", action: "added", actionTime: f.options.now() + 1 });
     expect(JSON.parse(fs.readFileSync(f.options.statePath, "utf8")).oc_alert.incidents.om_root.status).toBe("dismissed");
   });
 
@@ -319,7 +319,7 @@ it("does not send a late reminder when human closure occurs during member lookup
   Object.assign(f.transport, { listManagedChatMembers: members });
   const write = f.monitor.setStatus("oc_alert", "om_root", "waiting", "核账", "示例成员甲");
   await vi.waitFor(() => expect(members).toHaveBeenCalledWith("oc_alert"));
-  const closing = f.monitor.prepareReply({ messageId: "om_done", chatId: "oc_alert", chatType: "group", senderId: "ou_owner", content: "无需处理" }, "om_root");
+  const closing = f.monitor.prepareReply({ messageId: "om_done", chatId: "oc_alert", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", content: "无需处理" }, "om_root");
   complete([{id:"ou_finance",name:"示例成员甲"}]);
   await Promise.all([write, closing]);
   const incident = JSON.parse(fs.readFileSync(f.options.statePath, "utf8")).oc_alert.incidents.om_root;

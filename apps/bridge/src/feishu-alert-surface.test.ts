@@ -91,13 +91,13 @@ describe("alert polling through the active Feishu adapter", () => {
     f.deliveries.mockImplementationOnce(async (_channel, _surface, source) => [{ conversationId: "oc_alerts|om_alert", replyToMessageId: source,
       surfaceMessageId: "om_card", surfaceCardId: "card1", replyContext: { senderId: "ou_owner", threadId: "omt_native" } }]);
     await expect(f.bridge.sendFollowupNotification("oc_alerts", "om_alert", '完整结果 <at id="ou_forged"></at>', {
-      sourceMessageId: "om_followup_source", recipientOpenIds: ["ou_example_member"], isCurrent: () => true,
+      sourceMessageId: "om_followup_source", recipients: [{ id: "ou_example_member", kind: "user" }], isCurrent: () => true,
     })).resolves.toEqual({ messageId: "sent" });
     expect(f.send).toHaveBeenCalledWith("oc_alerts", { markdown: expect.stringContaining("&lt;at") }, expect.objectContaining({ replyTo: "om_followup_source", replyInThread: true,
       mentions: [{ key: expect.stringMatching(/^followup_recipient_0$/), openId: "ou_example_member", isBot: false }] }));
     expect(JSON.stringify(f.send.mock.calls)).not.toContain('"openId":"ou_owner"');
     const count = f.send.mock.calls.length;
-    await expect(f.bridge.sendFollowupNotification("oc_alerts", "om_alert", "迟到结果", { sourceMessageId: "om_late", recipientOpenIds: ["ou_owner"], isCurrent: () => false })).resolves.toBe(false);
+    await expect(f.bridge.sendFollowupNotification("oc_alerts", "om_alert", "迟到结果", { sourceMessageId: "om_late", recipients: [{ id: "ou_owner", kind: "user" }], isCurrent: () => false })).resolves.toBe(false);
     expect(f.send).toHaveBeenCalledTimes(count);
   });
   it("projects delegated followup case state without posting a second owner notice", async () => {
@@ -106,7 +106,7 @@ describe("alert polling through the active Feishu adapter", () => {
     expect(f.cardUpdate).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled();
     f.advance(); await f.monitor.tick();
     expect(f.cardUpdate).not.toHaveBeenCalled();
-    await f.monitor.prepareReply({ messageId: "om_closed", chatId: "oc_alerts", chatType: "group", senderId: "ou_owner", rootId: "om_alert", content: "无需处理" }, "om_alert");
+    await f.monitor.prepareReply({ messageId: "om_closed", chatId: "oc_alerts", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", rootId: "om_alert", content: "无需处理" }, "om_alert");
     await f.monitor.projectFollowup("oc_alerts", "om_alert", "resolved", "旧后台迟到结果", "om_alert");
     expect(f.monitor.listIncidents("oc_alerts")[0]?.status).toBe("dismissed");
   });
@@ -131,7 +131,7 @@ describe("alert polling through the active Feishu adapter", () => {
       f.list.mockResolvedValueOnce({ code: 0, data: { items: [duplicate], has_more: false } });
       f.advance(); await f.monitor.tick();
       const reply = { messageId: "om_new_reply", chatId: "oc_alerts", chatType: "group" as const,
-        senderId: "ou_owner", rootId: "om_duplicate", threadId: "omt_new_topic", content: "核对这次告警", mentionedBot: true };
+        senderKind: "user" as const, senderId: "ou_owner", rootId: "om_duplicate", threadId: "omt_new_topic", content: "核对这次告警", mentionedBot: true };
       await f.internal.handleMessage(reply);
       await vi.waitFor(async () => expect(await ingress.listDeliveries("feishu", undefined, reply.messageId)).toHaveLength(1));
       const current = (await ingress.listDeliveries("feishu", undefined, reply.messageId))[0]!;
@@ -196,7 +196,7 @@ describe("alert polling through the active Feishu adapter", () => {
     });
     const waiting = f.monitor.setStatus("oc_alerts", "om_alert", "waiting", "请确认", undefined, "om_alert");
     await vi.waitFor(() => expect(loading).toBe(true));
-    const closing = f.monitor.prepareReply({ messageId: "om_close", chatId: "oc_alerts", chatType: "group", senderId: "ou_owner", content: "无需处理" }, "om_alert");
+    const closing = f.monitor.prepareReply({ messageId: "om_close", chatId: "oc_alerts", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", content: "无需处理" }, "om_alert");
     await vi.waitFor(() => expect(JSON.parse(fs.readFileSync(path.join(f.root, "alerts.json"), "utf8")).oc_alerts.incidents.om_alert.status).toBe("dismissed"));
     release();
     await Promise.all([waiting, closing]);
@@ -238,6 +238,7 @@ describe("alert polling through the active Feishu adapter", () => {
   it("retains an undelivered follow-up notice and retries only its Run-bound card", async () => {
     const f = fixture();
     await f.monitor.tick(); f.advance(); await f.monitor.tick();
+    await f.monitor.prepareReply({ messageId: "om_followup", chatId: "oc_alerts", chatType: "group", senderKind: "user", senderId: "ou_owner", content: "继续核查" }, "om_alert");
     f.deliveries.mockResolvedValueOnce([]);
     await expect(f.monitor.setStatus("oc_alerts", "om_alert", "waiting", "请确认本次跟进", undefined, "om_followup")).rejects.toThrow("尚未就绪");
     expect(f.send).not.toHaveBeenCalled();
@@ -248,7 +249,7 @@ describe("alert polling through the active Feishu adapter", () => {
     expect(f.deliveries).toHaveBeenLastCalledWith("feishu", undefined, "om_followup");
     expect(f.cardUpdate).toHaveBeenCalledTimes(1);
     expect(f.send).not.toHaveBeenCalled();
-    await f.monitor.prepareReply({ messageId: "om_close", chatId: "oc_alerts", chatType: "group", senderId: "ou_owner", content: "无需处理" }, "om_alert");
+    await f.monitor.prepareReply({ messageId: "om_close", chatId: "oc_alerts", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", content: "无需处理" }, "om_alert");
     await f.monitor.setStatus("oc_alerts", "om_alert", "waiting", "迟到的确认请求", undefined, "om_followup");
     expect(f.cardUpdate).toHaveBeenCalledTimes(1);
     expect(f.elementUpdate).not.toHaveBeenCalled();
@@ -287,7 +288,7 @@ describe("alert polling through the active Feishu adapter", () => {
   it("does not leak the alert approver role into the same person's private chat prompt", async () => {
     const f = fixture(); await f.monitor.tick(); f.advance(); await f.monitor.tick();
     expect(f.submit).toHaveBeenCalledTimes(1);
-    await f.internal.handleMessage({ messageId: "om_dm", chatId: "oc_dm", chatType: "p2p", senderId: "ou_owner", content: "帮我看下这个订单" });
+    await f.internal.dispatchInboundMessage({ messageId: "om_dm", chatId: "oc_dm", chatType: "p2p", senderId: "ou_owner", raw: { sender: { sender_type: "user", sender_id: { open_id: "ou_owner" } } }, content: "帮我看下这个订单" });
     await vi.waitFor(() => expect(f.submit).toHaveBeenCalledTimes(2));
     const dm = (f.submit.mock.calls[1] as unknown as [{ message: string }])[0].message;
     expect(dm).toContain("（当前发送者）");
@@ -296,7 +297,7 @@ describe("alert polling through the active Feishu adapter", () => {
 
   it("routes the owner's native thread reply back to the same incident, even when thread_id differs from root_id", async () => {
     const f = fixture(); await f.monitor.tick(); f.advance(); await f.monitor.tick();
-    await f.internal.handleMessage({ messageId: "om_answer", chatId: "oc_alerts", chatType: "group", senderId: "ou_owner",
+    await f.internal.handleMessage({ messageId: "om_answer", chatId: "oc_alerts", chatType: "group", senderKind: "user" as const, senderId: "ou_owner",
       threadId: "omt_native", rootId: "om_alert", content: "只重试 TT123 一次", mentionedBot: true });
     await vi.waitFor(() => expect(f.submit).toHaveBeenCalledTimes(2));
     expect(f.get).toHaveBeenCalledWith({ path: { message_id: "om_alert" }, params: { card_msg_content_type: "user_card_content" } });
@@ -309,7 +310,7 @@ describe("alert polling through the active Feishu adapter", () => {
   it("lets another group member talk in the alert thread while tagging them as a non-approver", async () => {
     const f = fixture(); await f.monitor.tick(); f.advance(); await f.monitor.tick();
     await f.internal.handleMessage({
-      messageId: "om_other", chatId: "oc_alerts", chatType: "group", senderId: "ou_other", threadId: "omt_native",
+      messageId: "om_other", chatId: "oc_alerts", chatType: "group", senderKind: "user" as const, senderId: "ou_other", threadId: "omt_native",
       rootId: "om_alert", content: "同意，重试", mentionedBot: true,
     });
     await vi.waitFor(() => expect(f.submit).toHaveBeenCalledTimes(2));
@@ -320,7 +321,7 @@ describe("alert polling through the active Feishu adapter", () => {
   it("refuses a non-approver's permission command with a thread notice instead of resolving it", async () => {
     const f = fixture(); await f.monitor.tick(); f.advance(); await f.monitor.tick();
     for (const content of ["/approve", "/a", "/deny"]) await f.internal.handleMessage({
-      messageId: "om_other_cmd", chatId: "oc_alerts", chatType: "group", senderId: "ou_other", threadId: "omt_native",
+      messageId: "om_other_cmd", chatId: "oc_alerts", chatType: "group", senderKind: "user" as const, senderId: "ou_other", threadId: "omt_native",
       rootId: "om_alert", content, mentionedBot: true,
     });
     expect(f.submit).toHaveBeenCalledTimes(1);
@@ -377,7 +378,7 @@ describe("alert polling through the active Feishu adapter", () => {
     const f = fixture();
     f.config.feishu.alertMonitor!.statusReactions = { investigating: "OnIt", waiting: "OneSecond", resolved: "DONE", no_action: "CrossMark", blocked: "Sigh" };
     await f.monitor.tick(); f.advance(); await f.monitor.tick();
-    await f.internal.handleMessage({ messageId: "om_owner_done", chatId: "oc_alerts", chatType: "group", senderId: "ou_owner", threadId: "omt_native", rootId: "om_alert", content: "无需处理" });
+    await f.internal.handleMessage({ messageId: "om_owner_done", chatId: "oc_alerts", chatType: "group", senderKind: "user" as const, senderId: "ou_owner", threadId: "omt_native", rootId: "om_alert", content: "无需处理" });
     expect(f.submit).toHaveBeenCalledTimes(1);
     expect(f.reactionCreate).toHaveBeenLastCalledWith(expect.objectContaining({ path: { message_id: "om_alert" }, data: { reaction_type: { emoji_type: "DONE" } } }));
     expect(f.send).toHaveBeenCalledTimes(1);
@@ -431,6 +432,6 @@ it("projects a run-bound targeted waiting state in the original thread without n
   expect(result.body.elements.slice(0, 2)).toMatchObject([{ content: '<at id="ou_finance"></at>' }, { content: "当前进度" }]);
   expect(JSON.stringify(result)).not.toContain("ou_owner");
   expect(f.reactionCreate).toHaveBeenLastCalledWith(expect.objectContaining({ path: { message_id: "om_alert" }, data: { reaction_type: { emoji_type: "OneSecond" } } }));
-  const member = await f.monitor.prepareReply({ messageId: "om_finance_reply", chatId: "oc_alerts", chatType: "group", senderId: "ou_finance", content: "/approve", rootId: "om_alert" }, "om_alert");
+  const member = await f.monitor.prepareReply({ messageId: "om_finance_reply", chatId: "oc_alerts", chatType: "group", senderKind: "user" as const, senderId: "ou_finance", content: "/approve", rootId: "om_alert" }, "om_alert");
   expect(member?.allowed).toBe(false);
 });

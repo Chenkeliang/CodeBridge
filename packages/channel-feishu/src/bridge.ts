@@ -16,6 +16,8 @@ import {
   type RunAttachment,
   type ManagedChat,
   type ManagedAlertSource,
+  type ManagedAlertSourcePage,
+  type FollowupRecipient,
 } from "@codebridge/core";
 import {
   BOT_MENU_EVENT_KEYS,
@@ -28,7 +30,7 @@ import {
   sessionRotationNotice,
   sessionRotationReason,
 } from "@codebridge/router";
-import { createLarkChannel, LoggerLevel, type LarkChannel, type MentionInfo, type ResourceDescriptor } from "@larksuiteoapi/node-sdk";
+import { createLarkChannel, LoggerLevel, type EventHandles, type LarkChannel, type MentionInfo, type ResourceDescriptor } from "@larksuiteoapi/node-sdk";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -53,7 +55,11 @@ import {
 } from "./run-status.js";
 import { FEISHU_LIVE_STATUS_TICK_MS, FeishuSessionWatcher, type FeishuCardHost } from "./session-watcher.js";
 
+type ReceiveMessageEvent = Parameters<NonNullable<EventHandles["im.message.receive_v1"]>>[0];
+
 export interface FeishuMessage {
+  /** Derived from the native receive event. Missing identity carries no human authority. */
+  senderKind?: "user" | "bot" | "unknown";
   messageId: string;
   chatId: string;
   chatType: "p2p" | "group";
@@ -97,6 +103,8 @@ export interface FeishuBridgeOptions {
 
 /** 降级时单条普通消息的最大字符数；结果超过就用 chunkMarkdown 分条发，避免撞飞书消息长度上限 */
 const FEISHU_MSG_CHUNK_CHARS = 12000;
+
+const FEISHU_DEFAULT_SHOW_THINKING = false;
 
 /** 只在卡片保留最新进度，避免长任务把数百条 commentary 累积成超长卡片。 */
 const FEISHU_LIVE_PROGRESS_CHARS = 1200;
@@ -451,8 +459,10 @@ export class FeishuBridge {
     // Monitored bot posts are ingested by the durable poller, never by both paths.
     // Other bots in an alert group still reach the normal path when they address this bot.
     const rawSender = (msg.raw as { sender?: { sender_type?: string; id?: string; sender_id?: { open_id?: string } } } | undefined)?.sender;
-    if (rawSender?.sender_type === "app") {
-      const candidates = [msg.senderId, rawSender.id, rawSender.sender_id?.open_id].filter((id): id is string => Boolean(id));
+    const senderKind = rawSender?.sender_type === "user" && msg.senderId.startsWith("ou_") && rawSender.sender_id?.open_id === msg.senderId
+      ? "user" : rawSender?.sender_type === "bot" || rawSender?.sender_type === "app" ? "bot" : "unknown";
+    if (senderKind === "bot") {
+      const candidates = [msg.senderId, rawSender?.id, rawSender?.sender_id?.open_id].filter((id): id is string => Boolean(id));
       if (this.options.isAlertSender?.(msg.chatId, candidates)) return;
       if (this.options.isAlertChat?.(msg.chatId) && !msg.mentionedBot) return;
     }
@@ -503,6 +513,7 @@ export class FeishuBridge {
     );
 
     await this.handleMessage({
+      senderKind,
       messageId: msg.messageId,
       chatId: msg.chatId,
       chatType: msg.chatType,
@@ -637,6 +648,11 @@ export class FeishuBridge {
       [this.chatKey(msg.chatId, topicId)]: msg.messageId,
     }));
 
+    if (alertReply && msg.senderKind !== "user") {
+      await this.dispatchToAgent(msg, msg.content, topicId, alertReply);
+      return;
+    }
+
     const deploymentReply = await this.options.onDeploymentMessage?.(msg);
     if (deploymentReply !== undefined) {
       await this.sendMarkdown(msg.chatId, deploymentReply, msg.messageId);
@@ -652,6 +668,7 @@ export class FeishuBridge {
       return;
     }
     const slash = await handleSlashCommand({
+      defaultShowThinking: FEISHU_DEFAULT_SHOW_THINKING,
       chatId: msg.chatId,
       topicId,
       senderId: msg.senderId,
@@ -660,8 +677,7 @@ export class FeishuBridge {
       router: this.orchestrator.router,
       inspectSessionCommand: msg.replyToMessageId && this.sessionIngress?.inspectSessionCommand
         ? async (cancel) => {
-          const raw = msg.raw as { sender?: { sender_type?: string } } | undefined;
-          if (raw?.sender?.sender_type && raw.sender.sender_type !== "user") return { status: "rejected", reason: "forbidden" };
+          if (msg.senderKind !== "user") return { status: "rejected", reason: "forbidden" };
           return this.sessionIngress!.inspectSessionCommand!(this.buildFullSlot(msg.chatId, topicId), {
             senderId: msg.senderId, sourceMessageId: msg.replyToMessageId!, privateChat: isDm, cancel,
           });
@@ -674,8 +690,8 @@ export class FeishuBridge {
         if (!isDm && !this.config.access?.admins?.includes(msg.senderId)) {
           return { status: "rejected", reason: "forbidden" };
         }
-        const raw = msg.raw as { sender?: { sender_type?: string }; message?: { content?: string } } | undefined;
-        if (raw?.sender?.sender_type && raw.sender.sender_type !== "user") return { status: "rejected", reason: "forbidden" };
+        const raw = msg.raw as ReceiveMessageEvent | undefined;
+        if (msg.senderKind !== "user") return { status: "rejected", reason: "forbidden" };
         if (msg.attachments?.length || msg.resources?.length || (msg.rawContentType && msg.rawContentType !== "text")) {
           return { status: "rejected", reason: "invalid_arguments" };
         }
@@ -834,7 +850,7 @@ export class FeishuBridge {
       prompt?.trim() ||
       resolveInboundPrompt("", msg.attachments?.length ?? 0);
 
-    await this.dispatchToAgent(msg, agentPrompt, topicId, alertReply?.instructions);
+    await this.dispatchToAgent(msg, agentPrompt, topicId, alertReply);
   }
 
   /** 组装话题/引用上下文并启动 agent 流式回复 */
@@ -842,7 +858,7 @@ export class FeishuBridge {
     msg: FeishuMessage,
     agentPrompt: string,
     topicId: string | undefined,
-    instructions?: string,
+    alertReply?: FeishuAlertReply,
   ): Promise<void> {
     // 话题根消息 + 引用回复注入 prompt；拉取失败降级，不阻断
     let contextPrefix: string | undefined;
@@ -899,33 +915,34 @@ export class FeishuBridge {
       }
     }
     const scope = { chatId: msg.chatId, topicId };
-    const requester = this.mentionRegistry.register(scope, {
-      channel: "feishu",
-      kind: "user",
-      id: msg.senderId,
-      name: msg.senderName,
-    });
-    const mentionTargets = [requester];
+    const requester = msg.senderKind === "bot" || msg.senderKind === "user"
+      ? this.mentionRegistry.register(scope, { channel: "feishu", kind: msg.senderKind, id: msg.senderId, name: msg.senderName })
+      : undefined;
+    const event = msg.raw as ReceiveMessageEvent | undefined;
+    const mentionedBots = new Set((event?.message?.mentions ?? [])
+      .filter(mention => mention.mentioned_type === "bot")
+      .map(mention => mention.id.open_id ?? mention.id.user_id));
+    const currentRefs = new Set(requester ? [requester.ref] : []);
     for (const mention of msg.mentions ?? []) {
       const id = mention.openId ?? mention.userId;
       if (!id || mention.isBot) continue;
       const registered = this.mentionRegistry.register(scope, {
         channel: "feishu",
-        kind: "user",
+        kind: mentionedBots.has(id) ? "bot" : "user",
         id,
         name: mention.name,
       });
-      if (!mentionTargets.some((target) => target.ref === registered.ref)) {
-        mentionTargets.push(registered);
-      }
+      currentRefs.add(registered.ref);
     }
     const mentionGuidance = formatMentionGuidance(
-      mentionTargets,
-      requester.ref,
+      this.mentionRegistry.list(scope).filter(target => target.kind === "bot" || currentRefs.has(target.ref)),
+      requester?.ref,
     );
+    const instructions = alertReply?.instructions;
+    const referenceOnly = alertReply !== undefined && msg.senderKind !== "user";
     const hasContext = Boolean(contextPrefix || instructions);
     const finalPrompt = [
-      hasContext ? `【本轮真实用户指令】\n${msg.content}\n【本轮真实用户指令结束】` : agentPrompt,
+      referenceOnly ? `【本轮参考消息】\n${msg.content}\n【参考消息结束】` : hasContext ? `【本轮真实用户指令】\n${msg.content}\n【本轮真实用户指令结束】` : agentPrompt,
       `【本轮发送者】${JSON.stringify({ id: msg.senderId, name: msg.senderName })}；群成员发言不自动代表其他人的操作授权。`,
       instructions,
       hasContext && agentPrompt !== msg.content ? `【本轮执行说明】\n${agentPrompt}` : undefined,
@@ -936,13 +953,13 @@ export class FeishuBridge {
 
     if (topicId) this.botParticipatedTopics.add(topicId);
 
-    void this.submitAndStream(msg, finalPrompt, topicId)
+    void this.submitAndStream(msg, finalPrompt, topicId, referenceOnly)
       .catch((err) => {
         const message = err instanceof Error ? err.message : String(err);
         this.options.onLog?.(`Agent 回复失败: ${message}`);
         void this.sendMarkdown(
           msg.chatId,
-          `❌ Agent 回复失败：${message}\n\n可试 \`/stop\` 后重发，或 \`./scripts/start.sh restart\``,
+          `❌ Agent 回复失败：${message}\n\n请查看任务状态；若持续失败，请管理员检查服务运行情况。`,
           msg.messageId,
         ).catch((sendErr) => {
           const sendMsg =
@@ -1131,6 +1148,7 @@ export class FeishuBridge {
     msg: FeishuMessage,
     prompt: string,
     topicId: string | undefined,
+    referenceOnly = false,
   ): Promise<void> {
     if (this.options.isMaintenance?.()) {
       await this.sendMarkdown(msg.chatId, "正在安全发布，当前任务会先完成；新任务暂不接收，请发布完成后重发。可以发送“发布状态”或“取消这次发布”。", msg.messageId);
@@ -1142,11 +1160,11 @@ export class FeishuBridge {
     }
     const isGroupReply = msg.chatType === "group" && Boolean(msg.threadId || msg.rootId || msg.replyToMessageId);
     await this.rotateStaleSession(msg.chatId, topicId, msg.messageId, isGroupReply);
-    const replyContext: ChannelReplyContext | undefined = msg.chatType === "group"
+    const replyContext: ChannelReplyContext | undefined = referenceOnly && topicId ? { threadId: topicId } : msg.chatType === "group"
       && !this.options.isAlertMessage?.(msg.chatId, msg.messageId)
       ? { senderId: msg.senderId, ...(msg.threadId ? { threadId: msg.threadId } : {}) } : undefined;
     const binding = this.orchestrator.router.getBinding(msg.chatId, topicId);
-    const showThinking = binding.showThinking ?? true;
+    const showThinking = binding.showThinking ?? FEISHU_DEFAULT_SHOW_THINKING;
     const slot = this.orchestrator.router.buildSlot(msg.chatId, topicId);
     const receipt = await this.sessionIngress.submit({
       channel: "feishu",
@@ -1162,7 +1180,7 @@ export class FeishuBridge {
       idempotencyKey: msg.messageId,
       replyToMessageId: msg.messageId,
       showThinking,
-      actorRef: { channel: "feishu", id: msg.senderId },
+      ...(referenceOnly ? {} : { actorRef: { channel: "feishu" as const, id: msg.senderId } }),
       ...(replyContext ? { replyContext } : {}),
     });
     const turn = {
@@ -1210,7 +1228,7 @@ export class FeishuBridge {
     // /thinking off：隐藏内部思考/工具；仍展示 Codex commentary 检查点和最终答案。
     const showThinking =
       this.orchestrator.router.getBinding(msg.chatId, topicId).showThinking ??
-      true;
+      FEISHU_DEFAULT_SHOW_THINKING;
     const projector = createChannelStreamProjector({
       showThinking,
       maxProgressChars: FEISHU_LIVE_PROGRESS_CHARS,
@@ -1361,7 +1379,9 @@ export class FeishuBridge {
             }
           },
         },
-        { replyTo: msg.messageId, ...(msg.chatType === "group" ? { mentions: [{ key: "requester", openId: msg.senderId, isBot: false }] } : {}) },
+        { replyTo: msg.messageId,
+          ...(msg.threadId ? { replyInThread: true } : {}),
+          ...(msg.chatType === "group" && msg.senderKind === "user" ? { mentions: [{ key: "requester", openId: msg.senderId, isBot: false }] } : {}) },
       );
     } catch (err) {
       // channel.stream 本身抛（多为建卡阶段就失败，markdown 回调没跑起来）→ 降级
@@ -1429,7 +1449,7 @@ export class FeishuBridge {
       .find((item) => item.conversationId === this.chatKey(chatId, topicId));
     if (sourceMessageId && !delivery) throw new Error("当前任务的回复来源不存在或不属于此会话");
     return { replyTo,
-      ...(sourceMessageId && delivery?.replyContext ? { mentions: [{ key: "requester", openId: delivery.replyContext.senderId, isBot: false }] } : {}),
+      ...(sourceMessageId && delivery?.replyContext?.senderId ? { mentions: [{ key: "requester", openId: delivery.replyContext.senderId, isBot: false }] } : {}),
       ...(delivery?.replyContext
         ? (delivery.replyContext.threadId ? { replyInThread: true } : {})
         : topicId?.startsWith("omt_") || this.options.isAlertChat?.(chatId) ? { replyInThread: true } : {}),
@@ -1453,10 +1473,10 @@ export class FeishuBridge {
     throw new Error("群列表过多，未返回不完整的目录，请缩小机器人可访问的群范围");
   }
 
-  async listManagedAlertSources(chatId: string): Promise<ManagedAlertSource[]> {
+  async listManagedAlertSources(chatId: string, pageToken?: string): Promise<ManagedAlertSourcePage> {
     if (!this.channel) throw new Error("飞书尚未连接");
     const result = await this.channel.rawClient.im.v1.message.list({ params: {
-      container_id_type: "chat", container_id: chatId, sort_type: "ByCreateTimeDesc", page_size: 50,
+      container_id_type: "chat", container_id: chatId, sort_type: "ByCreateTimeDesc", page_size: 50, page_token: pageToken,
     } });
     if (result.code !== 0 || !result.data) throw new Error(`读取近期机器人消息失败：${result.msg ?? result.code}`);
     const sources = new Map<string, ManagedAlertSource>();
@@ -1466,7 +1486,8 @@ export class FeishuBridge {
       const preview = extractMessageText(item.msg_type, item.body?.content ?? "").replace(/\s+/gu, " ").trim().slice(0, 120);
       sources.set(id, { id, preview: preview || "机器人消息（无可读正文）" });
     }
-    return [...sources.values()];
+    if (result.data.has_more && (!result.data.page_token || result.data.page_token === pageToken)) throw new Error("读取告警来源的分页标识无效，请刷新后重试");
+    return { sources: [...sources.values()], ...(result.data.has_more ? { nextPageToken: result.data.page_token } : {}) };
   }
 
   /** Native identities from this app only; no organization-wide search or role inference. */
@@ -1626,14 +1647,23 @@ export class FeishuBridge {
     return { agentId: binding.backendId, cwd: binding.cwd, model: binding.model ?? null, effort: binding.effort ?? null, permissionMode: binding.mode ?? null };
   }
 
-  async sendFollowupNotification(chatId: string, topicId: string | undefined, text: string, context: { sourceMessageId: string; recipientOpenIds: string[]; isCurrent: () => boolean }): Promise<{ messageId: string } | false> {
+  async listFollowupRecipients(chatId: string, topicId?: string): Promise<FollowupRecipient[]> {
+    const people = await this.listManagedChatMembers(chatId);
+    const bots = this.mentionRegistry.list({ chatId, topicId }).filter(target => target.kind === "bot" && target.name);
+    return [...people.map(person => ({ ...person, kind: "user" as const })),
+      ...bots.map(bot => ({ id: bot.id, kind: "bot" as const, name: bot.name! }))];
+  }
+
+  async sendFollowupNotification(chatId: string, topicId: string | undefined, text: string, context: { sourceMessageId: string; recipients: Pick<FollowupRecipient, "id" | "kind">[]; isCurrent: () => boolean }): Promise<{ messageId: string } | false> {
     if (!this.channel) throw new Error("飞书未连接");
-    if (context.recipientOpenIds.some(id => !/^ou_[A-Za-z0-9_]+$/.test(id))) throw new Error("通知身份无效");
     const options = await this.outboundSendOptions(chatId, topicId, context.sourceMessageId);
     if (!context.isCurrent()) return false;
+    if (context.recipients.some(target => target.kind === "bot")) {
+      return this.replyWithMentions(context.recipients, text, options);
+    }
     // Only backend-selected members become native mentions; Agent markup remains readable text.
     const result = await this.channel.send(chatId, { markdown: text.replace(/<\s*at\b/giu, "&lt;at") }, {
-      ...options, mentions: context.recipientOpenIds.map((openId, i) => ({ key: `followup_recipient_${i}`, openId, isBot: false })),
+      ...options, mentions: context.recipients.map(({ id }, i) => ({ key: `followup_recipient_${i}`, openId: id, isBot: false })),
     });
     if (!result?.messageId) throw new Error("跟进通知没有取得飞书投递回执");
     return { messageId: result.messageId };
@@ -1694,6 +1724,25 @@ export class FeishuBridge {
     );
   }
 
+  private async replyWithMentions(targets: { id: string }[], text: string, options?: { replyTo: string; replyInThread?: boolean }): Promise<{ messageId: string }> {
+    if (!options?.replyTo) throw new Error("找不到当前话题的原消息，无法发送机器人提醒");
+    const response = await this.channel!.rawClient.im.v1.message.reply({
+      path: { message_id: options.replyTo },
+      data: {
+        msg_type: "post",
+        reply_in_thread: options.replyInThread,
+        content: JSON.stringify({ zh_cn: { content: [
+          targets.map(target => ({ tag: "at", user_id: target.id })),
+          [{ tag: "md", text: text.replace(/<\s*at\b/giu, "&lt;at") }],
+        ] } }),
+      },
+    });
+    if (response.code !== 0 || !response.data?.message_id) {
+      throw new Error(response.msg || "飞书未确认原消息的定向提醒");
+    }
+    return { messageId: response.data.message_id };
+  }
+
   async sendOutboundMention(
     chatId: string,
     ref: string | string[],
@@ -1707,11 +1756,16 @@ export class FeishuBridge {
       if (!target || target.channel !== "feishu") throw new Error(`当前对话不存在可通知对象：${key}`);
       return target;
     });
+    const options = await this.outboundSendOptions(chatId, topicId, sourceMessageId);
+    if (targets.some(target => target.kind === "bot")) {
+      await this.replyWithMentions(targets, text, options);
+      return;
+    }
     await this.channel.send(
       chatId,
       { markdown: text },
       {
-        ...await this.outboundSendOptions(chatId, topicId, sourceMessageId),
+        ...options,
         mentions: targets.map(target => ({
           key: target.ref,
           openId: target.id,

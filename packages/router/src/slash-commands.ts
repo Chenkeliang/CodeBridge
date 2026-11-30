@@ -19,6 +19,7 @@ import { compactProjectPath, formatSessionLine, formatSessionListFooter, formatS
 import type { SessionRouter } from "./session-router.js";
 
 export interface SlashContext {
+  defaultShowThinking?: boolean;
   chatId: string;
   topicId?: string;
   senderId: string;
@@ -366,7 +367,7 @@ export async function handleSlashCommand(
           `**effort**: ${runOpts.effort ?? "(ACP 默认)"}${binding.effort ? " _(会话覆盖)_" : profile?.effort ? " _(配置默认)_" : ""}`,
           `**mode/permission**: ${runOpts.mode ?? "(ACP 默认)"}${binding.mode ? " _(会话覆盖)_" : profile?.claudePermissionMode ? " _(配置默认)_" : ""}`,
           `**additionalDirectories**: ${binding.additionalDirectories?.length ? binding.additionalDirectories.join(", ") : "(none)"}`,
-          `**thinking**: ${(binding.showThinking ?? true) ? "on（显示思考/工具过程）" : "off（隐藏内部思考/工具，保留进度与最终答案）"}`,
+          `**thinking**: ${(binding.showThinking ?? ctx.defaultShowThinking ?? true) ? "on（显示思考/工具过程）" : "off（隐藏内部思考/工具，保留进度与最终答案）"}`,
           `**sessionId**: ${sessionId ?? "(none)"}`,
           `**activeRun**: ${activeRunId ?? "(none)"}`,
           `**runnerActive**: ${activeRunId ? "是（请稍候再追问；需要中断请发 `/stop`）" : "否"}`,
@@ -1032,7 +1033,7 @@ function invalidLiveValue(
 }
 
 function handleThinking(ctx: SlashContext, arg: string): SlashResult {
-  const current = ctx.router.getBinding(ctx.chatId, ctx.topicId).showThinking ?? true;
+  const current = ctx.router.getBinding(ctx.chatId, ctx.topicId).showThinking ?? ctx.defaultShowThinking ?? true;
   const a = arg.trim().toLowerCase();
 
   if (!a || a === "list" || a === "status") {

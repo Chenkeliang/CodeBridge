@@ -15,6 +15,7 @@ export interface ManagedChannel {
 export interface ManagedChat { id: string; name: string }
 /** The sample is a recent message, not a verified bot display name. */
 export interface ManagedAlertSource { id: string; preview: string }
+export interface ManagedAlertSourcePage { sources: ManagedAlertSource[]; nextPageToken?: string }
 export interface ManagedAlert {
   channel?: "feishu";
   chatId: string; name?: string; senderAppIds: string[]; approverOpenIds: string[]; responsibleOpenIds?: string[];

@@ -3,7 +3,7 @@ import { assertOutboundFileInHome } from "@codebridge/channel-feishu";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import type { AgentEvent, AppConfig, AgentTaskAttempt, AgentTaskAttemptDetail, AgentTaskDefinition, AgentTaskDraft, AgentTaskOptions, AgentTaskTarget, TaskFile, TaskNotice, TaskPreflight, AgentTaskFollowup, FollowupObservation } from "@codebridge/core";
+import type { AgentEvent, AppConfig, AgentTaskAttempt, AgentTaskAttemptDetail, AgentTaskDefinition, AgentTaskDraft, AgentTaskOptions, AgentTaskTarget, TaskFile, TaskNotice, TaskPreflight, AgentTaskFollowup, FollowupRecipient, FollowupObservation } from "@codebridge/core";
 import type { AgentProfile, SessionCatalogStore } from "@codebridge/session-catalog";
 import { classifyQueuedRun, type SessionCoordinator, type SubmitTurnResult } from "@codebridge/session-coordinator";
 import type { RunExecutor } from "@codebridge/run-executor";
@@ -32,8 +32,8 @@ export interface AgentTaskServiceOptions {
   pendingPermissions?: () => Promise<PendingAgentPermission[]>;
   send: (target: AgentTaskTarget, text: string) => Promise<void>;
   sendFile?: (target: AgentTaskTarget, file: string) => Promise<void>;
-  feishuMembers?: (chatId: string) => Promise<Array<{ id: string; name: string }>>;
-  sendFollowup?: (target: AgentTaskTarget, text: string, context: { sourceMessageId: string; recipientOpenIds: string[]; isCurrent: () => boolean }) => Promise<{ messageId: string } | false>;
+  followupRecipients?: (chatId: string, topicId?: string) => Promise<FollowupRecipient[]>;
+  sendFollowup?: (target: AgentTaskTarget, text: string, context: { sourceMessageId: string; recipients: Pick<FollowupRecipient, "id" | "kind">[]; isCurrent: () => boolean }) => Promise<{ messageId: string } | false>;
   cancelRun?: (runId: string) => void;
   followupOptions?: (target: AgentTaskTarget) => { agentId: string; cwd: string; model: string | null; effort: string | null; permissionMode: string | null };
   followupIsClosed?: (target: AgentTaskTarget) => boolean;
@@ -117,15 +117,15 @@ export class AgentTaskService {
     if (source.run.status !== "running") throw new Error("只能从当前正在执行的飞书请求创建跟进");
     if (!this.options.sendFollowup || typeof (this.options.cancelRun ?? this.options.executor.cancelRun) !== "function") throw new Error("当前实例未接通跟进投递与停止能力");
     if (!source.origin.isGroup && ((draft.notifyNames?.length ?? 0) || (draft.allowedNotifyNames?.length ?? 0))) throw new Error("私聊跟进只能回原私聊；通知其他成员请在群里发起");
-    const members = source.origin.isGroup ? await this.options.feishuMembers?.(source.target.chatId!) : [];
+    const members = source.origin.isGroup ? await this.options.followupRecipients?.(source.target.chatId!, source.target.topicId) : [];
     if (source.origin.isGroup && !members) throw new Error("当前实例不能核实群成员");
-    if (source.origin.isGroup && source.origin.creatorId.startsWith("ou_") && !members!.some(m => m.id === source.origin.creatorId)) throw new Error("原发起人已不在当前群，未创建跟进");
+    if (source.origin.isGroup && source.origin.creatorId.startsWith("ou_") && !members!.some(m => m.kind === "user" && m.id === source.origin.creatorId)) throw new Error("原发起人已不在当前群，未创建跟进");
     const names = [...new Set([...(draft.notifyNames ?? []), ...(draft.allowedNotifyNames ?? [])])];
     const recipients: AgentTaskFollowup["recipients"] = [];
     for (const name of names) {
-      const matches = [...new Map(members!.filter((m) => m.name.trim() === name && m.id.startsWith("ou_")).map((m) => [m.id, m])).values()];
+      const matches = [...new Map(members!.filter(m => m.name.trim() === name).map(m => [`${m.kind}:${m.id}`, m])).values()];
       if (matches.length !== 1) throw new Error(matches.length ? `本群有同名成员“${name}”，请确认具体对象` : `本群未找到“${name}”，未改派其他人`);
-      recipients.push({ name, id: matches[0]!.id });
+      recipients.push({ ...matches[0]!, name });
     }
     const defaultRecipientIds = draft.notifyNames !== undefined ? recipients.filter((m) => draft.notifyNames!.includes(m.name)).map((m) => m.id) : source.defaultRecipientIds;
     const definition: AgentTaskDraft = { name: draft.name, prompt: draft.prompt, agentId: source.session.agentId, cwd: source.session.cwd ?? "", skills: draft.skills ?? [],
@@ -302,7 +302,7 @@ export class AgentTaskService {
         agentIds: skill.targets.filter((target) => ["linked", "follows_global"].includes(target.state)).map((target) => target.agent_id) })),
       targets, defaultCwd: config.workspaces?.default ?? config.workspaces?.root ?? "", timezone: Intl.DateTimeFormat().resolvedOptions().timeZone };
   }
-  async setEnabled(id: string, version: number, enabled: boolean, checkRevision: () => void, acknowledgeUnknown = false): Promise<AgentTaskDefinition> {
+  async setEnabled(id: string, version: number, enabled: boolean, checkRevision: () => void, acknowledgedAttemptId?: string): Promise<AgentTaskDefinition> {
     const task = this.store.get(id);
     if (!task) throw new Error("定时任务不存在");
     if (task.followup) {
@@ -316,7 +316,7 @@ export class AgentTaskService {
       if (checks.some((check) => !check.ok)) throw new Error(checks.filter((check) => !check.ok).map((check) => check.message).join("；"));
     }
     checkRevision();
-    return this.store.setEnabled(id, version, enabled, this.now(), acknowledgeUnknown);
+    return this.store.setEnabled(id, version, enabled, this.now(), acknowledgedAttemptId);
   }
   /** The executor calls this immediately before entering the selected Agent, including queue resumes. */
   async prepareRunRequest(run: Run, request: import("@codebridge/core").RunRequest): Promise<import("@codebridge/core").RunRequest> {
@@ -338,16 +338,16 @@ export class AgentTaskService {
     return { ...request, prompt: origin + history + followupPrompt, sessionKey: { ...request.sessionKey, backendId: attempt.definition.agentId, cwd: attempt.definition.cwd },
       model: attempt.definition.model ?? undefined, effort: attempt.definition.effort ?? undefined, mode: attempt.definition.permissionMode ?? undefined, acpConfig: {}, additionalDirectories: [] };
   }
-  async runNow(id: string, version: number, key: string, acknowledgeUnknown = false, retryOf?: string): Promise<AgentTaskAttempt> {
+  async runNow(id: string, version: number, key: string, acknowledgedAttemptId?: string, retryOf?: string): Promise<AgentTaskAttempt> {
     if (this.options.isMaintenance?.()) throw new TaskConflictError("服务正在维护或切换连接，请结束后重试");
     const task = this.store.get(id);
     if (!task) throw new Error("定时任务不存在");
     if (task.followup && (task.followup.status !== "waiting" || new Date(task.followup.deadlineAt) <= this.now())) throw new TaskConflictError("跟进已结束或到期，不能重新运行");
     const previous = retryOf ? this.store.getAttempt(retryOf) : undefined;
     if (retryOf && (!previous || previous.taskId !== id || !ended.has(previous.status) || previous.status === "skipped")) throw new Error("只能重新执行此任务已结束的运行记录");
-    if ((previous?.status === "interrupted" || previous?.outcomeUncertain) && !acknowledgeUnknown) throw new TaskConflictError("上次执行结果不明，请核对后明确确认重新执行");
+    if ((previous?.status === "interrupted" || previous?.outcomeUncertain) && previous.id !== acknowledgedAttemptId) throw new TaskConflictError("上次执行结果不明，请核对后明确确认重新执行");
     const attempt = this.store.claim(id, { key: `${retryOf ? "retry" : "manual"}:${key}`, trigger: retryOf ? "retry" : "manual", scheduledAt: this.now().toISOString(), now: this.now(),
-      expectedVersion: version, retryOf, definition: task.followup ? this.followupDefinition(task) : previous?.definition, acknowledgeUnknown });
+      expectedVersion: version, retryOf, definition: task.followup ? this.followupDefinition(task) : previous?.definition, acknowledgedAttemptId });
     if (!attempt) throw new TaskConflictError("任务状态已改变，请刷新后重试");
     await this.admit(attempt);
     return this.store.getAttempt(attempt.id)!;
@@ -535,21 +535,21 @@ export class AgentTaskService {
         const isCurrent = () => kind === "resend" || (this.store.get(attempt.taskId)?.followup?.status === status && status !== "cancelled" && !this.options.followupIsClosed?.(target)
           && (kind !== "progress" || this.store.get(attempt.taskId)?.followup?.lastObservationKey === key));
         let problem: string | undefined;
-        let ids = kind === "approval" ? [] : notifyNames === undefined ? [...followup.defaultRecipientIds] : followup.recipients.filter(r => notifyNames.includes(r.name)).map(r => r.id);
-        if (followup.origin.isGroup && ids.length) {
+        const ids = kind === "approval" ? [] : notifyNames === undefined ? [...followup.defaultRecipientIds] : followup.recipients.filter(r => notifyNames.includes(r.name)).map(r => r.id);
+        const recipients: Pick<FollowupRecipient, "id" | "kind">[] = followup.origin.isGroup ? ids.map(id => ({
+          id, kind: followup.recipients.find(recipient => recipient.id === id)?.kind ?? "user",
+        })) : [];
+        if (recipients.length) {
           try {
-            const members = await this.options.feishuMembers!(target.chatId!);
-            for (const name of followup.recipients.filter(r => ids.includes(r.id)).map(r => r.name)) {
-              const matches = [...new Map(members.filter(m => m.name.trim() === name).map(m => [m.id, m])).values()];
-              const expected = followup.recipients.find(r => r.name === name);
-              if (matches.length !== 1 || matches[0]!.id !== expected?.id) problem = `本群无法唯一确认“${name}”的原定身份，请在本话题核对；未改派其他人。`;
+            const available = await this.options.followupRecipients!(target.chatId!, target.topicId);
+            if (!recipients.every(target => available.some(member => member.id === target.id && member.kind === target.kind))) {
+              problem = "原话题无法核实原定通知对象，请核对身份。";
             }
-            if (ids.some(id => !members.some(m => m.id === id))) problem = "当前群找不到原定通知对象，请核对成员身份；未改派其他人。";
-          } catch { problem = "群成员查询失败，未发送定向提醒；请在本话题核对。"; }
+          } catch { problem = "通知对象查询失败，请在本话题核对。"; }
         }
-        if (problem) { ids = []; notice.error = problem; notice.text += `\n\n未发送定向提醒：${problem}`; }
+        if (problem) { notice.error = problem; notice.text += `\n\n未发送定向提醒：${problem}`; }
         if (!isCurrent()) { notice.state = "suppressed"; return; }
-        const sent = await this.options.sendFollowup!(target, notice.text, { sourceMessageId: followup.origin.sourceMessageId, recipientOpenIds: followup.origin.isGroup ? ids : [], isCurrent });
+        const sent = await this.options.sendFollowup!(target, notice.text, { sourceMessageId: followup.origin.sourceMessageId, recipients: problem ? [] : recipients, isCurrent });
         if (!sent) { notice.state = "suppressed"; return; }
         notice.messageId = sent.messageId;
         if (problem) { notice.state = "failed"; return; }

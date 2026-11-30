@@ -39,7 +39,7 @@ function fixture(connectionFactory?: (store: ConfigStore) => ChannelConnections)
   }, env: { UNIT_FEISHU_SECRET: "fixture-feishu-secret", UNIT_RUNNER_SECRET: token, UNIT_TELEGRAM_SECRET: "fixture-telegram-secret" } } });
   const members = vi.fn().mockResolvedValue([{ id: "ou_fixture_new", name: "Fixture member" }]);
   const chats = vi.fn().mockResolvedValue([{ id: "oc_fixture", name: "Fixture group" }, { id: "oc_other", name: "Other group" }]);
-  const sources = vi.fn().mockResolvedValue([{ id: "cli_fixture_alarm", preview: "Synthetic alarm" }]);
+  const sources = vi.fn().mockResolvedValue({ sources: [{ id: "cli_fixture_alarm", preview: "Synthetic alarm" }] });
   const app = createManagementApp({ dataDir, store, token, members, chats, sources, connections: connectionFactory?.(store), local: new LocalTaskManager({ dataDir, home: root, platform: "darwin", run: vi.fn(() => "") }), runbooks: new ManagedRunbooks(dataDir) });
   const request = (url: string, method = "GET", body?: unknown, revision?: string, origin?: string) => app.request(`/v1/management${url}`, { method,
     headers: { authorization: `Bearer ${token}`, ...(revision ? { "if-match": revision } : {}), ...(origin ? { origin } : {}), "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
@@ -103,7 +103,7 @@ describe("local channel/task management", () => {
     expect(response.status).toBe(200); expect(fs.readFileSync(statePath, "utf8")).toBe(original); expect(fs.readFileSync(f.runbook, "utf8")).toBe(rule);
     const monitor = new FeishuAlertMonitor({ statePath, config: () => f.store.get().feishu.alertMonitor,
       transport: { readAlertMessages: vi.fn().mockResolvedValue({ messages: [], hasMore: false }), investigateAlert: vi.fn(), isAlertActive: vi.fn().mockResolvedValue(false) }, log: vi.fn() });
-    const message = { messageId: "om_reply", chatId: "oc_fixture", chatType: "group" as const, senderId: "ou_fixture_old", content: "/approve", rootId: "om_fixture" };
+    const message = { messageId: "om_reply", chatId: "oc_fixture", chatType: "group" as const, senderKind: "user" as const, senderId: "ou_fixture_old", content: "/approve", rootId: "om_fixture" };
     expect((await monitor.prepareReply(message, "om_fixture"))?.allowed).toBe(false);
     expect((await monitor.prepareReply({ ...message, senderId: "ou_fixture_new" }, "om_fixture"))?.allowed).toBe(true);
   });
@@ -191,7 +191,7 @@ it("saves responsible people independently and uses current recipients for exist
   expect(notifyAlertOwner).toHaveBeenLastCalledWith("oc_fixture", "om_fixture", ["ou_next"], expect.any(String), "om_fixture", expect.any(Function));
   await monitor.setStatus("oc_fixture", "om_fixture", "waiting", "Synthetic decision");
   expect(notifyAlertOwner).toHaveBeenLastCalledWith("oc_fixture", "om_fixture", ["ou_fixture_old"], expect.any(String), "om_fixture", expect.any(Function));
-  expect((await monitor.prepareReply({ messageId: "om_answer", chatId: "oc_fixture", chatType: "group", senderId: "ou_next", content: "/approve" }, "om_fixture"))?.allowed).toBe(false);
+  expect((await monitor.prepareReply({ messageId: "om_answer", chatId: "oc_fixture", chatType: "group", senderKind: "user" as const, senderId: "ou_next", content: "/approve" }, "om_fixture"))?.allowed).toBe(false);
   const last = await f.snapshot();
   expect((await f.request("/alerts/oc_fixture", "PUT", { ...last.alerts[0], responsibleOpenIds: [] }, last.revision)).status).toBe(400);
 });
