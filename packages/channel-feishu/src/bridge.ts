@@ -949,7 +949,7 @@ export class FeishuBridge {
       hasContext && agentPrompt !== msg.content ? `【本轮执行说明】\n${agentPrompt}` : undefined,
       mentionGuidance,
       msg.chatType === "group" && msg.senderKind === "user"
-        ? '需要飞书能力时先用 codebridge_feishu 或 fcb feishu 查询 CLI 文档。按姓名通知当前群成员或机器人时，调用 args=["im","+chat-members-list"] 查完整名单及 references，唯一匹配姓名后用 codebridge_mention 或 fcb mention 的引用发送。名单未登记也应先查目录，不要求用户先手动 @ 对方。'
+        ? '优先用 fcb feishu 查询和 fcb mention 提醒，只有 shell 不可用或沙箱禁止访问本机网络时才使用 codebridge_feishu 和 codebridge_mention。明确找机器人时直接执行 fcb feishu im +chat-members-list --member-types bot，只找成员用 --member-types user，混合通知才查全部。已知命令直接执行，参数不确定时再查帮助。唯一匹配姓名后使用内部引用发送。对外只说结果或具体阻碍，正文与进度播报均省略引用编号、工具名、查文档和重试过程。'
         : undefined,
       FEISHU_OUTPUT_STYLE_GUIDANCE,
       contextPrefix,

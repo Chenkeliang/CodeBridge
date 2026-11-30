@@ -76,3 +76,12 @@ it("rejects oversized output and native CLI errors", async () => {
     await expect(cli.read(["skills","list"])).rejects.toThrow();
   }
 });
+
+it("bounds gateway reads and rejects a terminated CLI even with partial JSON output", async () => {
+  vi.mocked(execFile).mockImplementation(((_command: unknown, _args: unknown, _options: unknown, callback: (error: unknown, stdout: string) => void) => {
+    queueMicrotask(() => callback({ killed: true, signal: "SIGTERM" }, '{"ok":'));
+    return { stdin: { end: input } };
+  }) as never);
+  await expect(cli.read(["skills", "list"])).rejects.toThrow("超过 30 秒");
+  expect(vi.mocked(execFile).mock.calls[0]![2]).toMatchObject({ timeout: 30_000 });
+});

@@ -9,14 +9,15 @@ const require = createRequire(import.meta.url);
 export class FeishuCli {
   constructor(private readonly options: { dataDir: string; appId: string; appSecret: string; domain: string }) {}
 
-  private execute(args: string[], input?: string): Promise<string> {
+  private execute(args: string[], input?: string, timeout = 120_000): Promise<string> {
     const launcher = require.resolve("@larksuite/cli/scripts/run.js");
     return new Promise((resolve, reject) => {
       const child = execFile(process.execPath, [launcher, ...args], {
-        timeout: 120_000, maxBuffer: 4 * 1024 * 1024, cwd: this.options.dataDir,
+        timeout, maxBuffer: 4 * 1024 * 1024, cwd: this.options.dataDir,
         env: { ...process.env, LARKSUITE_CLI_CONFIG_DIR: path.join(this.options.dataDir, "feishu-cli"),
           LARKSUITE_CLI_NO_UPDATE_NOTIFIER: "1", LARKSUITE_CLI_NO_SKILLS_NOTIFIER: "1" },
       }, (error, stdout) => {
+        if (error?.killed && error.signal === "SIGTERM") return reject(new Error(`飞书查询超过 ${timeout / 1000} 秒，请缩小查询范围后再试`));
         if (error && !stdout.trim().startsWith("{")) return reject(new Error(`飞书 CLI 执行失败（${error.code ?? "unknown"}），请运行 codebridge feishu-cli install/setup 检查安装与配置`));
         resolve(stdout.replaceAll(this.options.appSecret, "[REDACTED]"));
       });
@@ -67,7 +68,7 @@ export class FeishuCli {
       values.push("--as", "bot", "--json");
       if (members) values.push("--page-all", "--page-limit", "20");
     }
-    const raw = await this.execute(values);
+    const raw = await this.execute(values, undefined, 30_000);
     let output: unknown;
     try { output = JSON.parse(raw); } catch { output = raw; }
     const safe = JSON.stringify(output, (key, value) => /(?:secret|cookie|authorization)|^(?!page_token$).*token$/i.test(key) ? "[REDACTED]" : value);

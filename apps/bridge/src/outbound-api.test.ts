@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { SqliteEventStore } from "@codebridge/work-items";
 import type { OutboundPublisher, OutboundRoute } from "./outbound-publishers.js";
@@ -387,4 +387,28 @@ describe("Feishu CLI gateway caller boundary", () => {
     expect(calls).toHaveLength(2);
     expect((await app.request(post("/v1/feishu-cli/exec",{runId:"run_example",args:["skills","list"]},"wrong"))).status).toBe(401);
   });
+});
+
+it("logs only a verified Run, safe command label, status and elapsed time", async () => {
+  const log = vi.spyOn(console, "info").mockImplementation(() => {});
+  const { bridge } = makeApp({ readFeishuCli: async (args) => {
+    if (args[0] !== "im") throw new Error("fixture-sensitive-error");
+    return { output: "fixture-message" };
+  } });
+  const store = {
+    getRun: (id: string) => id === "run_fixture" ? { id, status: "running", turnId: "turn_fixture" } : undefined,
+    listDeliveries: (channel: string) => channel === "feishu" ? [{ runId: "run_fixture", turnId: "turn_fixture", conversationId: "oc_fixture|omt_fixture", replyToMessageId: "om_fixture" }] : [],
+  } as unknown as SqliteEventStore;
+  const app = createOutboundApp(bridge, TOKEN, { workItemStore: store });
+  try {
+    const call = (runId: string, args: string[]) => app.request(post("/v1/feishu-cli/exec", { runId, args, text: "fixture-user-text" }));
+    expect((await call("run_fixture", ["im", "+chat-members-list", "--member-types", "bot"])).status).toBe(200);
+    expect((await call("run_fixture", ["schema", "fixture-sensitive-param"])).status).toBe(400);
+    expect((await call("fixture-secret-id", ["skills", "list"])).status).toBe(403);
+    expect(log.mock.calls.map(([line]) => JSON.parse(line as string))).toEqual([
+      { event: "feishu_cli_exec", runId: "run_fixture", command: "im +chat-members-list", status: "ok", ms: expect.any(Number) },
+      { event: "feishu_cli_exec", runId: "run_fixture", command: "schema", status: "error", ms: expect.any(Number) },
+      { event: "feishu_cli_exec", command: "unknown", status: "error", ms: expect.any(Number) },
+    ]);
+  } finally { log.mockRestore(); }
 });

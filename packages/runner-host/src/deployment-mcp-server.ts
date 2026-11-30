@@ -37,9 +37,14 @@ export function createDeploymentMcpServer(deployment?: DeploymentMcpContext): Mc
       try {
         const response = await fetch(deployment.api + tool.route, { method: "POST", redirect: "error",
           headers: { authorization: `Bearer ${deployment.token}`, "content-type": "application/json" },
-          body: JSON.stringify({ ...input, runId: deployment.runId }), signal: AbortSignal.timeout(125000) });
+          body: JSON.stringify({ ...input, runId: deployment.runId }), signal: AbortSignal.timeout(35_000) });
         return { isError: !response.ok, content: [{ type: "text" as const, text: await response.text() }] };
-      } catch { return { isError: true, content: [{ type: "text" as const, text: "飞书工具结果尚未确认，请检查任务状态。" }] }; }
+      } catch (error) {
+        const text = error instanceof Error && error.name === "TimeoutError"
+          ? "等待飞书操作超过 35 秒，结果尚未确认。请先核对结果，避免重复发送。"
+          : "飞书操作结果尚未确认，请检查任务状态。";
+        return { isError: true, content: [{ type: "text" as const, text }] };
+      }
     });
   }
   if (deployment) server.registerTool("codebridge_deploy", {

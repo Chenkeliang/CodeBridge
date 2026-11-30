@@ -11,8 +11,10 @@ import {
 } from "typescript";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
+  createDeploymentMcpServer,
   createDeploymentMcpServerConfig,
 } from "./deployment-mcp-server.js";
 
@@ -171,4 +173,30 @@ describe("deployment MCP transport", () => {
       }
     } finally { await client.close(); }
   });
+});
+
+it("returns a readable timeout before the MCP deadline for both Feishu tools", async () => {
+  const timeout = vi.spyOn(AbortSignal, "timeout");
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockRejectedValue(new DOMException("simulated deadline", "TimeoutError"));
+  const server = createDeploymentMcpServer({ api: "http://127.0.0.1:1", token: "fixture", runId: "run_fixture" });
+  const client = new Client({ name: "feishu-timeout-test", version: "1" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    for (const [name, args] of [
+      ["codebridge_feishu", { args: ["skills", "list"] }],
+      ["codebridge_mention", { ref: "b1", text: "示例" }],
+    ] as const) {
+      const result = await client.callTool({ name, arguments: args });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result.content)).toContain("超过 35 秒");
+      expect(timeout).toHaveBeenLastCalledWith(35_000);
+    }
+  } finally {
+    await client.close();
+    await server.close();
+    timeout.mockRestore();
+    fetchMock.mockRestore();
+  }
 });

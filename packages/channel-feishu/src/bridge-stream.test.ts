@@ -955,6 +955,11 @@ describe("FeishuBridge mentions", () => {
     });
 
     expect(receivedPrompt).toContain("fcb mention <对象引用>");
+    expect(receivedPrompt).toContain("优先用 fcb feishu 查询和 fcb mention 提醒");
+    expect(receivedPrompt).toContain("只有 shell 不可用或沙箱禁止访问本机网络时");
+    expect(receivedPrompt).toContain("fcb feishu im +chat-members-list --member-types bot");
+    expect(receivedPrompt).toContain("仅供工具调用");
+    expect(receivedPrompt).toContain("正文与进度播报均省略引用编号");
     expect(receivedPrompt).toContain("示例成员（当前发送者）");
     expect(receivedPrompt).toContain("张三");
     expect(receivedPrompt).not.toContain("小库（机器人）");
