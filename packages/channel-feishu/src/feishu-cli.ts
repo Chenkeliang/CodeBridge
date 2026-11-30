@@ -1,6 +1,9 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 export const FEISHU_CLI_VERSION = "1.0.98";
 const require = createRequire(import.meta.url);
@@ -11,17 +14,60 @@ export class FeishuCli {
 
   private execute(args: string[], input?: string, timeout = 120_000): Promise<string> {
     const launcher = require.resolve("@larksuite/cli/scripts/run.js");
+    const binary = path.resolve(path.dirname(launcher), "../bin", process.platform === "win32" ? "lark-cli.exe" : "lark-cli");
+    const native = existsSync(binary);
     return new Promise((resolve, reject) => {
-      const child = execFile(process.execPath, [launcher, ...args], {
-        timeout, maxBuffer: 4 * 1024 * 1024, cwd: this.options.dataDir,
-        env: { ...process.env, LARKSUITE_CLI_CONFIG_DIR: path.join(this.options.dataDir, "feishu-cli"),
+      const child = spawn(native ? binary : process.execPath, native ? args : [launcher, ...args], {
+        cwd: this.options.dataDir,
+        stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+        env: { ...process.env, USER: process.env.USER || os.userInfo().username,
+          TMPDIR: process.env.TMPDIR || os.tmpdir(), LANG: process.env.LANG || "en_US.UTF-8",
+          LARKSUITE_CLI_CONFIG_DIR: path.join(this.options.dataDir, "feishu-cli"),
           LARKSUITE_CLI_NO_UPDATE_NOTIFIER: "1", LARKSUITE_CLI_NO_SKILLS_NOTIFIER: "1" },
-      }, (error, stdout) => {
-        if (error?.killed && error.signal === "SIGTERM") return reject(new Error(`飞书查询超过 ${timeout / 1000} 秒，请缩小查询范围后再试`));
-        if (error && !stdout.trim().startsWith("{")) return reject(new Error(`飞书 CLI 执行失败（${error.code ?? "unknown"}），请运行 codebridge feishu-cli install/setup 检查安装与配置`));
+      });
+      const stdoutStream = child.stdout!, stderrStream = child.stderr!; // Both are always piped.
+      const stdoutChunks: Buffer[] = [], stderrChunks: Buffer[] = [];
+      const maxBuffer = 4 * 1024 * 1024;
+      let failure: "timeout" | "max_buffer" | undefined;
+      let spawnError: NodeJS.ErrnoException | undefined;
+      const stop = (reason: NonNullable<typeof failure>) => {
+        if (failure) return;
+        failure = reason;
+        child.kill("SIGKILL");
+        // The installer launcher can leave a descendant holding its inherited pipes.
+        stdoutStream.destroy();
+        stderrStream.destroy();
+      };
+      const timer = setTimeout(() => stop("timeout"), timeout);
+      for (const [stream, chunks] of [[stdoutStream, stdoutChunks], [stderrStream, stderrChunks]] as const) {
+        let bytes = 0;
+        stream.on("data", (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (bytes > maxBuffer) stop("max_buffer");
+          else chunks.push(chunk);
+        });
+      }
+      child.once("error", (error: NodeJS.ErrnoException) => { spawnError = error; });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+        if (failure || spawnError || code !== 0 || signal) {
+          const stderr = stripVTControlCharacters(Buffer.concat(stderrChunks).toString("utf8"))
+            .replaceAll(this.options.appSecret, "[REDACTED]")
+            .slice(0, 4096)
+            .replace(/\b(?:bearer|basic)\s+[^\s,;"']+/gi, "[REDACTED]")
+            .replace(/\b[\w-]*(?:token|cookie|authorization|secret|password|api[-_]?key|device[-_]?code)[\w-]*["']?\s*[:=][^\r\n]*/gi, "[REDACTED]")
+            .replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 300);
+          console.warn(JSON.stringify({ event: "feishu_cli_failure", reason: failure ?? spawnError?.code ?? signal ?? code, native, stderr }));
+          if (failure === "timeout") return reject(new Error(`飞书查询超过 ${timeout / 1000} 秒，请缩小查询范围后再试`));
+          if (failure || spawnError || !stdout.trim().startsWith("{")) return reject(new Error(`飞书 CLI 执行失败（${failure ?? spawnError?.code ?? code ?? "unknown"}），请运行 codebridge feishu-cli install/setup 检查安装与配置`));
+        }
         resolve(stdout.replaceAll(this.options.appSecret, "[REDACTED]"));
       });
-      child.stdin?.end(input ?? "");
+      if (input !== undefined) {
+        child.stdin?.once("error", (error: NodeJS.ErrnoException) => { spawnError ??= error; });
+        child.stdin?.end(input);
+      }
     });
   }
 
