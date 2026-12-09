@@ -197,7 +197,7 @@ export class CardKitWriter {
     this.receipts.update((all) => { const next = { ...all }; delete next[`notice:${cardId}`]; return next; });
   }
 
-  private async deliverOverflow(cardId: string, replyTo: string | undefined, text: string): Promise<void> {
+  async deliverOverflow(cardId: string, replyTo: string | undefined, text: string, groupPost?: { replyInThread: boolean }): Promise<void> {
     if (!replyTo || !this.receipts) throw new Error("Long result delivery needs its original message and durable receipts");
     const file = Buffer.from(text);
     if (file.length > 30 * 1024 * 1024) throw new Error("Full result exceeds the Feishu 30MB file limit; delivery remains pending");
@@ -212,12 +212,21 @@ export class CardKitWriter {
       if (!fileKey) throw new Error("Full result upload returned no file_key");
       this.receipts.update((all) => ({ ...all, [`${key}:file`]: fileKey! }));
     }
+    if (groupPost) {
+      const previous = this.receipts.read()[`${key}:attempt`];
+      if (previous && Date.now() - Number(previous) >= 3_600_000) throw new Error("完整结果附件的投递结果不明，待核实后再发");
+      if (!previous) this.receipts.update(all => ({ ...all, [`${key}:attempt`]: String(Date.now()) }));
+    }
     const response = await this.channel.rawClient.im.v1.message.reply({
       path: { message_id: replyTo },
-      data: { msg_type: "file", content: JSON.stringify({ file_key: fileKey }), uuid: key.slice(0, 32) },
+      data: { msg_type: "file", content: JSON.stringify({ file_key: fileKey }), uuid: key.slice(0, 32),
+        ...(groupPost?.replyInThread ? { reply_in_thread: true } : {}) },
     });
     if (response.code !== 0 || !response.data?.message_id) throw new Error(`Full result reply failed (${response.code})`);
-    this.receipts.update((all) => ({ ...all, [`${key}:sent`]: response.data!.message_id! }));
+    this.receipts.update((all) => {
+      if (groupPost) delete all[`${key}:attempt`];
+      return { ...all, [`${key}:sent`]: response.data!.message_id! };
+    });
   }
 
   private async request(cardId: string, body: object, send: (sequence: number, uuid: string) => Promise<{ code?: number; msg?: string }>, isCurrent?: () => boolean): Promise<void> {

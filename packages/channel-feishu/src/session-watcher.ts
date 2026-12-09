@@ -10,6 +10,7 @@ import { createChannelStreamProjector, type ChannelStreamProjector } from "@code
 import { runCardJson, type RunCardParts } from "./cardkit-writer.js";
 import { CoalescingCardWriter } from "./coalescing-card-writer.js";
 import { type MarkdownCardStream } from "./durable-markdown-card.js";
+import { escapeGroupPostMentions } from "./group-post-reply.js";
 import {
   applyRunSnapshot,
   createFeishuRunStatus,
@@ -46,6 +47,8 @@ export interface PendingFeishuStream {
 
 export interface FeishuCardHost {
   channel?: MarkdownCardStream;
+  setGroupProcessing?(turn: PendingTurn, active: boolean): Promise<void>;
+  sendGroupResult?(delivery: ChannelDeliveryRow, text: string): Promise<string>;
   sendMarkdown(chatId: string, markdown: string, replyTo?: string): Promise<void>;
   resolveCardId?(messageId: string): Promise<string>;
   /** Update the CardKit instance itself, never the referencing IM message. */
@@ -317,6 +320,8 @@ export class FeishuSessionWatcher {
   private started = false;
   private readonly cards = new Map<string, FeishuRunCard>();
   private readonly pendingTurns = new Map<string, PendingTurn>();
+  private readonly groupTurns = new Map<string, { turn: PendingTurn; processing: Promise<void> }>();
+  private readonly groupWrites = new Map<string, Promise<void>>();
   private readonly deliveries = new Map<
     string,
     { turnId: string; owner: string }
@@ -395,6 +400,14 @@ export class FeishuSessionWatcher {
     }
     if (!delivery.runId) {
       this.registerPendingTurn(delivery.turnId, turn);
+      return;
+    }
+    if (delivery.replyContext?.deliveryMode === "group_post" && !delivery.surfaceCardId) {
+      if (isTerminalRunSnapshot(delivery.runSnapshot)) {
+        await this.finishGroupDelivery(delivery, turn);
+      } else {
+        await this.openCardForRun(delivery.runId, turn);
+      }
       return;
     }
 
@@ -689,6 +702,18 @@ export class FeishuSessionWatcher {
   }
 
   async openCardForRun(runId: string, turn: PendingTurn): Promise<void> {
+    if (turn.replyContext?.deliveryMode === "group_post") {
+      if (this.groupTurns.has(runId) || this.groupWrites.has(turn.turnId)) return;
+      const processing = turn.replyContext.alert ? Promise.resolve() : (async () => {
+        const delivery = (await this.ingress.listDeliveries("feishu", undefined, turn.sourceMessageId))
+          .find(item => item.turnId === turn.turnId && item.runId === runId);
+        if (delivery && delivery.status !== "completed" && !delivery.surfaceMessageId && !this.abortController.signal.aborted) {
+          await this.host.setGroupProcessing?.(turn, true);
+        }
+      })().catch(error => this.host.log(`飞书处理中表情设置失败：${String(error)}`));
+      this.groupTurns.set(runId, { turn, processing });
+      return;
+    }
     if (this.cards.has(runId)) return;
     const card = new FeishuRunCard(
       this.host,
@@ -774,6 +799,11 @@ export class FeishuSessionWatcher {
       const card = this.cards.get(event.runId);
       const resumed = this.resumedCards.get(event.runId);
       const agentEvent = event.payload.event as AgentEvent | undefined;
+      const group = this.groupTurns.get(event.runId)?.turn;
+      if (group && agentEvent?.type === "permission_request") {
+        void this.host.sendMarkdown(group.chatId, `🔐 Agent 请求权限：**${escapeGroupPostMentions(agentEvent.title)}**`,
+          group.sourceMessageId).catch(() => {});
+      }
       if (agentEvent?.type === "error" && agentEvent.fatal && event.runId) {
         this.fatalAgentErrorRuns.add(event.runId);
       }
@@ -797,6 +827,19 @@ export class FeishuSessionWatcher {
     }
     const terminalState = terminalStateForEvent(event.type);
     if (terminalState && event.runId) {
+      const group = this.groupTurns.get(event.runId)?.turn;
+      if (group) {
+        const delivery = (await this.ingress.listDeliveries("feishu", undefined, group.sourceMessageId))
+          .find(item => item.turnId === group.turnId && item.runId === event.runId);
+        if (!delivery) throw new Error("群回复交付记录尚未就绪");
+        if (delivery.surfaceCardId) {
+          this.groupTurns.delete(event.runId);
+          // The normal recovery pass updates the existing CardKit reply.
+          return;
+        }
+        await this.finishGroupDelivery(delivery, group);
+        return;
+      }
       const card = this.cards.get(event.runId);
       if (card) {
         try {
@@ -833,6 +876,63 @@ export class FeishuSessionWatcher {
     }
   }
 
+  private async finishGroupDelivery(delivery: ChannelDeliveryRow, turn: PendingTurn): Promise<void> {
+    const existing = this.groupWrites.get(turn.turnId);
+    if (existing) return existing;
+    const job = (async () => {
+      const runId = delivery.runId!;
+      if (delivery.status === "completed") {
+        this.groupTurns.delete(runId);
+        return;
+      }
+      await this.groupTurns.get(runId)?.processing;
+      let owner = this.deliveries.get(runId)?.owner ?? delivery.claimOwner;
+      if (!delivery.surfaceMessageId) {
+        if (!this.ingress.replayEvents || !this.host.sendGroupResult) throw new Error("群回复交付入口不可用");
+        const events = (await this.ingress.replayEvents(delivery.sessionId, { afterSequence: delivery.acceptedSequence }))
+          .filter(event => event.runId === runId);
+        const terminal = events.find(event => terminalStateForEvent(event.type));
+        if (!terminal) throw new Error("群回复等待终态事件落盘");
+        const state = terminalStateForEvent(terminal.type)!;
+        const projector = createChannelStreamProjector({ showThinking: false });
+        let fatal = false;
+        for (const event of events) {
+          if (event.sequence > terminal.sequence) break;
+          if (event.type === "AGENT_EVENT" && event.payload.event) {
+            const activity = event.payload.event as AgentEvent;
+            if (activity.type === "error" && activity.fatal) fatal = true;
+            projector.apply(activity);
+          } else if (event.type === "STEP_FAILED" && !fatal) {
+            projector.apply({ type: "error", message: String(event.payload.error ?? "任务步骤失败") });
+          }
+        }
+        if (!this.deliveries.has(runId)) {
+          owner = `feishu:${this.instanceId}:${runId}`;
+          if (!await this.ingress.claimDelivery(turn.turnId, owner)) return;
+          this.deliveries.set(runId, { turnId: turn.turnId, owner });
+        }
+        const text = projector.snapshot().finalText.trim();
+        const status = state === "failed" ? "任务执行失败。" : state === "cancelled" ? "任务已取消。"
+          : state === "interrupted" ? "任务已中断。" : "";
+        const messageId = await this.host.sendGroupResult(delivery, [status, text].filter(Boolean).join("\n\n") || "任务已完成，本次没有输出。");
+        if (!await this.ingress.ackDelivery(turn.turnId, owner!, messageId)) throw new Error("群回复回执未能落盘");
+      }
+      if (turn.replyContext?.deliveryMode === "group_post" && !turn.replyContext.alert) {
+        try {
+          await this.host.setGroupProcessing?.(turn, false);
+        } catch (error) {
+          this.host.log(`飞书处理中表情清理失败：${String(error)}`);
+        }
+      }
+      if (!owner || !await this.ingress.completeDelivery(turn.turnId, owner)) throw new Error("群回复交付未能完成");
+      this.deliveries.delete(runId);
+      this.groupTurns.delete(runId);
+    })();
+    this.groupWrites.set(turn.turnId, job);
+    try { await job; }
+    finally { this.groupWrites.delete(turn.turnId); }
+  }
+
   private async completeDeliveryForRun(runId: string): Promise<void> {
     const delivery = this.deliveries.get(runId);
     if (!delivery) return;
@@ -853,5 +953,6 @@ export class FeishuSessionWatcher {
     this.cards.clear();
     this.resumedCards.clear();
     this.pendingTurns.clear();
+    this.groupTurns.clear();
   }
 }

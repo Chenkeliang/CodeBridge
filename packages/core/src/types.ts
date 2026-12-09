@@ -177,8 +177,9 @@ export interface ChannelRuntimeApproval {
 
 /** A thread-only reply has a destination but does not mention or authorize a sender. */
 export type ChannelReplyContext =
-  | { senderId: string; threadId?: string }
-  | { senderId?: never; threadId: string };
+  | { deliveryMode?: "card_stream"; senderId: string; threadId?: string }
+  | { deliveryMode?: "card_stream"; senderId?: never; threadId: string }
+  | { deliveryMode: "group_post"; senderId?: string; threadId?: string; alert?: true };
 
 export interface ChannelSessionMessage {
   channel: string;

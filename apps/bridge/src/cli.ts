@@ -132,6 +132,12 @@ program
       prepareAlertReply: (message, topicId) => alertMonitor?.prepareReply(message, topicId),
       onAlertReaction: async (reaction) => { await alertMonitor?.prepareReaction(reaction); },
       isAlertMessage: (chatId, messageId) => alertMonitor?.isAlertMessage(chatId, messageId) ?? false,
+      isAlertNoticeCurrent: (chatId, rootId, version, recipients) => alertMonitor?.isAlertNoticeCurrent(chatId, rootId, version, recipients),
+      recordAlertNoticeDelivered: (chatId, rootId, version, recipients, feedbackKey) =>
+        alertMonitor?.recordAlertNoticeDelivered(chatId, rootId, version, recipients, feedbackKey),
+      isAlertClosureCurrent: (chatId, rootId, proposalId) => alertMonitor?.isAlertClosureCurrent(chatId, rootId, proposalId),
+      recordAlertClosureDisplay: (chatId, rootId, proposalId, messageId, displayedThrough) =>
+        alertMonitor?.recordAlertClosureDisplay(chatId, rootId, proposalId, messageId, displayedThrough),
       isAlertChat: (chatId) => store.get().feishu.alertMonitor?.groups.some((group) => group.chatId === chatId) ?? false,
       isAlertSender: (chatId, ids) => store.get().feishu.alertMonitor?.groups.some((group) => group.chatId === chatId && ids.some((id) => group.senderAppIds.includes(id))) ?? false,
       isMaintenance: () => deployment.isMaintenance() || Boolean(connections?.isApplying("feishu")),

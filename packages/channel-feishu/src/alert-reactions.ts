@@ -10,6 +10,24 @@ export async function setAlertReaction(
 ): Promise<string> {
   if (!managedEmojiTypes.includes(emojiType)) throw new Error("Unmanaged alert reaction");
   const api = client.im.v1.messageReaction;
+  const owned = await readOwnedReactions(client, appId, messageId, managedEmojiTypes);
+  let reactionId = owned.find((item) => item.reaction_type?.emoji_type === emojiType)?.reaction_id;
+  if (!reactionId) {
+    const created = await api.create({ path: { message_id: messageId }, data: { reaction_type: { emoji_type: emojiType } } });
+    if (created.code !== 0 || !created.data?.reaction_id) throw new Error(`Reaction create failed (${created.code}): ${created.msg}`);
+    reactionId = created.data.reaction_id;
+  }
+  // Add the new state before removing the old one; retries can read back the newly created state.
+  await deleteOwnedReactions(client, messageId, owned.filter(item => item.reaction_id !== reactionId));
+  return reactionId;
+}
+
+export async function clearOwnedReaction(client: Client, appId: string, messageId: string, emojiType: string): Promise<void> {
+  await deleteOwnedReactions(client, messageId, await readOwnedReactions(client, appId, messageId, [emojiType]));
+}
+
+async function readOwnedReactions(client: Client, appId: string, messageId: string, managedEmojiTypes: string[]) {
+  const api = client.im.v1.messageReaction;
   type Item = NonNullable<Awaited<ReturnType<typeof api.list>>["data"]>["items"][number];
   const owned: Item[] = [];
   let pageToken: string | undefined;
@@ -21,19 +39,15 @@ export async function setAlertReaction(
     pageToken = response.data.has_more ? response.data.page_token : undefined;
     if (response.data.has_more && !pageToken) throw new Error("Incomplete reaction pagination");
   } while (pageToken);
-  let reactionId = owned.find((item) => item.reaction_type?.emoji_type === emojiType)?.reaction_id;
-  if (!reactionId) {
-    const created = await api.create({ path: { message_id: messageId }, data: { reaction_type: { emoji_type: emojiType } } });
-    if (created.code !== 0 || !created.data?.reaction_id) throw new Error(`Reaction create failed (${created.code}): ${created.msg}`);
-    reactionId = created.data.reaction_id;
-  }
-  // Add the new state before removing the old one; retries can read back the newly created state.
+  return owned;
+}
+
+async function deleteOwnedReactions(client: Client, messageId: string, owned: Awaited<ReturnType<typeof readOwnedReactions>>) {
   for (const item of owned) {
-    if (!item.reaction_id || item.reaction_id === reactionId) continue;
-    const removed = await api.delete({ path: { message_id: messageId, reaction_id: item.reaction_id } });
+    if (!item.reaction_id) continue;
+    const removed = await client.im.v1.messageReaction.delete({ path: { message_id: messageId, reaction_id: item.reaction_id } });
     if (removed.code !== 0) throw new Error(`Reaction delete failed (${removed.code}): ${removed.msg}`);
   }
-  return reactionId;
 }
 
 /** Read any human's DONE, excluding the bot's own projected state. */

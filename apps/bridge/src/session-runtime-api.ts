@@ -52,13 +52,15 @@ export function registerSessionRuntimeCommandRoutes(
       return c.json({ error: "invalid_delivery" }, 400);
     }
     const actorRef = origin === "channel" ? channelActorRef(body.actor_ref) : undefined;
-    const replyContext = body.reply_context as { senderId?: unknown; threadId?: unknown } | undefined;
+    const replyContext = body.reply_context as { senderId?: unknown; threadId?: unknown; deliveryMode?: unknown; alert?: unknown } | undefined;
     if (replyContext !== undefined && (origin !== "channel" || !delivery
       || delivery.channel !== "feishu" || actorRef?.channel !== "feishu"
       || !replyContext || typeof replyContext !== "object"
       || (replyContext.senderId === undefined
-        ? actorRef.id !== "unknown" || typeof replyContext.threadId !== "string" || !replyContext.threadId
+        ? replyContext.deliveryMode !== "group_post" && (actorRef.id !== "unknown" || typeof replyContext.threadId !== "string" || !replyContext.threadId)
         : typeof replyContext.senderId !== "string" || replyContext.senderId !== actorRef.id)
+      || (replyContext.deliveryMode !== undefined && replyContext.deliveryMode !== "group_post" && replyContext.deliveryMode !== "card_stream")
+      || (replyContext.alert !== undefined && (replyContext.alert !== true || replyContext.deliveryMode !== "group_post" || replyContext.senderId !== undefined))
       || (replyContext.threadId !== undefined && typeof replyContext.threadId !== "string"))) {
       return c.json({ error: "invalid_reply_context" }, 400);
     }
@@ -79,7 +81,12 @@ export function registerSessionRuntimeCommandRoutes(
           actorRef: origin === "web"
             ? { channel: "web", id: "local" }
             : actorRef,
-          ...(replyContext ? { replyContext: typeof replyContext.senderId === "string"
+          ...(replyContext ? { replyContext: replyContext.deliveryMode === "group_post"
+            ? { deliveryMode: "group_post" as const,
+                ...(typeof replyContext.senderId === "string" ? { senderId: replyContext.senderId } : {}),
+                ...(typeof replyContext.threadId === "string" ? { threadId: replyContext.threadId } : {}),
+                ...(replyContext.alert === true ? { alert: true as const } : {}) }
+            : typeof replyContext.senderId === "string"
             ? { senderId: replyContext.senderId, ...(typeof replyContext.threadId === "string" ? { threadId: replyContext.threadId } : {}) }
             : { threadId: String(replyContext.threadId) } } : {}),
           executionKind: "agent",

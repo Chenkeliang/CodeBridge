@@ -169,6 +169,7 @@ export function formatMentionGuidance(
   targets: RegisteredMentionTarget[],
   requesterRef?: string,
   roles: Record<string, string> = {},
+  mode?: "group_post" | "alert",
 ): string {
   if (targets.length === 0) return "";
   const lines = targets.map((target) => {
@@ -186,6 +187,14 @@ export function formatMentionGuidance(
             : "";
     return `- ${target.ref}：${label}${role}`;
   });
+  if (mode) return [
+    "【可主动通知对象】",
+    ...lines,
+    mode === "alert"
+      ? "需要告警提醒时使用告警状态工具，由后端在同一回复消息里放入已校验的收件人。"
+      : "如需在本次最终回复里提醒对方，使用 [[mention:u1]] 形式的已登记引用。同群机器人需要即时接力时可用 fcb mention。",
+    "只使用已登记的引用。对外正文和进度播报省略工具名称及调用过程。",
+  ].join("\n");
   return [
     "【可主动通知对象】",
     "以下引用编号仅供工具调用。日常对外回复使用对象名称，简短说明结果或需要用户处理的事项；uN/bN、fcb、MCP、命令参数和工具切换过程留在内部，不写入消息正文或过程播报。",
