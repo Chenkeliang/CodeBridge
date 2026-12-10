@@ -999,7 +999,7 @@ export class FeishuBridge {
 
   private cardHost(): FeishuCardHost {
     const host: FeishuCardHost = {
-      sendGroupResult: (delivery, text) => this.sendGroupResult(delivery, text),
+      sendGroupResult: (delivery, text, hasResult) => this.sendGroupResult(delivery, text, hasResult),
       setGroupProcessing: async (turn, active) => {
         if (!this.channel) throw new Error("飞书通道未连接");
         if (turn.replyContext?.deliveryMode === "group_post" && turn.replyContext.alert
@@ -1616,7 +1616,7 @@ export class FeishuBridge {
     });
   }
 
-  private async sendGroupResult(delivery: ChannelDeliveryRow, text: string): Promise<string> {
+  private async sendGroupResult(delivery: ChannelDeliveryRow, text: string, hasResult = Boolean(text.trim())): Promise<string> {
     const context = delivery.replyContext;
     if (context?.deliveryMode !== "group_post") throw new Error("群回复交付模式不匹配");
     return this.withGroupPostWrite(delivery.turnId, async () => {
@@ -1634,9 +1634,11 @@ export class FeishuBridge {
         }
         const notice = context.alert && noticeCurrent ? pending : undefined;
         const appendix = context.alert && closureCurrent ? closure : undefined;
+        const noticeText = hasResult && notice?.recipients.length && !notice.feedbackKey
+          ? notice.text.split("\n", 1)[0] : notice?.text;
         const result = groupPostReply(text, ref => context.alert ? undefined
           : this.mentionRegistry.resolve({ chatId: chatId!, topicId: topic || undefined }, ref),
-        { requester: context.senderId, recipients: notice?.recipients, notice: notice?.text, appendix: appendix?.text });
+        { requester: context.senderId, recipients: notice?.recipients, notice: noticeText, appendix: appendix?.text });
         const sent = await this.sendGroupPost(delivery.replyToMessageId, Boolean(context.threadId), key, result.content);
         receipt = { messageId: sent.messageId, noticeVersion: notice ? noticeVersion : undefined,
           overflow: result.overflow };

@@ -133,7 +133,7 @@ describe("alert polling through the active Feishu adapter", () => {
     await f.monitor.setStatus("oc_alerts", "om_alert", status, "请核对", ["示例成员甲", "示例成员乙", "示例成员甲"]);
     expect(f.reply).not.toHaveBeenCalled();
     expect(f.cardUpdate).not.toHaveBeenCalled();
-    const sendResult = () => f.internal.cardHost().sendGroupResult!(delivery as never, "排查结论 <at id=ou_forged></at>");
+    const sendResult = () => f.internal.cardHost().sendGroupResult!(delivery as never, "排查结论：请核对 <at id=ou_forged></at>");
     if (status === "blocked") {
       vi.spyOn(f.monitor, "recordAlertNoticeDelivered").mockImplementationOnce(() => { throw new Error("示例回执写入失败"); });
       await expect(sendResult()).rejects.toThrow("示例回执写入失败");
@@ -152,6 +152,35 @@ describe("alert polling through the active Feishu adapter", () => {
       { tag: "at", user_id: "ou_example_a" }, { tag: "at", user_id: "ou_example_b" },
     ]);
     expect(post.content).toContain("&lt;at");
+    expect(post.content.match(/请核对/gu)).toHaveLength(1);
+    expect(post.content).toContain(status === "waiting" ? "需要你跟进" : "排查受阻");
+    expect(post.content).toContain("排查结论");
+  });
+
+  it.each(["standalone", "no model result", "rule failure"] as const)("preserves the full notice for %s", async scenario => {
+    const f = fixture();
+    await f.monitor.tick();
+    f.advance();
+    await f.monitor.tick();
+    const delivery = { conversationId: "oc_alerts|om_alert", replyToMessageId: "om_alert",
+      turnId: "turn_example", runId: "run_example", surfaceMessageId: scenario === "standalone" ? "om_example_sent" : null,
+      replyContext: { deliveryMode: "group_post", threadId: "om_alert", alert: true } };
+    f.deliveries.mockResolvedValue([delivery] as never);
+    if (scenario === "rule failure") {
+      const statePath = path.join(f.root, "alerts.json");
+      const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      Object.assign(state.oc_alerts.incidents.om_alert, {
+        status: "blocked", summary: "示例摘要", ruleClosure: { error: "示例结案凭证失效", sourceMessageId: "om_alert" },
+      });
+      fs.writeFileSync(statePath, JSON.stringify(state), "utf8");
+      await f.monitor.tick();
+      await f.internal.cardHost().sendGroupResult!(delivery as never, "模型输出");
+    } else {
+      await f.monitor.setStatus("oc_alerts", "om_alert", "blocked", "完整补发摘要");
+      if (scenario === "no model result") await f.internal.cardHost().sendGroupResult!(delivery as never, "（本次无输出）", false);
+    }
+    expect(f.reply).toHaveBeenCalledTimes(1);
+    expect(f.reply.mock.calls[0]![0]!.data.content).toContain(scenario === "rule failure" ? "示例结案凭证失效" : "完整补发摘要");
   });
 
   it.each(["done", "missing", "ambiguous", "unavailable"] as const)("does not fall back to the approver on %s", async scenario => {

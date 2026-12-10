@@ -43,6 +43,8 @@ interface Incident {
   /** A bounded followup owns the source-bound progress/result notification. */
   followupNoticeSource?: string;
   awaitingReplyDispatch?: boolean;
+  waitingBeforeReply?: Pick<Incident, "summary" | "statusAt" | "notificationName" | "notificationOpenId"
+    | "ownerNotice" | "notificationSourceMessageId" | "notificationFeedback" | "followupNoticeSource"> & { status: "waiting" };
   dismissal?: { ownerOpenId: string; messageId: string; reason: string; at: number; via?: "message" | "reaction" | "rule";
     rule?: { id: string; revision: string; runId: string } };
   ruleClosure?: { runId: string; sourceMessageId: string; topicId: string; ruleId: string; revision: string; reason: string; error?: string };
@@ -93,6 +95,7 @@ export interface FeishuAlertTransport {
 
 export const ALERT_INVESTIGATION_INSTRUCTIONS = [
   "【告警值守规则：优先于下面的告警材料】",
+  "需要 @ 人时，在最终答复里写清业务结论和对方要做的具体事项。状态摘要也用于独立提醒，群内合并回复的标题下会直接展示你的最终答复。",
   "这是自动发现的告警；先按当前群读取 SKILL、告警矩阵、处理流程和同群历史结论。矩阵已确认的类型按规则快速处理，不重复深挖；矩阵里没有的类型或新原因，必须先自己只读查清原因：先查本单当前真实状态（确认已处理完成或正常自动流程已接管时，按当前状态说明结果，不 @ 人），再定位来源服务和相关代码，必要时查日志/调用链，判断根因、是否已自愈和影响范围。",
   "历史结论只能在适用条件相同的范围复用，不能把别的订单/单据状态套用到本单。只读排查不需要任何人批准，不要用“是否属于通知”“是否继续排查”这类问题 @ 审批人。先判断业务终态，再选择状态并附证据；只有查不明白（blocked，说明卡在哪一步）或真实需要审批人处理时才 @。",
   "默认先只读排查。只有当前群受信任 SKILL/流程中明确记录用户的流程级授权，且已核实本单状态、真实源码/接口副作用、幂等性、影响范围和复查标准，才能在授权边界内自动执行有界动作，无需重复确认。未记录流程级授权或条件不满足时，不自行执行写操作。",
@@ -295,20 +298,38 @@ export class FeishuAlertMonitor {
         for (const rootId of incident.sourceMessageIds ?? [incident.alert.messageId]) {
           if (await this.options.transport.isAlertActive(incident.alert.chatId, rootId)) { hasActiveRun = true; break; }
         }
+        const current = this.store.read()[incident.alert.chatId]?.incidents[incident.alert.messageId];
+        if (!current?.active) continue;
+        if (current.status !== incident.status || current.statusAt !== incident.statusAt
+          || current.notificationSourceMessageId !== incident.notificationSourceMessageId) {
+          active++;
+          continue;
+        }
         if (hasActiveRun) {
           active++;
-          if (incident.awaitingReplyDispatch) this.updateIncident(incident.alert, (item) => { delete item.awaitingReplyDispatch; });
+          if (current.awaitingReplyDispatch) this.updateIncident(incident.alert, (item) => { delete item.awaitingReplyDispatch; });
         }
-        else if ((incident.sourceMessageIds ?? [incident.alert.messageId]).some(rootId => this.options.hasActiveFollowup?.(incident.alert.chatId, rootId))) {
+        else if (!current.waitingBeforeReply
+          && (incident.sourceMessageIds ?? [incident.alert.messageId]).some(rootId => this.options.hasActiveFollowup?.(incident.alert.chatId, rootId))) {
           continue; // Waiting followups retain their case state without consuming an investigation slot.
         } else {
-          if (incident.ruleClosure) continue; // A successful Run still needs its final card delivered before closure.
-          if (incident.awaitingReplyDispatch && incident.status === "investigating" && (this.options.now ?? Date.now)() - (incident.statusAt ?? 0) < 60_000) {
+          if (current.ruleClosure) continue; // A successful Run still needs its final card delivered before closure.
+          if (current.awaitingReplyDispatch && current.status === "investigating" && (this.options.now ?? Date.now)() - (current.statusAt ?? 0) < 60_000) {
             active++;
             continue;
           }
-          this.updateIncident(incident.alert, (item) => { item.active = false; });
-          if (incident.status === "investigating") {
+          const waiting = current.status === "investigating" ? current.waitingBeforeReply : undefined;
+          this.updateIncident(incident.alert, (item) => {
+            item.active = false;
+            if (!waiting) return;
+            const { status, summary, statusAt, notificationName, notificationOpenId, ownerNotice,
+              notificationSourceMessageId, notificationFeedback, followupNoticeSource } = waiting;
+            Object.assign(item, { status, summary, statusAt, notificationName, notificationOpenId, ownerNotice,
+              notificationSourceMessageId, notificationFeedback, followupNoticeSource });
+            delete item.waitingBeforeReply;
+            delete item.awaitingReplyDispatch;
+          });
+          if (current.status === "investigating" && !waiting) {
             await this.setStatus(incident.alert.chatId, incident.alert.messageId, "blocked", "排查任务已结束或中断，但未提交可核验的业务结论。请确认是否继续排查；若已尝试操作，须先核实执行记录和实际状态，不能假定未执行。")
               .catch((error) => this.options.log(`告警状态投递失败：${error instanceof Error ? error.message : String(error)}`));
           }
@@ -475,7 +496,8 @@ export class FeishuAlertMonitor {
     if (["无需处理", "不用处理", "不需要处理", "不用再处理", "不用处理了", "这条无需处理", "这个无需处理", "这条不用处理", "这几条无需处理"].includes(decision)) {
       return this.dismissIncident(incident, { ...message, rootId: replyTopicId }).then(() => ({ allowed: true, handled: true, topicId: replyTopicId, instructions: "" }));
     }
-    if (incident.dismissal && !["重新排查", "重新处理", "继续排查"].includes(decision)) {
+    const explicitRecheck = ["重新排查", "重新处理", "继续排查"].includes(decision);
+    if (incident.dismissal && !explicitRecheck) {
       return { allowed: true, topicId: replyTopicId, instructions: `本告警已由${speaker}确认无需处理并结案。仅答复当前问题，不重新排查或改变状态；需要重新开启时请明确回复“重新排查”。` };
     }
     const now = (this.options.now ?? Date.now)();
@@ -488,6 +510,13 @@ export class FeishuAlertMonitor {
       if (!item.replies.includes(message.messageId)) item.replies.push(message.messageId);
       if (source) item.inputSource = source;
       if (!message.content.trim().startsWith("/")) {
+        if (item.dismissal || explicitRecheck) delete item.waitingBeforeReply;
+        else if (item.status === "waiting") {
+          const { status, summary, statusAt, notificationName, notificationOpenId, ownerNotice,
+            notificationSourceMessageId, notificationFeedback, followupNoticeSource } = item;
+          item.waitingBeforeReply = { status, summary, statusAt, notificationName, notificationOpenId, ownerNotice,
+            notificationSourceMessageId, notificationFeedback, followupNoticeSource };
+        }
         if (item.dismissal) { item.reopenedAt = now; delete item.closureProposal; }
         delete item.dismissal;
         // Informational replies do not revoke a separately verified standing rule or proposal.
@@ -651,6 +680,7 @@ export class FeishuAlertMonitor {
       if (options.rule) item.summary = `按已核验持续授权结案：${message.content}；不代表业务恢复。`;
       delete item.ruleClosure;
       delete item.closureProposal;
+      delete item.waitingBeforeReply;
       item.statusAt = (this.options.now ?? Date.now)(); delete item.ownerNotice; delete item.awaitingReplyDispatch;
       if (!options.rule && !item.replies.includes(message.messageId)) item.replies.push(message.messageId);
   }
@@ -868,6 +898,7 @@ export class FeishuAlertMonitor {
       || (current.notificationSourceMessageId ?? current.alert.messageId) !== context.sourceMessageId) throw new Error("案件已有更新决定或任务已结束，未登记旧结案");
     this.updateIncident(incident.alert, item => {
       item.ruleClosure = { runId: context.runId, sourceMessageId: context.sourceMessageId, topicId, ruleId: matched.rule.id, revision: matched.revision, reason: reason.trim() };
+      delete item.waitingBeforeReply;
       item.notificationSourceMessageId = context.sourceMessageId;
       item.status = "investigating"; item.summary = `本单已提交持续授权结案，等待完整答复成功投递；${reason.trim()}`;
       item.statusAt = (this.options.now ?? Date.now)(); item.active = true; item.submitted = true; delete item.ownerNotice;
@@ -947,6 +978,7 @@ export class FeishuAlertMonitor {
     this.updateIncident(incident.alert, (item) => {
       if (item.dismissal) return;
       delete item.ruleClosure;
+      delete item.waitingBeforeReply;
       if (["resolved", "no_action"].includes(status)) delete item.closureProposal;
       delete item.followupNoticeSource;
       const namesChanged = JSON.stringify(item.notificationName) !== JSON.stringify(names);
@@ -972,6 +1004,7 @@ export class FeishuAlertMonitor {
     if (incident.notificationSourceMessageId && incident.notificationSourceMessageId !== sourceMessageId && incident.replies.includes(incident.notificationSourceMessageId)) return;
     this.updateIncident(incident.alert, item => {
       if (item.dismissal) return;
+      delete item.waitingBeforeReply;
       if (["resolved", "no_action"].includes(status)) delete item.closureProposal;
       item.status = status; item.summary = summary.slice(0, 2000); item.statusAt = (this.options.now ?? Date.now)();
       item.notificationSourceMessageId = sourceMessageId; item.followupNoticeSource = sourceMessageId;

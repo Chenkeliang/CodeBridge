@@ -48,7 +48,7 @@ export interface PendingFeishuStream {
 export interface FeishuCardHost {
   channel?: MarkdownCardStream;
   setGroupProcessing?(turn: PendingTurn, active: boolean): Promise<void>;
-  sendGroupResult?(delivery: ChannelDeliveryRow, text: string): Promise<string>;
+  sendGroupResult?(delivery: ChannelDeliveryRow, text: string, hasResult?: boolean): Promise<string>;
   sendMarkdown(chatId: string, markdown: string, replyTo?: string): Promise<void>;
   resolveCardId?(messageId: string): Promise<string>;
   /** Update the CardKit instance itself, never the referencing IM message. */
@@ -896,11 +896,13 @@ export class FeishuSessionWatcher {
         const state = terminalStateForEvent(terminal.type)!;
         const projector = createChannelStreamProjector({ showThinking: false });
         let fatal = false;
+        let hasModelResult = false;
         for (const event of events) {
           if (event.sequence > terminal.sequence) break;
           if (event.type === "AGENT_EVENT" && event.payload.event) {
             const activity = event.payload.event as AgentEvent;
             if (activity.type === "error" && activity.fatal) fatal = true;
+            if (activity.type === "text_delta" && activity.phase !== "commentary" && activity.text.trim()) hasModelResult = true;
             projector.apply(activity);
           } else if (event.type === "STEP_FAILED" && !fatal) {
             projector.apply({ type: "error", message: String(event.payload.error ?? "任务步骤失败") });
@@ -914,7 +916,7 @@ export class FeishuSessionWatcher {
         const text = projector.snapshot().finalText.trim();
         const status = state === "failed" ? "任务执行失败。" : state === "cancelled" ? "任务已取消。"
           : state === "interrupted" ? "任务已中断。" : "";
-        const messageId = await this.host.sendGroupResult(delivery, [status, text].filter(Boolean).join("\n\n") || "任务已完成，本次没有输出。");
+        const messageId = await this.host.sendGroupResult(delivery, [status, text].filter(Boolean).join("\n\n") || "任务已完成，本次没有输出。", hasModelResult);
         if (!await this.ingress.ackDelivery(turn.turnId, owner!, messageId)) throw new Error("群回复回执未能落盘");
       }
       if (turn.replyContext?.deliveryMode === "group_post") {

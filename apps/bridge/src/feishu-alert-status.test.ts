@@ -59,6 +59,49 @@ describe("alert status and runbook", () => {
     expect(f.transport.notifyAlertOwner).toHaveBeenCalledWith("oc_alert", "om_root", ["ou_owner"], expect.stringMatching(/^\*\*排查受阻\*\*\n.*未提交可核验/su), "om_root", expect.any(Function), expect.any(String));
     expect(f.transport.setAlertMessageReaction.mock.calls.some((call) => (call as unknown[])[1] === "DONE")).toBe(false);
   });
+  it("restores waiting and its delivered notice after ordinary replies and restart", async () => {
+    const f = await fixture();
+    Object.assign(f.transport, { listManagedChatMembers: vi.fn(async () => [{ id: "ou_example_followup", name: "示例成员甲" }]) });
+    await f.monitor.setStatus("oc_alert", "om_root", "waiting", "等业务成员核对", "示例成员甲", "om_root");
+    const read = () => JSON.parse(fs.readFileSync(f.options.statePath, "utf8")).oc_alert.incidents.om_root;
+    const original = read();
+    for (const messageId of ["om_example_ack", "om_example_extra"]) {
+      await f.monitor.prepareReply({ messageId, chatId: "oc_alert", chatType: "group", senderKind: "user",
+        senderId: "ou_example_followup", content: "收到" }, "om_root");
+    }
+    expect(read().status).toBe("investigating");
+    f.transport.isAlertActive.mockResolvedValueOnce(true);
+    await f.monitor.tick();
+    expect(f.transport.setAlertMessageReaction).toHaveBeenLastCalledWith("om_root", "OnIt", expect.any(Array));
+    await new FeishuAlertMonitor({ ...f.options, hasActiveFollowup: () => true }).tick();
+    expect(read()).toMatchObject({ status: "waiting", summary: original.summary, ownerNotice: original.ownerNotice,
+      notificationName: original.notificationName, notificationOpenId: original.notificationOpenId,
+      notificationSourceMessageId: "om_root", active: false });
+    expect(read().waitingBeforeReply).toBeUndefined();
+    expect(read().inputSource.messageId).toBe("om_example_extra");
+    expect(f.transport.setAlertMessageReaction).toHaveBeenLastCalledWith("om_root", "OneSecond", expect.any(Array));
+    expect(f.transport.notifyAlertOwner).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["explicit recheck", "reopen", "setStatus", "dismiss", "followup"] as const)("does not restore the old waiting state after %s", async scenario => {
+    const f = await fixture();
+    await f.monitor.setStatus("oc_alert", "om_root", "waiting", "原待办");
+    const reply = { messageId: "om_example_reply", chatId: "oc_alert", chatType: "group" as const,
+      senderKind: "user" as const, senderId: "ou_owner", rootId: "om_root" };
+    if (scenario === "reopen") {
+      await f.monitor.prepareReply({ ...reply, messageId: "om_example_closed", content: "无需处理" }, "om_root");
+    }
+    await f.monitor.prepareReply({ ...reply, content: scenario === "explicit recheck" || scenario === "reopen" ? "重新排查" : "收到" }, "om_root");
+    if (scenario === "setStatus") await f.monitor.setStatus("oc_alert", "om_root", "resolved", "本轮已解决");
+    if (scenario === "followup") await f.monitor.projectFollowup("oc_alert", "om_root", "waiting", "新的后台待办", reply.messageId);
+    if (scenario === "dismiss") await f.monitor.prepareReply({ ...reply, messageId: "om_example_done", content: "无需处理" }, "om_root");
+    f.advance();
+    await f.monitor.tick();
+    const incident = JSON.parse(fs.readFileSync(f.options.statePath, "utf8")).oc_alert.incidents.om_root;
+    expect(incident.status).toBe(scenario === "setStatus" ? "resolved" : scenario === "dismiss" ? "dismissed" : scenario === "followup" ? "waiting" : "blocked");
+    expect(incident.summary).not.toBe("原待办");
+    expect(incident.waitingBeforeReply).toBeUndefined();
+  });
   it("loads the configured skill for every alert and owner follow-up", async () => {
     const f = await fixture(false, true);
     expect(f.transport.investigateAlert).toHaveBeenCalledWith(f.message, ["ou_owner"], expect.stringContaining("Runbook v1"));
