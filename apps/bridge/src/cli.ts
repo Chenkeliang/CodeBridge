@@ -132,6 +132,7 @@ program
       prepareAlertReply: (message, topicId) => alertMonitor?.prepareReply(message, topicId),
       onAlertReaction: async (reaction) => { await alertMonitor?.prepareReaction(reaction); },
       isAlertMessage: (chatId, messageId) => alertMonitor?.isAlertMessage(chatId, messageId) ?? false,
+      isAlertSourceMessage: (chatId, messageId) => alertMonitor?.isAlertSourceMessage(chatId, messageId) ?? false,
       isAlertNoticeCurrent: (chatId, rootId, version, recipients) => alertMonitor?.isAlertNoticeCurrent(chatId, rootId, version, recipients),
       recordAlertNoticeDelivered: (chatId, rootId, version, recipients, feedbackKey) =>
         alertMonitor?.recordAlertNoticeDelivered(chatId, rootId, version, recipients, feedbackKey),

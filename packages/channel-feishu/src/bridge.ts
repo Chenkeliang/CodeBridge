@@ -98,6 +98,7 @@ export interface FeishuBridgeOptions {
   isMaintenance?: () => boolean;
   prepareAlertReply?: (message: FeishuMessage, topicId: string | undefined) => FeishuAlertReply | undefined | Promise<FeishuAlertReply | undefined>;
   isAlertMessage?: (chatId: string, messageId: string) => boolean;
+  isAlertSourceMessage?: (chatId: string, messageId: string) => boolean;
   isAlertNoticeCurrent?: (chatId: string, rootId: string, version: string, recipients: string[]) => boolean | undefined;
   recordAlertNoticeDelivered?: (chatId: string, rootId: string, version: string, recipients: string[], feedbackKey?: string) => void;
   isAlertClosureCurrent?: (chatId: string, rootId: string, proposalId: string) => boolean | undefined;
@@ -1001,6 +1002,10 @@ export class FeishuBridge {
       sendGroupResult: (delivery, text) => this.sendGroupResult(delivery, text),
       setGroupProcessing: async (turn, active) => {
         if (!this.channel) throw new Error("飞书通道未连接");
+        if (turn.replyContext?.deliveryMode === "group_post" && turn.replyContext.alert
+          && (this.options.isAlertSourceMessage?.(turn.chatId, turn.sourceMessageId) ?? turn.sourceMessageId === turn.replyContext.threadId)) {
+          return;
+        }
         if (active) {
           await setAlertReaction(this.channel.rawClient, this.config.feishu.appId, turn.sourceMessageId, "OnIt", ["OnIt"]);
         } else {

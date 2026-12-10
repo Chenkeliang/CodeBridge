@@ -704,7 +704,7 @@ export class FeishuSessionWatcher {
   async openCardForRun(runId: string, turn: PendingTurn): Promise<void> {
     if (turn.replyContext?.deliveryMode === "group_post") {
       if (this.groupTurns.has(runId) || this.groupWrites.has(turn.turnId)) return;
-      const processing = turn.replyContext.alert ? Promise.resolve() : (async () => {
+      const processing = (async () => {
         const delivery = (await this.ingress.listDeliveries("feishu", undefined, turn.sourceMessageId))
           .find(item => item.turnId === turn.turnId && item.runId === runId);
         if (delivery && delivery.status !== "completed" && !delivery.surfaceMessageId && !this.abortController.signal.aborted) {
@@ -917,7 +917,7 @@ export class FeishuSessionWatcher {
         const messageId = await this.host.sendGroupResult(delivery, [status, text].filter(Boolean).join("\n\n") || "任务已完成，本次没有输出。");
         if (!await this.ingress.ackDelivery(turn.turnId, owner!, messageId)) throw new Error("群回复回执未能落盘");
       }
-      if (turn.replyContext?.deliveryMode === "group_post" && !turn.replyContext.alert) {
+      if (turn.replyContext?.deliveryMode === "group_post") {
         try {
           await this.host.setGroupProcessing?.(turn, false);
         } catch (error) {

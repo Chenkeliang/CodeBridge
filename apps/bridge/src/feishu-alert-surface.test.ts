@@ -33,6 +33,7 @@ function fixture() {
     sessionIngress: { submit, getSlotCommandContext, listDeliveries: deliveries } as unknown as ChannelSessionIngress,
     prepareAlertReply: (message, topic) => monitor.prepareReply(message, topic),
     isAlertMessage: (chat, id) => monitor.isAlertMessage(chat, id),
+    isAlertSourceMessage: (chat, id) => monitor.isAlertSourceMessage(chat, id),
     isAlertNoticeCurrent: (chat, id, version, recipients) => monitor.isAlertNoticeCurrent(chat, id, version, recipients),
     recordAlertNoticeDelivered: (chat, id, version, recipients, feedbackKey) =>
       monitor.recordAlertNoticeDelivered(chat, id, version, recipients, feedbackKey),
@@ -283,6 +284,33 @@ describe("alert polling through the active Feishu adapter", () => {
     await expect(f.bridge.notifyAlertOwner("oc_alerts", "om_alert", ["ou_owner"], "请核对", "om_request")).rejects.toThrow("尚未就绪");
     expect(f.cardUpdate).not.toHaveBeenCalled(); expect(f.elementUpdate).not.toHaveBeenCalled();
     expect(f.send).not.toHaveBeenCalled(); expect(f.reply).not.toHaveBeenCalled();
+  });
+
+  it("marks human replies in an alert thread with OnIt without touching the original alert card reactions", async () => {
+    const f = fixture();
+    await f.monitor.tick(); f.advance(); await f.monitor.tick();
+    const duplicate = { ...f.message, message_id: "om_duplicate", create_time: "1001500" };
+    f.list.mockResolvedValueOnce({ code: 0, data: { items: [duplicate], has_more: false } });
+    f.advance(); await f.monitor.tick();
+    const host = f.internal.cardHost();
+    f.reactionCreate.mockClear();
+    f.reactionDelete.mockClear();
+
+    for (const sourceMessageId of ["om_alert", "om_duplicate"]) {
+      const alertTurn = { turnId: `turn_${sourceMessageId}`, chatId: "oc_alerts", sourceMessageId, showThinking: false,
+        replyContext: { deliveryMode: "group_post" as const, threadId: "om_alert", alert: true as const } };
+      await host.setGroupProcessing!(alertTurn, true);
+      await host.setGroupProcessing!(alertTurn, false);
+    }
+    expect(f.reactionCreate).not.toHaveBeenCalled();
+    expect(f.reactionDelete).not.toHaveBeenCalled();
+
+    const replyTurn = { turnId: "turn_reply", chatId: "oc_alerts", sourceMessageId: "om_human_reply", showThinking: false,
+      replyContext: { deliveryMode: "group_post" as const, threadId: "om_alert", alert: true as const } };
+    await host.setGroupProcessing!(replyTurn, true);
+    expect(f.reactionCreate).toHaveBeenCalledWith({ path: { message_id: "om_human_reply" }, data: { reaction_type: { emoji_type: "OnIt" } } });
+    await host.setGroupProcessing!(replyTurn, false);
+    expect(f.reactionDelete).toHaveBeenCalledWith({ path: { message_id: "om_human_reply", reaction_id: expect.any(String) } });
   });
 
   it("does not notify after human closure while the Run card destination is loading", async () => {

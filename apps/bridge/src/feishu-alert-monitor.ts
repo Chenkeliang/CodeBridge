@@ -1100,6 +1100,11 @@ export class FeishuAlertMonitor {
 
   isAlertMessage(chatId: string, messageId: string): boolean {
     return Object.values(this.store.read()[chatId]?.incidents ?? {}).some((item) =>
-      item.alert.messageId === messageId || item.replies.includes(messageId));
+      (item.sourceMessageIds ?? [item.alert.messageId]).includes(messageId) || item.replies.includes(messageId));
+  }
+
+  isAlertSourceMessage(chatId: string, messageId: string): boolean {
+    return Object.values(this.store.read()[chatId]?.incidents ?? {}).some((item) =>
+      (item.sourceMessageIds ?? [item.alert.messageId]).includes(messageId));
   }
 }
