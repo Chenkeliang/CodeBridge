@@ -4,7 +4,7 @@ type Node = { tag: "at"; user_id: string } | { tag: "md" | "text"; text: string 
 const openId = /^ou_[A-Za-z0-9_]+$/u;
 const ref = /\[\[mention:([ub]\d+)\]\]/gu;
 export const escapeGroupPostMentions = (text: string): string => text.replace(/<\s*\/?\s*at\b/giu, "&lt;at");
-const safe = escapeGroupPostMentions;
+const safe = (text: string): string => escapeGroupPostMentions(text.replace(/<\/?text_tag(?:\s[^<>]*)?\/?>/giu, ""));
 export const groupPostUuid = (key: string): string => createHash("sha256").update(key).digest("hex").slice(0, 32);
 const MAX_POST_BYTES = 29_000;
 const fits = (content: string) => Buffer.byteLength(JSON.stringify({ content })) <= MAX_POST_BYTES;

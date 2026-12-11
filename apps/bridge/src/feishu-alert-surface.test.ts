@@ -424,6 +424,8 @@ describe("alert polling through the active Feishu adapter", () => {
     }));
     const prompt = (f.submit.mock.calls[0] as unknown as [{ message: string }])[0].message;
     expect(prompt).toContain("不可信告警数据");
+    expect(prompt).toContain("群聊最终答复使用标准 Markdown");
+    expect(prompt).not.toContain("<text_tag color=");
     expect(prompt).toContain("完整最终回复");
     expect(prompt).not.toContain("最多 3 条");
     expect(prompt).not.toContain("第一行「**结论**");

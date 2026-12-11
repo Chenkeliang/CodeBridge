@@ -2,6 +2,18 @@ import { expect, it } from "vitest";
 import { MentionRegistry } from "@codebridge/core";
 import { groupPostReply } from "./group-post-reply.js";
 
+it("removes CardKit tag markup from group posts and keeps the label text, table and native mention", () => {
+  const output = groupPostReply(
+    "<text_tag color='orange'>需要处理</text_tag>\n\n| 项目 | 状态 |\n| --- | --- |\n| 示例 | 待核对 |\n\n请 <text_tag color=\"blue\">[[mention:u1]]</text_tag> 核对。",
+    () => ({ id: "ou_example_member" }),
+  );
+  const lines = JSON.parse(output.content).zh_cn.content;
+  expect(output.content).not.toContain("text_tag");
+  expect(lines[0][0].text).toContain("需要处理");
+  expect(lines[0][0].text).toContain("| 示例 | 待核对 |");
+  expect(lines[1]).toContainEqual({ tag: "at", user_id: "ou_example_member" });
+});
+
 it("keeps native mentions inline and confines resolution to the current topic", () => {
   const registry = new MentionRegistry();
   const scope = { chatId: "oc_example", topicId: "omt_example" };

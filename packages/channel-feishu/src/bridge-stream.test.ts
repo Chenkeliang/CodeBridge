@@ -1014,6 +1014,8 @@ describe("FeishuBridge mentions", () => {
 
     expect(receivedPrompt).toContain("[[mention:u1]]");
     expect(receivedPrompt).toContain("优先用 fcb feishu 查询");
+    expect(receivedPrompt).toContain("群聊最终答复使用标准 Markdown");
+    expect(receivedPrompt).not.toContain("<text_tag color=");
     expect(receivedPrompt).toContain("fcb feishu im +chat-members-list --member-types bot");
     expect(receivedPrompt).toContain("示例成员（当前发送者）");
     expect(receivedPrompt).toContain("张三");
