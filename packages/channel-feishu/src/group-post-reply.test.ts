@@ -42,10 +42,29 @@ it("keeps all trusted recipients and the complete closure list when a result ove
     { recipients: ["ou_example_first", "ou_example_first"], notice: "请核对", appendix: "完整结案清单" });
   expect(JSON.parse(result.content).zh_cn.content[0]).toEqual([
     { tag: "at", user_id: "ou_example_first" }, { tag: "at", user_id: "ou_example_second" },
+    { tag: "text", text: " 请核对" },
   ]);
   expect(result.content).toContain("完整结案清单");
   expect(result.overflow).toContain("结果".repeat(15_000));
   expect(result.overflow).toContain("@示例成员乙 @示例成员乙 @该成员 [[mention:u99]]");
+});
+
+it("puts a standalone request next to the mention and preserves Markdown details", () => {
+  const result = groupPostReply("", () => undefined, {
+    recipients: ["ou_example_member"], notice: "**需要你确认**\n请核对仓库状态。\n\n- **待处理**",
+  });
+  expect(JSON.parse(result.content).zh_cn.content).toEqual([
+    [{ tag: "at", user_id: "ou_example_member" }, { tag: "text", text: " 请核对仓库状态。" }],
+    [{ tag: "md", text: "- **待处理**" }],
+  ]);
+});
+
+it("preserves the line following an inline mention and the layout of a leading table", () => {
+  const result = groupPostReply("[[mention:u1]] 请核对。\n下一段", () => ({ id: "ou_example_member" }));
+  expect(JSON.parse(result.content).zh_cn.content[1]).toEqual([{ tag: "md", text: "下一段" }]);
+  const table = "| 项目 | 状态 |\n| --- | --- |\n| 示例 | 待查 |";
+  const post = groupPostReply(table, () => undefined, { requester: "ou_example_member" });
+  expect(JSON.parse(post.content).zh_cn.content[1]).toEqual([{ tag: "md", text: table }]);
 });
 
 it("renders repeated inline references with the member name while notifying once", () => {

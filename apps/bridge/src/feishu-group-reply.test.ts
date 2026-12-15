@@ -210,7 +210,7 @@ describe("Feishu shared group conversations through the active adapter", () => {
     for (const [i, who] of ["ou_alice", "ou_bob"].entries()) {
       const request = f.reply.mock.calls[i]![0] as { data: { content: string; msg_type: string; reply_in_thread?: boolean } };
       expect(request.data).toMatchObject({ msg_type: "post" });
-      expect(JSON.parse(request.data.content).zh_cn.content[0]).toEqual([{ tag: "at", user_id: who }]);
+      expect(JSON.parse(request.data.content).zh_cn.content[0][0]).toEqual({ tag: "at", user_id: who });
       expect(request.data).not.toHaveProperty("reply_in_thread");
     }
     expect(f.reactions.get("om_a")?.map(r => r.reaction_id)).toEqual(["reaction_person"]);

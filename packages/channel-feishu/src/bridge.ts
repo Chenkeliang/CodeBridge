@@ -128,7 +128,7 @@ const FEISHU_INTERACTIVE_CARD_PLACEHOLDER = "[interactive card]";
 const FEISHU_OUTPUT_STYLE_GUIDANCE =
   "【飞书输出样式】最终答复可按需少量使用飞书官方 `<text_tag color='blue'>文本</text_tag>`：blue 表示分组/信息，orange 表示需关注的修改，green 表示成功，red 表示失败/阻塞；每次最多 3 个，其余使用标准 Markdown，不必强行加色。";
 const FEISHU_POST_OUTPUT_STYLE_GUIDANCE =
-  "【飞书输出样式】群聊最终答复使用标准 Markdown。需要突出重点时用加粗，可以用列表或表格组织信息，避免使用卡片专用彩色标签。";
+  "【飞书输出样式】群聊最终答复使用标准 Markdown。首句用普通短句直接说明结论或请对方做什么，省略固定标题。已 @ 就不重复点名。确需称呼时优先按业务 SKILL 的约定，其他同事用名字加老师（三字姓名通常取后两字，两字姓名保留全名），不确定就称老师。称呼仅用于行文，查人仍用原名。明细可另起列表或表格，避免卡片专用标签。";
 
 interface PendingFeishuStream {
   chatId: string;
@@ -1636,8 +1636,7 @@ export class FeishuBridge {
         }
         const notice = context.alert && noticeCurrent ? pending : undefined;
         const appendix = context.alert && closureCurrent ? closure : undefined;
-        const noticeText = hasResult && notice?.recipients.length && !notice.feedbackKey
-          ? notice.text.split("\n", 1)[0] : notice?.text;
+        const noticeText = hasResult && notice?.recipients.length && !notice.feedbackKey ? undefined : notice?.text;
         const result = groupPostReply(text, ref => context.alert ? undefined
           : this.mentionRegistry.resolve({ chatId: chatId!, topicId: topic || undefined }, ref),
         { requester: context.senderId, recipients: notice?.recipients, notice: noticeText, appendix: appendix?.text });

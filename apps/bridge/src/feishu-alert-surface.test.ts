@@ -153,7 +153,7 @@ describe("alert polling through the active Feishu adapter", () => {
     ]);
     expect(post.content).toContain("&lt;at");
     expect(post.content.match(/请核对/gu)).toHaveLength(1);
-    expect(post.content).toContain(status === "waiting" ? "需要你跟进" : "排查受阻");
+    expect(post.content).not.toMatch(/需要你确认|需要你跟进|排查受阻/u);
     expect(post.content).toContain("排查结论");
   });
 
@@ -292,7 +292,10 @@ describe("alert polling through the active Feishu adapter", () => {
       expect(f.reply).toHaveBeenCalledTimes(1);
       const result = f.reply.mock.calls[0]![0]!;
       expect(result.data).toMatchObject({ msg_type: "post", reply_in_thread: true });
-      expect(JSON.parse(result.data.content).zh_cn.content[0]).toEqual([{ tag: "at", user_id: "ou_owner" }]);
+      expect(JSON.parse(result.data.content).zh_cn.content[0]).toEqual([
+        { tag: "at", user_id: "ou_owner" }, { tag: "text", text: " 核查结果" },
+      ]);
+      expect(result.data.content).not.toContain("需要你确认");
       expect(f.cardUpdate).not.toHaveBeenCalled();
       await f.internal.handleMessage({ ...reply, messageId: "om_next_reply", content: "继续看", mentionedBot: false });
       await vi.waitFor(async () => expect(await ingress.listDeliveries("feishu", undefined, "om_next_reply")).toHaveLength(1));

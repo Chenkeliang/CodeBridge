@@ -18,7 +18,10 @@ export function groupPostReply(
   const seen = new Set(recipients);
   const prefix: Node[][] = [];
   if (recipients.length) prefix.push(recipients.map(user_id => ({ tag: "at", user_id })));
-  if (options.notice) prefix.push([{ tag: "md", text: safe(options.notice) }]);
+  if (options.notice) {
+    const notice = recipients.length ? options.notice.replace(/^\*\*需要你(?:确认|跟进)\*\*\r?\n/u, "") : options.notice;
+    prefix.push([{ tag: "md", text: safe(notice) }]);
+  }
   const body: Node[][] = [];
   let markdown: string[] = [];
   for (const line of text.split("\n")) {
@@ -51,7 +54,21 @@ export function groupPostReply(
     prefix.unshift([{ tag: "at", user_id: options.requester }]);
     seen.add(options.requester);
   }
-  const encode = (content: Node[][]) => JSON.stringify({ zh_cn: { content } });
+  const encode = (rows: Node[][]) => {
+    const content = [...rows];
+    const first = content[1]?.[0];
+    // Feishu requires md to occupy its own paragraph. Join only a plain opening line.
+    if (content[0]?.length && content[0].every(node => node.tag === "at") && first?.tag === "md") {
+      const [opening, ...rest] = first.text.split("\n");
+      if (opening?.trim() && !/^(?:\s*[-+>#~]|\s*\d+[.)]\s| {4})|[|`*_[\]<>~]|https?:\/\//u.test(opening)) {
+        content[0] = [...content[0], { tag: "text", text: " " + opening.trim() }];
+        content.splice(1, 1);
+        const remaining = rest.join("\n").replace(/^\n+/u, "");
+        if (remaining.trim()) content.splice(1, 0, [{ tag: "md", text: remaining }]);
+      }
+    }
+    return JSON.stringify({ zh_cn: { content } });
+  };
   const appendix: Node[][] = options.appendix ? [[{ tag: "md", text: safe(options.appendix) }]] : [];
   const content = encode([...prefix, ...body, ...appendix]);
   if (fits(content)) return { content };
