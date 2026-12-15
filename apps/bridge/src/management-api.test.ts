@@ -48,6 +48,17 @@ function fixture(connectionFactory?: (store: ConfigStore) => ChannelConnections)
 }
 
 describe("local channel/task management", () => {
+  it("scopes delegated operations to an administrator and never changes the host owner from the web form", async () => {
+    const f = fixture(), before = await f.snapshot();
+    const grant = { chatId: "oc_fixture", project: "example", environment: "prod", action: "deploy",
+      userId: "ou_example_admin", candidateId: "example_candidate", serverRevision: "v1", endpoint: "https://example.invalid/mcp" };
+    const body = { ...before.channels[0], administrators: ["ou_example_admin", "ou_example_other"], feishuGrants: [grant] };
+    expect((await f.request("/channels/feishu", "PATCH", { ...body, superAdmin: "ou_example_admin" }, before.revision)).status).toBe(400);
+    expect((await f.request("/channels/feishu", "PATCH", { ...body, administrators: [] }, before.revision)).status).toBe(400);
+    expect((await f.request("/channels/feishu", "PATCH", body, before.revision)).status).toBe(200);
+    expect((await f.snapshot()).channels[0].feishuGrants).toEqual([grant]);
+    expect(f.store.get().access?.superAdmin).toBeUndefined();
+  });
   it("requires bearer authentication and never returns resolved credentials", async () => {
     const f = fixture(); expect((await f.app.request("/v1/management")).status).toBe(401);
     const response = await f.request(""); expect(response.status).toBe(200);

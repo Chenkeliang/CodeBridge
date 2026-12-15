@@ -18,6 +18,7 @@ import {
 } from "@codebridge/core";
 import { McpRuntime, McpServerRegistry, SdkMcpClientFactory } from "@codebridge/mcp-runtime";
 import { FeishuAlertMonitor } from "./feishu-alert-monitor.js";
+import { FeishuCollaboration, feishuRole } from "./feishu-collaboration.js";
 import { initDefaults, runInitWizard, terminalIo } from "./init-wizard.js";
 import {
   ApprovalService,
@@ -126,8 +127,12 @@ program
     let alertMonitor: FeishuAlertMonitor | undefined;
     let connections: ChannelConnections | undefined;
     let tasks: AgentTaskService;
+    const isHostOwner = (id: string) => feishuRole(store.get(), id, actor => deployment.isOwner(actor)) === "owner";
     const createFeishu = (current: typeof config) => new FeishuBridge({
       config: current, dataDir,
+      isHostOwner,
+      collaborate: (message, topicId) => collaboration.answer(message, topicId),
+      onCollaborationReply: (message, sent, reply) => collaboration.recordReply(message, sent, reply),
       onDeploymentMessage: (message) => deployment.handleFeishuMessage(message),
       prepareAlertReply: (message, topicId) => alertMonitor?.prepareReply(message, topicId),
       onAlertReaction: async (reaction) => { await alertMonitor?.prepareReaction(reaction); },
@@ -213,6 +218,11 @@ program
       baseUrl: config.runner.url,
       token: config.runner.token,
     });
+    const collaboration = new FeishuCollaboration({
+      dataDir, config: () => store.get(), isOwner: id => deployment.isOwner(id),
+      runner: runnerClient, policy: policyEngine, registry: mcpRegistry, tasks: () => tasks,
+      readSource: async id => bridge?.readAlertUserMessage(id),
+    });
     const skillApp = createSkillApp(runnerClient, config.runner.token);
     const sessionCoordinator = new SessionCoordinator(workItemStore, {
       maxQueuedTurns:
@@ -261,6 +271,20 @@ program
         }
       },
       resolveRequest: async (workItem, run) => {
+        const actor = run.turnId ? workItemStore.getTurn(run.turnId)?.message.actorRef : undefined;
+        const delivery = run.turnId
+          ? workItemStore.listDeliveries("feishu").find(row => row.runId === run.id && row.turnId === run.turnId) : undefined;
+        if (delivery && actor?.channel !== "feishu" || actor?.channel === "feishu" && !delivery) {
+          throw new Error("缺少可信飞书来源，未启动宿主任务。");
+        }
+        if (actor?.channel === "feishu" && !isHostOwner(actor.id)) {
+          const [chat, root] = delivery?.conversationId.split("|") ?? [];
+          const monitor = store.get().feishu.alertMonitor;
+          const automatic = chat && root && delivery?.replyToMessageId === root && monitor?.enabled !== false
+            && monitor?.groups.some(group => group.enabled !== false && group.chatId === chat && group.senderAppIds.includes(actor.id))
+            && alertMonitor?.isAlertSourceMessage(chat, root);
+          if (!automatic) throw new Error("原飞书任务无当前执行授权，请在原话题重新发起。");
+        }
         const linkedSession = workItem.conversationId.startsWith("conv_")
           ? sessionCatalog.getSession(`sess_${workItem.conversationId.slice("conv_".length)}`)
           : undefined;
@@ -515,6 +539,7 @@ program
     store.onChange(() => connections!.syncConfig());
 
     tasks = new AgentTaskService({
+      isHostOwner,
       store: taskStore, workItems: workItemStore, catalog: sessionCatalog, coordinator: sessionCoordinator, executor: runExecutor,
       config: () => store.get(), agents: () => registry.list(), runner: runnerClient, dataDir,
       connected: (channel) => channel === "feishu" ? bridge?.isConnected ?? false : telegram?.isConnected ?? false,
@@ -644,6 +669,7 @@ skillApp,
 { taskTarget: (runId) => tasks.targetForRun(runId), taskFile: (runId, source) => tasks.prepareOutboundFile(runId, source) }
 );
     apiApp.route("/", createManagementApp({
+      isHostOwner,
       store, dataDir, token: config.runner.token,
       local: new LocalTaskManager({ dataDir }), runbooks: new ManagedRunbooks(dataDir),
       connections, tasks, attention,

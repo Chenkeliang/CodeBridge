@@ -27,6 +27,19 @@ const button = (text: string) => [...container.querySelectorAll("button")].find(
 async function show(area: "channels" | "tasks") { await act(async () => root.render(<ManagementPage area={area} onNotify={vi.fn()} />)); }
 async function click(text: string) { await act(async () => button(text).click()); }
 describe("Channels and Tasks active surface", () => {
+  it("displays the protected owner and removes a scoped admin grant without changing other admins", async () => {
+    const snapshot = structuredClone(data);
+    Object.assign(snapshot.channels[0]!, { superAdmin: "ou_example_owner", administrators: ["ou_example_admin"],
+      feishuGrants: [{ chatId: "oc_fixture", userId: "ou_example_admin", project: "example", environment: "local", action: "task_pause" }] });
+    vi.mocked(api.management).mockResolvedValueOnce(snapshot);
+    await show("channels");
+    expect(container.textContent).toContain("ou_example_owner");
+    expect((container.querySelector('[aria-label="项目"]') as HTMLInputElement).value).toBe("example");
+    await click("撤销这项授权");
+    await click("保存渠道设置");
+    expect(api.changeManagement).toHaveBeenCalledWith("/channels/feishu", "PATCH", "fixture-revision",
+      expect.objectContaining({ feishuGrants: [], administrators: ["ou_example_admin"] }));
+  });
   it("loads channel configuration and saves with the current revision", async () => {
     await show("channels"); expect(container.textContent).toContain("密钥");
     await act(async () => container.querySelector('[aria-label="渠道访问设置"]')!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
@@ -100,7 +113,8 @@ it("automatically loads a named group and member choices when opening an existin
   expect(container.querySelector('[aria-label="读取成员的群 ID"]')).toBeNull();
 });
 it("creates an alert by names with automatic task name and unique source, preserving role separation", async () => {
-  const snapshot = structuredClone(data); snapshot.channels[0]!.administrators = ["ou_fixture"];
+  const snapshot = structuredClone(data); snapshot.channels[0]!.administrators = ["ou_fixture", "ou_fixture_new"];
+  snapshot.channels[0]!.superAdmin = "ou_fixture";
   vi.mocked(api.management).mockResolvedValueOnce(snapshot);
   vi.mocked(api.managementMembers).mockResolvedValue({ members: [{ id: "ou_fixture", name: "Approver member" }, { id: "ou_fixture_new", name: "Responsible member" }] });
   await show("tasks"); await click("新增告警");
@@ -115,6 +129,7 @@ it("creates an alert by names with automatic task name and unique source, preser
 
 it("discards stale member and source responses after switching groups", async () => {
   const snapshot = structuredClone(data); snapshot.channels[0]!.administrators = ["ou_fixture"];
+  snapshot.channels[0]!.superAdmin = "ou_fixture";
   vi.mocked(api.management).mockResolvedValueOnce(snapshot);
   vi.mocked(api.managementChats).mockResolvedValueOnce({ chats: [{ id: "oc_a", name: "Group A" }, { id: "oc_b", name: "Group B" }] });
   let resolveA!: (value: { members: Array<{ id: string; name: string }> }) => void;

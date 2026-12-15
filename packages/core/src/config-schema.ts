@@ -95,6 +95,25 @@ export const AccessConfigSchema = z.object({
   allowedUsers: z.array(z.string()).optional(),
   allowedChats: z.array(z.string()).optional(),
   admins: z.array(z.string()).optional(),
+  // Host authority is a single explicit identity, never the first administrator.
+  superAdmin: z.string().regex(/^ou_[A-Za-z0-9_]+$/).optional(),
+  collaborationModel: z.string().regex(/^[^/\s]+\/[^\s]+$/).optional(),
+  feishuGrants: z.array(z.object({
+    chatId: z.string().regex(/^oc_[A-Za-z0-9_]+$/),
+    project: z.string().regex(/^[\p{L}\d_.-]{1,64}$/u),
+    environment: z.string().regex(/^[\w.-]{1,40}$/),
+    action: z.enum(["query", "approval", "production_write", "deploy", "rollback", "task_pause"]),
+    userId: z.string().regex(/^ou_[A-Za-z0-9_]+$/).optional(),
+    candidateId: z.string().min(1).optional(),
+    serverRevision: z.string().min(1).optional(),
+    endpoint: z.string().url().refine(raw => {
+      if (!URL.canParse(raw)) return false;
+      const url = new URL(raw);
+      return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash;
+    }).optional(),
+  }).strict().refine(g => (g.action === "query" || g.userId)
+    && (g.action === "task_pause" ? g.environment === "local" : (g.candidateId && g.serverRevision && g.endpoint)),
+  "仅查询可授予全群，其他动作必须指定管理员；业务工具必须绑定已审核的工具与服务版本")).max(500).optional(),
 });
 
 export const WorkspacesConfigSchema = z.object({

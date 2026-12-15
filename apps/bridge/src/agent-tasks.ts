@@ -37,6 +37,7 @@ export interface AgentTaskServiceOptions {
   cancelRun?: (runId: string) => void;
   followupOptions?: (target: AgentTaskTarget) => { agentId: string; cwd: string; model: string | null; effort: string | null; permissionMode: string | null };
   followupIsClosed?: (target: AgentTaskTarget) => boolean;
+  isHostOwner?: (senderId: string) => boolean;
   onFollowupState?: (task: AgentTaskDefinition, observation?: FollowupObservation) => Promise<void>;
   isMaintenance?: () => boolean;
   dataDir: string;
@@ -227,7 +228,8 @@ export class AgentTaskService {
     const origin = task.followup?.origin;
     if (!origin) return true;
     const config = this.options.config();
-    if (origin.creatorId.startsWith("ou_")) return checkAccess(config, task.target.chatId!, origin.creatorId, !origin.isGroup);
+    if (origin.creatorId.startsWith("ou_")) return (this.options.isHostOwner?.(origin.creatorId) ?? true)
+      && checkAccess(config, task.target.chatId!, origin.creatorId, !origin.isGroup);
     return config.feishu.alertMonitor?.enabled !== false && Boolean(config.feishu.alertMonitor?.groups.some(g => g.chatId === task.target.chatId && g.enabled !== false && g.senderAppIds.includes(origin.creatorId)));
   }
   private async checkAvailability(draft: AgentTaskDraft): Promise<{ checks: TaskPreflight["checks"]; skillReferences: Array<{ id: string; name: string; entry: string }> }> {

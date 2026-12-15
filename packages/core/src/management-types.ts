@@ -6,6 +6,9 @@ export interface ManagedChannelConnection {
 export interface ChannelVerification { valid: true; identity: string; message: string }
 /** Public contracts only. Values are loaded from private per-host runtime configuration. */
 export interface ManagedChannel {
+  superAdmin?: string;
+  collaborationModel?: string;
+  feishuGrants?: NonNullable<import("./config-schema.js").AppConfig["access"]>["feishuGrants"];
   channel: "feishu" | "telegram"; configured: boolean; connected: boolean | null; credentialSource: string;
   administrators: string[]; allowedUsers: string[]; allowedChats: string[];
   connection?: ManagedChannelConnection;

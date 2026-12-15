@@ -83,6 +83,7 @@ export {
 } from "./skill-control-plane.js";
 
 export {
+  answerCollaborationQuestion,
   closePiSession,
   compactPiSession,
   deletePiSession,

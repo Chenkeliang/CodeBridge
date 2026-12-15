@@ -1,6 +1,7 @@
 import { supportedAgentSetupManifests } from "@codebridge/agent-registry";
 import {
   AcpSessionPool,
+  answerCollaborationQuestion,
   AgentSetupService,
   BackendRegistry,
   closePiSession,
@@ -904,6 +905,18 @@ export class RunnerHost {
   }
 
   async *executeRun(request: RunRequest): AsyncGenerator<AgentEvent> {
+    if (request.sessionKey.backendId === "feishu-collaboration") {
+      // A reserved backend also fails closed on older Runners without this profile.
+      try {
+        const answer = await answerCollaborationQuestion(request.prompt, request.model);
+        yield { type: "text_delta", phase: "final_answer", text: answer };
+        yield { type: "done", exitCode: 0 };
+      } catch {
+        yield { type: "error", message: "协作问答暂不可用，请联系管理员检查模型配置。", fatal: true };
+        yield { type: "done", exitCode: 1 };
+      }
+      return;
+    }
     const previous = this.runLifecycles.get(request.runId);
     if (previous?.expiry) clearTimeout(previous.expiry);
     const lifecycle =

@@ -236,16 +236,17 @@ describe("Feishu shared group conversations through the active adapter", () => {
     expect(f.store.listDeliveries("feishu")).toHaveLength(1);
   });
 
-  it("lets configured group members ask while retaining private-chat and approval restrictions", async () => {
+  it("fails closed without a collaboration handler and retains private-chat and approval restrictions", async () => {
     const f = fixture();
     f.config.access = { allowedUsers: ["ou_owner"], allowedChats: ["oc_group"], admins: ["ou_owner"] };
-    await f.receive("om_member", "ou_bob");
+    await f.internal.handleMessage({ messageId: "om_member", chatId: "oc_group", chatType: "group", senderId: "ou_bob",
+      senderKind: "user", mentionedBot: true, content: "示例问题" });
     const resolvePermission = vi.spyOn(f.ingress, "resolvePermission");
     await f.internal.handleMessage({ messageId: "om_approve", chatId: "oc_group", chatType: "group", senderId: "ou_bob", content: "/approve", mentionedBot: true, replyToMessageId: "om_member" });
     expect(resolvePermission).not.toHaveBeenCalled();
-    expect(JSON.stringify(f.send.mock.calls)).toContain("权限");
+    expect(JSON.stringify(f.reply.mock.calls)).toContain("协作问答暂不可用");
     await f.internal.handleMessage({ messageId: "om_dm", chatId: "oc_dm", chatType: "p2p", senderId: "ou_bob", content: "private" });
-    expect(f.store.listDeliveries("feishu")).toHaveLength(1);
+    expect(f.store.listDeliveries("feishu")).toHaveLength(0);
   });
 
   it("opens a queued reply for its own sender and preserves the mention during terminal recovery", async () => {

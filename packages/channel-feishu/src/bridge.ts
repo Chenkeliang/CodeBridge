@@ -90,6 +90,10 @@ export interface FeishuMention {
 }
 
 export interface FeishuBridgeOptions {
+  /** The host supplies the trusted owner binding, independent of the chat administrator list. */
+  isHostOwner?: (senderId: string) => boolean;
+  collaborate?: (msg: FeishuMessage, topicId: string | undefined) => Promise<string>;
+  onCollaborationReply?: (msg: FeishuMessage, result: { messageId: string; displayedThrough?: number }, reply: string) => void;
   config: AppConfig;
   dataDir: string;
   onLog?: (msg: string) => void;
@@ -240,6 +244,7 @@ export class FeishuBridge {
   private readonly groupPostClosures: JsonMapStore<{ rootId: string; proposalId: string; text: string }>;
   private readonly groupPostReceipts: JsonMapStore<{ messageId: string; displayedThrough?: number; noticeVersion?: string; overflow?: string }>;
   private readonly groupPostAttempts: JsonMapStore<{ startedAt: number; contentHash: string }>;
+  private readonly collaborationReplies: JsonMapStore<{ topic: string; source: string; reply: string; at: number }>;
   private readonly groupPostWrites = new Map<string, Promise<unknown>>();
   /** 所有活动流的 AbortController（非 chat-scoped），disconnect 时统一 abort */
   private readonly activeAborts = new Set<AbortController>();
@@ -277,6 +282,7 @@ export class FeishuBridge {
     this.groupPostClosures = new JsonMapStore(path.join(options.dataDir, "feishu-group-post-closures.json"));
     this.groupPostReceipts = new JsonMapStore(path.join(options.dataDir, "feishu-group-post-receipts.json"));
     this.groupPostAttempts = new JsonMapStore(path.join(options.dataDir, "feishu-group-post-attempts.json"));
+    this.collaborationReplies = new JsonMapStore(path.join(options.dataDir, "feishu-collaboration-replies.json"));
     this.orchestrator = new RunOrchestrator({
       dataDir: options.dataDir,
       config: options.config,
@@ -326,6 +332,8 @@ export class FeishuBridge {
   }
 
   async connect(): Promise<void> {
+    // Standalone adapters may still recover old deliveries when no owner is configured.
+    this.options.isHostOwner ??= id => this.config.access?.superAdmin === id;
     this.disconnecting = false;
     const { feishu } = this.config;
     this.channel = createLarkChannel({
@@ -401,10 +409,8 @@ export class FeishuBridge {
           messageId: `menu-${data.event_id ?? Date.now()}`,
           chatId: openId,
           chatType: "p2p",
-          senderId:
-            data.operator?.operator_id?.user_id ??
-            data.operator?.operator_id?.open_id ??
-            "menu",
+          senderId: openId,
+          senderKind: "user",
           content: text,
         }).catch((err) => {
           const message = err instanceof Error ? err.message : String(err);
@@ -592,6 +598,53 @@ export class FeishuBridge {
 
     const route = await this.resolveTopicId(msg);
     let topicId = route.topicId;
+    const hostOwner = msg.senderKind === "user" && (this.options.isHostOwner?.(msg.senderId)
+      ?? (this.config.access?.superAdmin === msg.senderId));
+    const collaboration = this.options.collaborate;
+    const restricted = !hostOwner && Boolean(collaboration || this.options.isHostOwner || this.config.access?.superAdmin
+      || this.config.access?.feishuGrants || this.config.access?.admins?.length);
+    const action = /^\/(?:action|confirm-action|my-access)(?:\s|$)/iu.test(msg.content.trim());
+    if (restricted || (action && collaboration)) {
+      const scope = this.chatKey(msg.chatId, msg.messageId);
+      const saved = this.collaborationReplies.read();
+      if (saved[scope]) return;
+      const prior = [msg.replyToMessageId, msg.rootId].map(id => id && saved[this.chatKey(msg.chatId, id)]).find(Boolean);
+      if (prior) topicId = prior.topic;
+      const root = msg.rootId ?? topicId;
+      const alert = Boolean(root && this.options.isAlertMessage?.(msg.chatId, root));
+      if (!isDm && !shouldAcceptGroupMessage({
+        chatId: msg.chatId, topicId, mentionedBot: msg.mentionedBot, replyingToBot: route.replyingToBot || Boolean(prior && msg.replyToMessageId === prior.reply),
+        requireMention: resolveRequireMention(policy, msg.chatId),
+        topicActive: alert || Boolean(msg.threadId && (prior || this.botParticipatedTopics.has(msg.threadId))),
+      })) return;
+      if (this.options.isMaintenance?.()) return this.sendMarkdown(msg.chatId, "正在维护，请稍后重试。", msg.messageId);
+      // Acknowledging a case is distinct from authorizing a business operation.
+      if (alert && msg.senderKind === "user" && msg.rawContentType === "text"
+        && /^(?:无需处理|不用处理|不需要处理|不用再处理|不用处理了|这条无需处理|这个无需处理|这条不用处理|这几条无需处理)[。！!]*$/u.test(msg.content.trim())) {
+        const decision = await this.options.prepareAlertReply?.(msg, topicId);
+        if (decision?.handled) return;
+      }
+      if (msg.threadId) this.botParticipatedTopics.add(msg.threadId);
+      const reply = collaboration ? await collaboration(msg, topicId).catch(() => "协作请求未能完成，请联系管理员核对。")
+        : "协作问答暂不可用，请联系管理员。";
+      if (!this.channel) throw new Error("飞书通道未连接");
+      const post = groupPostReply(reply, () => undefined, {
+        requester: !isDm && msg.senderKind === "user" ? msg.senderId : undefined,
+      });
+      const key = groupPostUuid(`collaboration:${msg.chatId}:${msg.messageId}`);
+      const sent = await this.sendGroupPost(msg.messageId, Boolean(alert || msg.threadId), key, post.content);
+      if (post.overflow) {
+        await this.getCardKitWriter().deliverOverflow(key, msg.messageId, post.overflow, { replyInThread: Boolean(alert || msg.threadId) });
+      }
+      this.options.onCollaborationReply?.(msg, sent, reply);
+      const entry = { topic: topicId ?? msg.messageId, source: msg.messageId, reply: sent.messageId, at: Date.now() };
+      this.collaborationReplies.update(all => {
+        for (const [id, item] of Object.entries(all)) if (entry.at - item.at > 7 * 86_400_000) delete all[id];
+        return { ...all, [scope]: entry, [this.chatKey(msg.chatId, sent.messageId)]: entry };
+      });
+      this.clearGroupPostAttempt(key);
+      return;
+    }
     const alertReply = await this.options.prepareAlertReply?.(msg, topicId);
     if (alertReply && !alertReply.allowed && alertReply.notice) {
       await this.sendMarkdown(msg.chatId, alertReply.notice, msg.messageId);
@@ -678,7 +731,7 @@ export class FeishuBridge {
     }
 
     const command = msg.content.trim().split(/\s/, 1)[0]!.toLowerCase();
-    const groupOperator = Boolean(this.config.access?.admins?.includes(msg.senderId)
+    const groupOperator = hostOwner || Boolean(this.config.access?.admins?.includes(msg.senderId)
       || this.config.access?.allowedUsers?.includes(msg.senderId));
     if (!isDm && !alertReply && command.startsWith("/") && !groupOperator
       && !isPublicGroupCommand(command)) {

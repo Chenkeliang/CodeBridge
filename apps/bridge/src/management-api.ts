@@ -9,7 +9,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
-import { ConfigSchema, ConfigStore, type ManagedChat, type ManagedAlertSourcePage } from "@codebridge/core";
+import { AccessConfigSchema, ConfigSchema, ConfigStore, type ManagedChat, type ManagedAlertSourcePage, type ManagedChannel } from "@codebridge/core";
 import { listPublishers, updatePublisher, publishersPath } from "./outbound-publishers.js";
 import { fileRevision } from "./management-files.js";
 import { ManagedRunbooks } from "./managed-runbooks.js";
@@ -18,6 +18,7 @@ import type { FeishuMessage } from "@codebridge/channel-feishu";
 import { ClosureRuleCheckError, maintainClosureRule } from "./closure-rule-maintenance.js";
 
 export interface ChannelSettings {
+  superAdmin?: string; collaborationModel?: string; feishuGrants?: ManagedChannel["feishuGrants"];
   channel: "feishu" | "telegram"; configured: boolean; connected: boolean | null;
   credentialSource: string; administrators: string[]; allowedUsers: string[]; allowedChats: string[];
   dmMode?: string; dmAllowlist?: string[]; requireMention?: boolean;
@@ -30,6 +31,7 @@ export interface AlertSettings {
   name?: string; enabled: boolean; pollIntervalMs: number;
 }
 export interface ManagementOptions {
+  isHostOwner?: (id: string) => boolean;
   store: ConfigStore; dataDir: string; token: string; local: LocalTaskManager; runbooks: ManagedRunbooks;
   connections?: ChannelConnections;
   tasks?: AgentTaskService;
@@ -69,6 +71,9 @@ export function createManagementApp(options: ManagementOptions): Hono {
     const config = options.store.get();
     const channels: ChannelSettings[] = [
       { channel: "feishu", ...connections.metadata("feishu"),
+        superAdmin: config.access?.superAdmin ?? config.access?.admins?.find(id => options.isHostOwner?.(id)),
+        collaborationModel: config.access?.collaborationModel,
+        feishuGrants: config.access?.feishuGrants ?? [],
         credentialSource: options.store.secretSources()["feishu.appSecret"] ?? "missing", administrators: config.access?.admins ?? [],
         allowedUsers: config.access?.allowedUsers ?? [], allowedChats: config.access?.allowedChats?.length ? config.feishu.policy?.groupAllowlist?.length ? config.access.allowedChats.filter((id) => config.feishu.policy!.groupAllowlist!.includes(id)) : config.access.allowedChats : config.feishu.policy?.groupAllowlist ?? [],
         dmMode: config.feishu.policy?.dmMode ?? "open", dmAllowlist: config.feishu.policy?.dmAllowlist ?? [], requireMention: config.feishu.policy?.requireMention ?? true, scenarios: config.feishu.policy?.scenarios ?? [] },
@@ -133,7 +138,17 @@ export function createManagementApp(options: ManagementOptions): Hono {
           return { name: scenario.name, chats, requireMention: scenario.requireMention as boolean | undefined, enabled: scenario.enabled as boolean | undefined };
         });
       })();
-      options.store.update((current) => ({ ...current, access: { ...current.access, admins, allowedUsers: users, allowedChats: chats },
+      const access = AccessConfigSchema.safeParse({
+        ...config.access, admins, allowedUsers: users, allowedChats: chats,
+        ...(body.feishuGrants !== undefined ? { feishuGrants: body.feishuGrants } : {}),
+        ...(body.collaborationModel !== undefined ? { collaborationModel: body.collaborationModel === "" ? undefined : body.collaborationModel } : {}),
+      });
+      if (!access.success) throw new Error("请检查协作模型、授权群、项目和工具配置");
+      if (body.superAdmin !== undefined && body.superAdmin !== snapshot().channels[0]?.superAdmin) throw new Error("请通过主机配置指定唯一超级管理员");
+      if (access.data.feishuGrants?.some(g => g.action !== "query" && !admins.includes(g.userId!))) {
+        throw new Error("操作授权必须选择现有管理员，移除管理员前请同时撤销其操作授权");
+      }
+      options.store.update((current) => ({ ...current, access: access.data,
         feishu: { ...current.feishu, policy: { ...current.feishu.policy, dmMode: body.dmMode as "open", dmAllowlist, requireMention: body.requireMention as boolean, scenarios,
           groupAllowlist: chats, respondToMentionAll: current.feishu.policy?.respondToMentionAll ?? false } } }));
     } else if (channel === "telegram") {

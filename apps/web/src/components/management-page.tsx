@@ -127,13 +127,13 @@ function ReplyMode({ label, value, onValue }: { label: string; value: boolean; o
 function ChannelForm({ value, change, busy, revision }: { value: ManagedChannel; change: Change; busy: boolean; revision: string }) {
   const [draft, setDraft] = useState(value);
   const [credentialsDirty, setCredentialsDirty] = useState(false);
-  const policyKeys = ["administrators", "allowedUsers", "allowedChats", "dmMode", "dmAllowlist", "requireMention", "scenarios"] as const;
+  const policyKeys = ["administrators", "allowedUsers", "allowedChats", "dmMode", "dmAllowlist", "requireMention", "scenarios", "collaborationModel", "feishuGrants"] as const;
   const accessDirty = policyKeys.some((key) => JSON.stringify(draft[key]) !== JSON.stringify(value[key]));
   const save = (event: FormEvent) => { event.preventDefault(); void change(`/channels/${value.channel}`, "PATCH", draft).catch(() => {}); };
   return <div className="grid gap-6"><ChannelConnectionForm accessDirty={accessDirty} busy={busy} change={change} onDirty={setCredentialsDirty} revision={revision} value={value} />{value.configured ? <form aria-label="渠道访问设置" className="grid max-w-3xl gap-6" onSubmit={save}>
     <div className="grid gap-5 md:grid-cols-2">
-      <IdList hint={value.channel === "feishu" ? "当前应用下的 Open ID；管理员负责群内配置命令。" : "当前机器人的 Telegram 用户 ID。"} label="管理员" onValue={(administrators) => setDraft((s) => ({ ...s, administrators }))} value={draft.administrators} />
-      <IdList hint={value.channel === "feishu" ? "保留现有可信用户范围；这些用户也能使用群内管理命令。" : "限制哪些用户可以使用机器人；与聊天范围共同生效。"} label="允许的用户" onValue={(allowedUsers) => setDraft((s) => ({ ...s, allowedUsers }))} value={draft.allowedUsers} />
+      <IdList hint={value.channel === "feishu" ? "每行一个 Open ID。具体操作在下方按群和项目授权，管理员不继承个人电脑权限。" : "当前机器人的 Telegram 用户 ID。"} label="管理员" onValue={(administrators) => setDraft((s) => ({ ...s, administrators }))} value={draft.administrators} />
+      <IdList hint={value.channel === "feishu" ? "用于私聊准入，不授予管理权限。" : "限制哪些用户可以使用机器人；与聊天范围共同生效。"} label="允许的用户" onValue={(allowedUsers) => setDraft((s) => ({ ...s, allowedUsers }))} value={draft.allowedUsers} />
       <IdList hint="每行一个当前渠道的群或聊天 ID。" label="允许的聊天" onValue={(allowedChats) => setDraft((s) => ({ ...s, allowedChats }))} value={draft.allowedChats} />
       {value.channel === "feishu" && <IdList label="允许私聊的成员" onValue={(dmAllowlist) => setDraft((s) => ({ ...s, dmAllowlist }))} value={draft.dmAllowlist ?? []} />}
     </div>
@@ -149,6 +149,29 @@ function ChannelForm({ value, change, busy, revision }: { value: ManagedChannel;
     </section>}
 
     {value.channel === "feishu" && <MemberPicker chatIds={draft.allowedChats} onChoose={(id) => setDraft((s) => ({ ...s, administrators: [...new Set([...s.administrators, id])] }))} />}
+    {value.channel === "feishu" && <section className="grid gap-4 border-t border-line pt-5" aria-label="协作权限">
+      <h3 className="text-sm font-medium text-ink">协作权限</h3>
+      <p className="break-all text-xs text-muted">超级管理员由主机指定。{value.superAdmin ?? "未单独指定时，仅已绑定的发布负责人且在管理员名单内可使用个人环境。"}</p>
+      <TextField label="协作问答模型" hint="填写 provider/model，留空使用 Pi 默认模型。协作问答不加载本机工具。" value={draft.collaborationModel ?? ""} onValue={collaborationModel => setDraft(s => ({ ...s, collaborationModel }))} />
+      {(draft.feishuGrants ?? []).map((grant, index) => {
+        const edit = (patch: Partial<typeof grant>) => setDraft(s => ({ ...s, feishuGrants: s.feishuGrants!.map((g, i) => i === index ? { ...g, ...patch } : g) }));
+        return <div key={index} className="grid gap-3 border-l-2 border-line pl-4 md:grid-cols-2">
+          <TextField label="授权群 ID" value={grant.chatId} onValue={chatId => edit({ chatId })} />
+          <TextField label="项目" value={grant.project} onValue={project => edit({ project })} />
+          <TextField label="环境" value={grant.environment} onValue={environment => edit({ environment })} />
+          <Choice label="授权动作" options={[["query", "业务查询"], ["approval", "业务审批"], ["production_write", "业务写入"], ["deploy", "发布"], ["rollback", "回滚"], ["task_pause", "暂停本地任务"]]}
+            value={grant.action} onValue={action => edit({ action: action as typeof grant.action })} />
+          <TextField label="成员 Open ID" hint={grant.action === "query" ? "留空允许全群使用该查询。" : "仅可指定已登记的管理员。"} value={grant.userId ?? ""} onValue={userId => edit({ userId: userId || undefined })} />
+          {grant.action !== "task_pause" && <>
+            <TextField label="已审核工具 ID" value={grant.candidateId ?? ""} onValue={candidateId => edit({ candidateId })} />
+            <TextField label="工具服务版本" value={grant.serverRevision ?? ""} onValue={serverRevision => edit({ serverRevision })} />
+            <TextField label="工具服务 HTTPS 地址" hint="填写已审核服务的完整地址，不含凭据和查询参数。" value={grant.endpoint ?? ""} onValue={endpoint => edit({ endpoint })} />
+          </>}
+          <Button type="button" variant="outline" className="w-fit self-end" onClick={() => setDraft(s => ({ ...s, feishuGrants: s.feishuGrants!.filter((_, i) => i !== index) }))}>撤销这项授权</Button>
+        </div>;
+      })}
+      <Button type="button" className="w-fit" variant="outline" onClick={() => setDraft(s => ({ ...s, feishuGrants: [...(s.feishuGrants ?? []), { action: "query", chatId: "", project: "", environment: "" }] }))}>添加项目授权</Button>
+    </section>}
     <div className="border-t border-line pt-4"><Button disabled={busy || credentialsDirty} type="submit" variant="secondary"><Save className="mr-2 size-4" />{busy ? "保存中…" : "保存渠道设置"}</Button>{credentialsDirty && <p className="mt-2 text-xs text-muted">凭据有未保存的输入，请先保存或取消凭据输入，再保存访问设置。</p>}</div>
   </form> : <p className="text-sm leading-6 text-muted">先验证并保存凭据，再设置允许的成员和聊天，最后应用连接。已有会话与配置会保留。</p>}</div>;
 }
@@ -187,7 +210,7 @@ function AlertForm({ value, channels, occupiedChats, change, busy, revision, onN
   const [detail, setDetail] = useState<{ chatId: string; members: Array<{ id: string; name: string }>; sources: ManagedAlertSource[]; nextPageToken?: string; loadingMore?: boolean; pageError?: string; loading: boolean; errors: string[] } | null>(null);
   const channel = channels.find((item) => item.channel === "feishu");
   const occupiedKey = occupiedChats.join("|");
-  const trustedDefaults = (channel?.administrators ?? []).filter((id) => !channel?.allowedUsers.length || channel.allowedUsers.includes(id)).join("|");
+  const trustedDefaults = channel?.superAdmin ?? "";
   useEffect(() => {
     let current = true;
     void Promise.resolve().then(async () => {

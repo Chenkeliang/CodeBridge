@@ -626,6 +626,23 @@ function resolveModel(runtime: ModelRuntime, raw: string | undefined) {
   return model;
 }
 
+/** Direct inference only. No AgentSession, resource loader, tools, local history or workspace. */
+export async function answerCollaborationQuestion(prompt: string, configured?: string): Promise<string> {
+  const runtime = await createPiModelRuntime();
+  const settings = SettingsManager.create(getAgentDir(), getAgentDir());
+  const provider = settings.getDefaultProvider();
+  const modelId = settings.getDefaultModel();
+  const model = resolveModel(runtime, configured ?? (provider && modelId ? `${provider}/${modelId}` : undefined));
+  if (!model || !runtime.hasConfiguredAuth(model.provider)) throw new Error("协作模型尚未配置");
+  const result = await runtime.completeSimple(model, {
+    systemPrompt: "你是群聊协作助手。只根据本次提供的材料回答。没有电脑、外部工具和业务系统权限，不得声称已经执行或查到未提供的信息。需要操作时说明应由谁处理。",
+    messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+  }, { signal: AbortSignal.timeout(90_000) });
+  const text = result.content.filter(part => part.type === "text").map(part => part.text).join("").trim();
+  if (result.stopReason !== "stop" || !text) throw new Error("协作问答未完成");
+  return text;
+}
+
 async function findPiSession(cwd: string, sessionId: string) {
   const sessions = await SessionManager.list(cwd);
   return sessions.find((session) => session.id === sessionId);
