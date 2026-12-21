@@ -598,3 +598,28 @@ it("projects a run-bound targeted waiting state in the original thread without n
   const member = await f.monitor.prepareReply({ messageId: "om_finance_reply", chatId: "oc_alerts", chatType: "group", senderKind: "user" as const, senderId: "ou_finance", content: "/approve", rootId: "om_alert" }, "om_alert");
   expect(member?.allowed).toBe(false);
 });
+
+it("projects the existing decision on a reordered Feishu post without another run or reply", async () => {
+  const f = fixture();
+  f.config.feishu.alertMonitor!.statusReactions = { investigating: "OnIt", waiting: "OneSecond", resolved: "DONE", no_action: "CrossMark", blocked: "Sigh" };
+  const post = (...fields: string[]) => JSON.stringify({ title: "示例异常", content: fields.map(text => [{ tag: "text", text }]) });
+  const data = "data : EXAMPLE123456", error = "err : 示例失败";
+  f.message.body.content = post(error, data);
+  await f.monitor.tick(); f.advance(); await f.monitor.tick();
+  await f.monitor.setStatus("oc_alerts", "om_alert", "no_action", "示例无需操作");
+  f.reactionCreate.mockClear();
+  // The shared fixture otherwise returns the first card's reactions on every message.
+  const { messageReaction } = (f.internal.channel as { rawClient: { im: { v1: {
+    messageReaction: { list: () => Promise<unknown> };
+  } } } }).rawClient.im.v1;
+  vi.mocked(messageReaction.list).mockResolvedValue({ code: 0, data: { items: [], has_more: false } });
+  for (let i = 0; i < 2000; i++) f.advance();
+  f.list.mockResolvedValueOnce({ code: 0, data: { items: [{ ...f.message, message_id: "om_example_repeat",
+    create_time: "3000000", body: { content: post(data, error) } }], has_more: false } });
+  await f.monitor.tick();
+  expect(f.submit).toHaveBeenCalledTimes(1);
+  expect(f.reply).not.toHaveBeenCalled();
+  expect(f.reactionCreate).toHaveBeenCalledWith(expect.objectContaining({
+    path: { message_id: "om_example_repeat" }, data: { reaction_type: { emoji_type: "CrossMark" } },
+  }));
+});

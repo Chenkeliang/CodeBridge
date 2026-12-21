@@ -379,3 +379,109 @@ it("projects canonical cases without changing polling state, cases or dispatch c
   expect(fs.readFileSync(f.statePath, "utf8")).toBe(before); expect(f.transport.investigateAlert).toHaveBeenCalledTimes(dispatches);
   expect(() => f.monitor.listIncidents("oc_other")).toThrow("未配置");
 });
+
+describe("repeat alert decisions", () => {
+  const title = "示例处理异常";
+  const body = title + "\ndata: EXAMPLE123456\nerr: 示例失败";
+  const reordered = title + "\nerr: 示例失败\ndata: EXAMPLE123456";
+  async function settled(content = body, status: "no_action" | "resolved" | "waiting" = "no_action") {
+    const f = fixture();
+    await f.monitor.tick(); f.advance();
+    f.transport.readAlertMessages.mockResolvedValueOnce({ messages: [f.message("om_example", content)], hasMore: false });
+    await f.monitor.tick();
+    Object.assign(f.transport, { notifyAlertOwner: vi.fn(async () => {}) });
+    await f.monitor.setStatus("oc_alerts", "om_example", status, "示例结论");
+    await f.monitor.tick();
+    return f;
+  }
+
+  it("reuses a retained decision after restart across order changes and long gaps, but allows explicit review", async () => {
+    const f = await settled();
+    const monitor = new FeishuAlertMonitor(f.options);
+    for (const [index, content] of [reordered, body, reordered].entries()) {
+      f.advance(1_800_038);
+      f.transport.readAlertMessages.mockResolvedValueOnce({ messages: [f.message("om_example_" + index, content)], hasMore: false });
+      await monitor.tick();
+    }
+    expect(f.transport.investigateAlert).toHaveBeenCalledTimes(1);
+    expect(monitor.listIncidents("oc_alerts")).toMatchObject([{ status: "no_action", repeatCount: 4 }]);
+    const reply = await monitor.prepareReply({ chatId: "oc_alerts", chatType: "group", senderKind: "user",
+      senderId: "ou_example_member", messageId: "om_example_review", content: "重新排查" }, "om_example_2");
+    expect(reply).toMatchObject({ allowed: true, topicId: "om_example_2" });
+    expect(monitor.listIncidents("oc_alerts")[0]?.status).toBe("investigating");
+  });
+
+  it.each([
+    [body, body.replace("123456", "123457")],
+    [body, body.replace("失败", "超时")],
+    [body, body.replace("失败", "失败 2")],
+    ...["错误编号: 123456", "server_id: SERVER01", "warehouse_id: WH001234", "data: failed1", "data: 20261221", "data: 20261221120000",
+      "订单号: 0", "order_id: -1", "data: 20261221T120000Z"]
+      .map(field => [title + "\n" + field + "\nerr: timeout", title + "\n" + field + "\nerr: timeout"]),
+    ["示例服务异常", "示例服务异常"],
+    ["示例异常\ncode: 123456\nerr: timeout", "示例异常\ncode: 123456\nerr: timeout"],
+    [body + "\nerr: 第二条", reordered + "\nerr: 第二条"],
+    [body + "\n附加行", reordered + "\n附加行"],
+  ])("keeps changed or ambiguous content separate %#", async (first, next) => {
+    const f = await settled(first);
+    f.advance(1_900_000);
+    f.transport.readAlertMessages.mockResolvedValueOnce({ messages: [f.message("om_example_new", next)], hasMore: false });
+    await f.monitor.tick();
+    expect(f.transport.investigateAlert).toHaveBeenCalledTimes(2);
+  });
+
+  it("honors a more recent recovery on an earlier topic across legacy field orders", async () => {
+    const f = await settled();
+    const state = JSON.parse(fs.readFileSync(f.statePath, "utf8"));
+    const cases = state.oc_alerts.incidents;
+    const first = cases.om_example;
+    cases.om_example_later = { ...first, alert: { ...first.alert, messageId: "om_example_later",
+      content: reordered, createdAt: first.lastSeen + 1000 }, sourceMessageIds: ["om_example_later"],
+      lastSeen: first.lastSeen + 1000, statusAt: first.statusAt + 1000 };
+    fs.writeFileSync(f.statePath, JSON.stringify(state));
+    const monitor = new FeishuAlertMonitor(f.options);
+    f.advance(2000);
+    await monitor.setStatus("oc_alerts", "om_example", "resolved", "复查确认恢复");
+    f.advance();
+    f.transport.readAlertMessages.mockResolvedValueOnce({ messages: [f.message("om_example_new", reordered)], hasMore: false });
+    await monitor.tick();
+    expect(f.transport.investigateAlert).toHaveBeenCalledTimes(2);
+  });
+
+  it("recognizes explicit object identifiers without treating error codes as identity", async () => {
+    const f = await settled(body.replace("data:", "orderId:"));
+    f.advance(3_600_000);
+    f.transport.readAlertMessages.mockResolvedValueOnce({ messages: [f.message("om_example_repeat", reordered.replace("data:", "orderId:"))], hasMore: false });
+    await f.monitor.tick();
+    expect(f.transport.investigateAlert).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["waiting", "dismissed"] as const)("inherits %s across field orders", async status => {
+    const f = await settled(body, "waiting");
+    if (status === "dismissed") await f.monitor.prepareReply({ chatId: "oc_alerts", chatType: "group",
+      senderKind: "user", senderId: "ou_example_member", messageId: "om_example_close", content: "无需处理" }, "om_example");
+    f.advance(3_600_000);
+    f.transport.readAlertMessages.mockResolvedValueOnce({ messages: [f.message("om_example_repeat", reordered)], hasMore: false });
+    await f.monitor.tick();
+    expect(f.monitor.listIncidents("oc_alerts")).toMatchObject([{ status, repeatCount: 2 }]);
+    expect(Reflect.get(f.transport, "notifyAlertOwner")).toHaveBeenCalledTimes(1);
+    expect(f.transport.investigateAlert).toHaveBeenCalledTimes(1);
+  });
+
+  it("investigates a recurrence after recovery even inside the window", async () => {
+    const f = await settled(body, "resolved");
+    f.advance();
+    f.transport.readAlertMessages.mockResolvedValueOnce({ messages: [f.message("om_example_new", body)], hasMore: false });
+    await f.monitor.tick();
+    expect(f.transport.investigateAlert).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not absorb the first new alert when the old case expires in the same poll", async () => {
+    const f = await settled();
+    f.advance(f.config.incidentRetentionMs + 1000);
+    f.transport.readAlertMessages.mockResolvedValueOnce({ messages: [f.message("om_example_new", reordered)], hasMore: false });
+    await f.monitor.tick();
+    expect(f.transport.investigateAlert).toHaveBeenCalledTimes(2);
+    expect(f.monitor.listIncidents("oc_alerts")).toMatchObject([{ id: "om_example_new" }]);
+  });
+});

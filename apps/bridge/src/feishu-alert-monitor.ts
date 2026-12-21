@@ -432,12 +432,30 @@ export class FeishuAlertMonitor {
       let notification;
       try { notification = matchAlertNotificationRule(target.runbookPath, message); }
       catch (error) { this.options.log(`通知规则不可用，保留逐条判断：${error instanceof Error ? error.message : String(error)}`); }
-      const fingerprint = notification
-        ? createHash("sha256").update(message.senderId + "\nnotification:" + JSON.stringify(notification)).digest("hex")
+      const { fingerprint, identified } = notification
+        ? { fingerprint: createHash("sha256").update(message.senderId + "\nnotification:" + JSON.stringify(notification)).digest("hex"), identified: false }
         : this.alertFingerprint(message);
-      const duplicate = readable ? Object.values(state.incidents).find((item) => (item.notificationRule ? item.fingerprint : this.alertFingerprint(item.alert)) === fingerprint
-        && (item.dismissal || !["resolved", "no_action"].includes(item.status ?? "")
-          || message.createdAt - item.lastSeen <= (this.options.config()?.dedupWindowMs ?? 1_800_000))) : undefined;
+      // Several historical incidents may now match. Never fall back to a stale
+      // decision when the most recent case recovered or expired.
+      let latest: Incident | undefined;
+      let latestAt = -Infinity;
+      if (readable) for (const item of Object.values(state.incidents)) {
+        if (item.alert.senderId !== message.senderId || Boolean(item.notificationRule) !== Boolean(notification)) continue;
+        const at = Math.max(item.statusAt ?? 0, item.lastSeen);
+        if (at < latestAt || (at === latestAt && latest && item.lastSeen < latest.lastSeen)) continue;
+        const previous = notification ? item.fingerprint : this.alertFingerprint(item.alert).fingerprint;
+        if (previous === fingerprint) { latest = item; latestAt = at; }
+      }
+      let duplicate = latest;
+      if (latest && TERMINAL_STATUSES.has(latest.status ?? "")) {
+        const config = this.options.config();
+        const cutoff = (this.options.now ?? Date.now)() - (config?.incidentRetentionMs ?? 7 * 86_400_000);
+        const decisionAt = latest.statusAt ?? latest.lastSeen;
+        if ((!latest.active && decisionAt < cutoff)
+          || (latest.status === "resolved" && message.createdAt > decisionAt)
+          || (latest.status === "no_action" && !identified
+            && message.createdAt - latest.lastSeen > (config?.dedupWindowMs ?? 1_800_000))) duplicate = undefined;
+      }
       if (duplicate) {
         duplicate.lastSeen = Math.max(duplicate.lastSeen, message.createdAt);
         // Repeated cards share the incident and owner; each source topic keeps its own Session.
@@ -638,13 +656,32 @@ export class FeishuAlertMonitor {
     return status === "dismissed" ? (mapping ? "DONE" : undefined) : mapping?.[status];
   }
 
-  private alertFingerprint(message: FeishuAlertMessage): string {
-    const content = message.content.split("\n").filter((line) =>
+  private alertFingerprint(message: FeishuAlertMessage) {
+    const lines = message.content.split("\n").filter((line) =>
       !/^(?:告警时间|报警时间|发生时间|推送时间)\s*[:：]\s*[0-9TZ:+.\/ -]+$/i.test(line.trim())
       && !/^(?:trace_?id|request_?id)\s*[:：]\s*[a-f0-9-]+$/i.test(line.trim())
       && !/^(?:告警次数|重复次数)\s*[:：]\s*\d+$/u.test(line.trim()),
-    ).join("\n").trim().replace(/\s+/g, " ");
-    return createHash("sha256").update(message.senderId + "\n" + content).digest("hex");
+    ).map(line => line.trim()).filter(Boolean);
+    // Only reorder independent, uniquely named fields. Keep every value intact,
+    // including nested error text, quantities and punctuation.
+    const fields = new Map<string, string>();
+    const title = lines[0];
+    let identified = false;
+    for (const line of lines.slice(1)) {
+      const field = /^([\p{L}\d_.-]+)\s*[:：]\s*(.+)$/u.exec(line);
+      if (!field || fields.has(field[1]!)) { identified = false; break; }
+      const key = field[1]!, value = field[2]!;
+      fields.set(key, value);
+      // A server ID, date or error number alone cannot identify a business event.
+      const explicit = /^(?:(?:order|task|ticket|transaction)[_-]?(?:id|no)|.*单号|任务编号)$/iu.test(key);
+      if (/^0+$|^\d{8}T\d{6}Z?$/iu.test(value) || !/^[a-zA-Z0-9]/u.test(value)) continue;
+      const opaque = /^data$/iu.test(key) && /^(?=.*[A-Za-z])(?=(?:\D*\d){6})[a-zA-Z0-9_-]{12,}$/u.test(value);
+      if ((explicit && /^(?=.*\d)[a-zA-Z0-9_-]+$/u.test(value)) || opaque) identified = true;
+    }
+    const content = identified
+      ? "fields\n" + JSON.stringify([title, [...fields].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)])
+      : lines.join(" ").replace(/\s+/g, " ");
+    return { identified, fingerprint: createHash("sha256").update(message.senderId + "\n" + content).digest("hex") };
   }
 
   private reactionInstructions(incident: Incident): string {
