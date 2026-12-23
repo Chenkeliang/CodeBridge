@@ -338,7 +338,7 @@ it("routes a native group grant card and binds a private card to its delivery re
     channel: unknown;
     dispatchInboundMessage(m: FeishuMessage): Promise<void>;
   };
-  internal.channel = { rawClient: { im: { v1: { message: { reply, create, patch } } } } };
+  internal.channel = { rawClient: { request: patch, im: { v1: { message: { reply, create } } } } };
   const m = f.message("全群开通示例查询修复");
   m.raw = { ...(m.raw as object), sender: { sender_type: "user", sender_id: { open_id: owner } } };
   await internal.dispatchInboundMessage({ ...m, threadId: topic, rootId: topic });
@@ -351,6 +351,7 @@ it("routes a native group grant card and binds a private card to its delivery re
   expect(submit).not.toHaveBeenCalled();
   expect((await bridge.sendProposalCard(a, "private-only", value)).messageId).toBe("om_private");
   await bridge.updateProposalCards(["om_private"], "已处理");
+  expect(patch).toHaveBeenCalledOnce();
   expect(JSON.stringify(patch.mock.calls)).not.toMatch(/private-only|button/);
 });
 it("pins executable bytes and all declared assets", () => {

@@ -379,16 +379,44 @@ export class FeishuBridge {
       });
     });
 
-    if(this.options.handleCard)this.channel.on("cardAction",async event=>{
-      if(this.disconnecting||this.options.isMaintenance?.()||!event.operator.openId.startsWith("ou_"))return;
-      try {
-        const result=await this.options.handleCard!({actor:event.operator.openId,messageId:event.messageId,
-          chatId:event.chatId,value:event.action.value});
-        if(!result)return;
-        await this.updateProposalCards(result.ids,result.text);
-        if(result.private)await this.sendGroupPost(result.source,result.thread,groupPostUuid("approval:"+result.proposalId),
-          groupPostReply(result.text,()=>undefined,{}).content);
-      }catch {this.options.onLog?.("群操作卡片未完成，请核实提案状态。");}
+    const approvalChannel = this.channel;
+    if (this.options.handleCard) approvalChannel.on("cardAction", event => {
+      if (this.channel !== approvalChannel || this.disconnecting || this.options.isMaintenance?.() || !event.operator.openId.startsWith("ou_")) return;
+      // Let the SDK acknowledge the click without waiting for approval, business I/O or card updates.
+      void this.options.handleCard!({
+        actor: event.operator.openId, messageId: event.messageId, chatId: event.chatId, value: event.action.value,
+      }).then(async result => {
+        if (!result) return;
+        if (this.channel !== approvalChannel || this.disconnecting) throw new Error("Feishu disconnected");
+        const { ids, text, source, thread, proposalId } = result;
+        const receipt = async () => {
+          const key = groupPostUuid("approval:" + proposalId);
+          await this.withGroupPostWrite(key, async () => {
+            if (this.groupPostReceipts.read()[key]) return;
+            const { content } = groupPostReply(text, () => undefined, {});
+            for (const delay of [0, 1000]) {
+              if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+              if (this.channel !== approvalChannel || this.disconnecting) throw new Error("Feishu disconnected");
+              try {
+                const sent = await this.sendGroupPost(source, thread, key, content);
+                this.groupPostReceipts.update(all => ({ ...all, [key]: sent }));
+                this.clearGroupPostAttempt(key);
+                return;
+              } catch (error) {
+                if (delay) throw error;
+                this.options.onLog?.("确认结果投递未获回执，将使用相同消息编号重试。");
+              }
+            }
+          });
+        };
+        const delivery = this.finishProposalCards(ids, text);
+        if (result.private) {
+          // Only the public outcome belongs in the original group, even if the private card is stale.
+          await Promise.all([delivery, receipt()]);
+        } else if (!await delivery) {
+          await receipt();
+        }
+      }).catch(() => this.options.onLog?.("群操作结果未能确认送达，请核对提案和原话题，勿重复执行。"));
     });
 
     this.channel.on("reaction", (reaction) => {
@@ -1620,17 +1648,60 @@ export class FeishuBridge {
     return { sources: [...sources.values()], ...(result.data.has_more ? { nextPageToken: result.data.page_token } : {}) };
   }
 
-  /** Native identities from this app only; no organization-wide search or role inference. */
-  async updateProposalCards(ids:string[],text:string){
-    if (!this.channel) return;
-    for(const message_id of ids){
+  async updateProposalCards(ids: string[], text: string) {
+    await Promise.all(ids.map(async id => {
+      if (!this.channel || this.disconnecting) return;
       try {
-        const response=await this.channel.rawClient.im.v1.message.patch({path:{message_id},data:{content:proposalCard(text)}});
-        if(response.code!==0)throw Error("card failed");
-      }catch{this.options.onLog?.("确认卡片状态更新失败，请核实回执。");}
-    }
+        const response = await this.channel.rawClient.request<{ code: number }>({
+          method: "PATCH", url: "open-apis/im/v1/messages/" + encodeURIComponent(id),
+          data: { content: proposalCard(text) }, timeout: 3000,
+        });
+        if (response.code === 0) return;
+      } catch { /* The write may have reached Feishu. The final result is checked by readback. */ }
+      this.options.onLog?.("确认卡片更新请求未获成功回执。");
+    }));
   }
 
+  private async finishProposalCards(ids: string[], text: string) {
+    const channel = this.channel;
+    if (!channel || !ids.length) return false;
+    const matches = async (id: string) => {
+      if (this.disconnecting || this.channel !== channel) return false;
+      try {
+        const res = await channel.rawClient.request<{
+          code: number; data?: { items?: Array<{ message_id: string; msg_type: string; body?: { content?: string } }> };
+        }>({
+          method: "GET", url: "open-apis/im/v1/messages/" + encodeURIComponent(id),
+          params: { card_msg_content_type: "user_card_content" }, timeout: 3000,
+        });
+        const msg = res.data?.items?.find(item => item.message_id === id);
+        if (res.code !== 0 || msg?.msg_type !== "interactive") return false;
+        const card = JSON.parse(msg.body?.content ?? "{}");
+        const elements = card?.elements;
+        return Array.isArray(elements) && elements.length === 1 && elements[0]?.tag === "div"
+          && elements[0].text?.content === text && !elements[0].actions;
+      } catch { return false; }
+    };
+    const results = await Promise.all(ids.map(async id => {
+      const start = Date.now();
+      for (const delay of [250, 800, 1800]) {
+        if (this.disconnecting || this.channel !== channel) return false;
+        await this.updateProposalCards([id], text);
+        await new Promise(resolve => setTimeout(resolve, delay));
+        if (!await matches(id)) continue;
+        // Recheck after the observed late preview overwrite (~10s after the click).
+        const remaining = start + 12_000 - Date.now();
+        if (remaining <= 0) return true;
+        await new Promise(resolve => setTimeout(resolve, remaining));
+        if (await matches(id)) return true;
+      }
+      this.options.onLog?.("确认卡片终态回读未通过，请核对原话题回执。");
+      return false;
+    }));
+    return results.every(Boolean);
+  }
+
+  /** Native identities from this app only; no organization-wide search or role inference. */
   async sendProposalCard(actor:string,text:string,buttons:CardButtons) {
     if (!this.channel || !/^ou_[a-zA-Z0-9_]+$/.test(actor)) throw Error("Private recipient unavailable");
     const res=await this.channel.rawClient.im.v1.message.create({
