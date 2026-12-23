@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
@@ -230,6 +231,9 @@ it("checks the source and membership of a natural language authorization", async
   expect(policyIntent(text)).toBe(true);
   f.config.access!.groupPolicies![0]!.allow.default = [];
   const m = { ...f.message(text, owner), mentions: [{ openId: lead }] };
+  const key = "@_user_1", content = JSON.stringify({ text: text + " " + key });
+  m.raw = { message: { content, mentions: [{ key, id: { open_id: lead } }] } };
+  Object.assign(f.messages.get(m.messageId)!.raw!, { body: { content }, mentions: [{ key, id: lead }] });
   const cmd = await f.stage(m);
   await f.runtime.answer(f.message(cmd, actor), topic);
   expect(f.config.access!.groupPolicies![0]!.allow.users).toBeUndefined();
@@ -441,3 +445,25 @@ it.each(["accepted", "delivery-failed", "missing-preview", "wrong-person", "earl
     expect(f.phases.filter(x=>x==="execute")).toHaveLength(variant==="accepted"?1:0);
   },
 );
+
+it.each(["first", "last", "member", "legacy"])("binds text confirmation to the original native message: %s", async variant => {
+  const f = setup();
+  const source = f.message("示例修复");
+  const cmd = await f.stage(source);
+  const m = f.message(cmd);
+  const key = "@_user_1", id = variant === "member" ? lead : "ou_example_bot";
+  const content = JSON.stringify({ text: variant === "first" ? key + "  " + cmd : cmd + " " + key });
+  m.mentions = [{ openId: id, isBot: variant !== "member" }];
+  m.raw = { message: { content, mentions: [{ key, id: { open_id: id } }] } };
+  Object.assign(f.messages.get(m.messageId)!.raw!, { updated: true, body: { content }, mentions: [{ key, id }] });
+  if (variant === "legacy") {
+    const old = createHash("sha256").update(JSON.stringify([actor, chat, JSON.stringify({ text: source.content })])).digest("hex");
+    f.runtime.proposals.update(rows => {
+      rows[cmd.split(" ")[1]!]!.sourceHash = old;
+      return rows;
+    });
+  }
+  await f.runtime.answer(m, topic);
+  expect(f.phases.includes("execute")).toBe(variant === "first" || variant === "last");
+  if (variant === "legacy") expect(Object.values(f.runtime.proposals.read())[0]!.state).toBe("failed");
+});

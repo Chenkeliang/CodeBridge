@@ -84,6 +84,32 @@ const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).dige
 const isRecord = (v: unknown): v is Input => !!v && typeof v === "object" && !Array.isArray(v);
 const ajv = new Ajv({ strict: true, ownProperties: true, addUsedSchema: false });
 
+const unavailable = "无法核实原消息或发送者，请稍后重新发送。";
+const changed = "原消息已删除，或正文、@ 对象已变更，本次请求已失效。请重新发送。";
+
+function nativeBody(content: unknown, rawMentions: unknown) {
+  if (typeof content !== "string") return;
+  let body: unknown;
+  try {
+    body = JSON.parse(content);
+  } catch {
+    return;
+  }
+  if (!isRecord(body) || typeof body.text !== "string" || !body.text.trim()) return;
+  const rows = rawMentions ?? [];
+  if (!Array.isArray(rows)) return;
+  const mentions: { key: string; id: string }[] = [];
+  const keys = new Set(body.text.match(/@_user_\d+\b/gu) ?? []);
+  for (const row of rows) {
+    if (!isRecord(row) || typeof row.key !== "string" || !keys.delete(row.key)) return;
+    const id = isRecord(row.id) ? row.id.open_id : row.id;
+    if (typeof id !== "string" || !/^ou_\w+$/.test(id)) return;
+    mentions.push({ key: row.key, id });
+  }
+  if (keys.size || body.text.includes("@_all")) return;
+  return { text: body.text, mentions: mentions.sort((a, b) => a.key.localeCompare(b.key)) };
+}
+
 export function catalogQuestion(text: string) {
   return /^\/(?:cap|capabilities)(?:\s+list)?$|(?:哪些|查看|列出|有哪些|可用|可开通).{0,16}能力|能力(?:清单|目录|列表)/u.test(
     text.trim(),
@@ -331,39 +357,45 @@ export class GroupPolicyRuntime {
     return allowed;
   }
 
-  private async native(msg: FeishuMessage) {
-    if (msg.senderKind !== "user" || msg.chatType !== "group" || msg.rawContentType !== "text") return;
-    const original = await this.ctx.read(msg.messageId);
-    const raw = original?.raw as
-      | {
-          updated?: boolean;
-          deleted?: boolean;
-          msg_type?: string;
-          body?: { content?: string };
-          create_time?: string;
-        }
-      | undefined;
-    const incoming = (msg.raw as { message?: { content?: string } } | undefined)?.message?.content;
+  private async source(messageId: string, senderId: string, chatId: string) {
+    const original = await this.ctx.read(messageId).catch(() => undefined);
+    const raw = original?.raw;
     if (
       !original ||
-      original.senderId !== msg.senderId ||
-      original.chatId !== msg.chatId ||
-      original.messageId !== msg.messageId ||
-      raw?.updated ||
-      raw?.deleted ||
-      raw?.msg_type !== "text" ||
-      !raw.body?.content ||
-      !incoming ||
-      JSON.parse(incoming).text !== JSON.parse(raw.body.content).text
+      original.messageId !== messageId ||
+      original.senderId !== senderId ||
+      original.chatId !== chatId ||
+      original.chatType !== "group" ||
+      !isRecord(raw)
     )
-      return;
-    return {
-      sourceHash: hash([original.senderId, original.chatId, raw.body.content]),
-      created: Number(raw.create_time),
-      text: String(JSON.parse(incoming).text)
-        .replace(/^@_user_\d+\s+/u, "")
-        .trim(),
-    };
+      return unavailable;
+    if (raw.deleted || (raw.msg_type && raw.msg_type !== "text")) return changed;
+    if (raw.msg_type !== "text" || !isRecord(raw.body)) return unavailable;
+    const body = nativeBody(raw.body.content, raw.mentions);
+    if (!body) return unavailable;
+    // Feishu may set updated without changing text or the identities behind mention placeholders.
+    return { sourceHash: hash([messageId, senderId, chatId, body]), created: Number(raw.create_time), body };
+  }
+
+  private async native(msg: FeishuMessage) {
+    if (msg.senderKind !== "user" || msg.chatType !== "group") return unavailable;
+    if (msg.rawContentType !== "text") return "请在本群用纯文字发送指令，并从列表中选择要 @ 的对象。";
+    const event = isRecord(msg.raw) && msg.raw.message;
+    if (!isRecord(event)) return unavailable;
+    const incoming = nativeBody(event.content, event.mentions);
+    if (!incoming) return unavailable;
+    const current = await this.source(msg.messageId, msg.senderId, msg.chatId);
+    if (typeof current === "string") return current;
+    if (
+      hash(incoming) !== hash(current.body) ||
+      JSON.stringify((msg.mentions ?? []).map((m) => m.openId).sort()) !==
+        JSON.stringify(incoming.mentions.map((m) => m.id).sort())
+    )
+      return changed;
+    const self = new Set(msg.mentions?.filter(m => m.isBot).map(m => m.openId));
+    const botKeys = new Set(incoming.mentions.filter(m => self.has(m.id)).map(m => m.key));
+    const text = incoming.text.replace(/@_user_\d+\b/gu, key => botKeys.has(key) ? "" : key).trim();
+    return { ...current, text };
   }
 
   private id(m: FeishuMessage) {
@@ -813,11 +845,21 @@ export class GroupPolicyRuntime {
     if (!permitted() || r.state !== "pending" || !r.displayed || r.expires <= Date.now())
       return "确认无效或已处理。";
     const [original, confirmation, people] = await Promise.all([
-      this.ctx.read(r.source),
+      this.source(r.source, r.actor, r.chat),
       click ? undefined : this.native(msg),
       this.ctx.members(r.chat),
     ]);
-    const raw = original?.raw as { deleted?: boolean; updated?: boolean; body?: { content?: string } } | undefined;
+    if (typeof confirmation === "string") return confirmation;
+    if (typeof original === "string" || original.sourceHash !== r.sourceHash) {
+      const error = typeof original === "string" ? original : changed;
+      const all = this.proposals.read();
+      if (all[id]?.state !== "pending") return "已处理。";
+      all[id]!.state = "failed";
+      this.proposals.write(all);
+      this.dir?.catalog.audit("invalidated", r.chat, { id, actor, state: "failed" });
+      if (!click && r.cards) await this.ctx.finishCards?.(Object.keys(r.cards), error);
+      return error;
+    }
     const members = new Set(people.map((x) => x.id));
     if (
       (!click &&
@@ -830,11 +872,6 @@ export class GroupPolicyRuntime {
           (r.privateThrough && confirmation.created <= r.privateThrough) ||
           !Number.isFinite(confirmation.created) ||
           confirmation.created <= r.displayed)) ||
-      !original ||
-      original.messageId !== r.source ||
-      raw?.deleted ||
-      raw?.updated ||
-      hash([original.senderId, original.chatId, raw?.body?.content]) !== r.sourceHash ||
       r.targets?.some((id) => !members.has(id)) ||
       (r.targetMember && !members.has(r.targetMember)) ||
       !members.has(actor) ||
@@ -967,7 +1004,7 @@ export class GroupPolicyRuntime {
       return text;
     }
     const native = await this.native(m);
-    if (!native) return "请在本群使用原生文字发送。";
+    if (typeof native === "string") return native;
     const r: Pending = {
       at: Date.now(),
       actor: m.senderId,

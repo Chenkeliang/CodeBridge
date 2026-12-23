@@ -72,7 +72,8 @@ function fixture() {
   let seq = 0;
   const messages = new Map<string, FeishuMessage>();
   function message(content: string, senderId = owner, targets: string[] = [], chatId = chat) {
-    const value = JSON.stringify({ text: content });
+    const mentions = targets.map((id, i) => ({ key: "@_user_" + (i + 1), id }));
+    const value = JSON.stringify({ text: [content, ...mentions.map((m) => m.key)].join(" ") });
     const m: FeishuMessage = {
       chatId,
       senderId,
@@ -83,9 +84,14 @@ function fixture() {
       mentions: targets.map((openId) => ({ openId })),
       content,
       rawContentType: "text",
-      raw: { message: { content: value } },
+      raw: {
+        message: { content: value, mentions: mentions.map(({ key, id }) => ({ key, id: { open_id: id } })) },
+      },
     };
-    messages.set(m.messageId, { ...m, raw: { create_time: "4000", msg_type: "text", body: { content: value } } });
+    messages.set(m.messageId, {
+      ...m,
+      raw: { create_time: "4000", msg_type: "text", mentions, body: { content: value } },
+    });
     return m;
   }
   const people = [a, b, c, owner];
@@ -169,6 +175,7 @@ function fixture() {
     dir,
     publish,
     message,
+    messages,
     rt,
     phases,
     people,
@@ -391,4 +398,57 @@ it("supports designated approval and rejects a source outside the configured all
   f.config.access = { ...f.config.access, allowedChats: ["oc_other"] };
   expect(await f.rt.handleCardAction(event)).toBeUndefined();
   expect(f.dir.grants.read(chat)).toBeUndefined();
+});
+
+it.each(["unchanged", "text", "recipient", "deleted", "missing", "identity", "type"] as const)(
+  "rechecks native source and mention bindings on card confirmation: %s",
+  async (variant) => {
+    const f = fixture();
+    f.publish("ping", false);
+    const msg = f.message("本群开通示例查询", owner, [a]);
+    const original = f.messages.get(msg.messageId)!;
+    const raw = original.raw as {
+      updated?: boolean;
+      deleted?: boolean;
+      body: { content: string };
+      mentions: { id: string }[];
+      msg_type: string;
+    };
+    raw.updated = true;
+    const reply = await f.rt.answer(msg, topic);
+    const buttons = f.rt.buttons(msg, reply);
+    expect(buttons, reply).toBeDefined();
+    f.rt.record(msg, 1000, reply, "om_card");
+    const event = {
+      actor: owner,
+      chatId: chat,
+      messageId: "om_card",
+      value: { ...buttons!, decision: "confirm" },
+    };
+    if (variant === "text") raw.body.content = JSON.stringify({ text: "不同的文字 @_user_1" });
+    if (variant === "recipient") raw.mentions[0]!.id = b;
+    if (variant === "deleted") raw.deleted = true;
+    if (variant === "missing") f.messages.delete(msg.messageId);
+    if (variant === "identity") original.senderId = c;
+    if (variant === "type") raw.msg_type = "post";
+    const result = await f.rt.handleCardAction(event);
+    expect(!!f.dir.grants.read(chat)).toBe(variant === "unchanged");
+    if (variant === "unchanged") expect(result?.text).toContain("已更新");
+    if (["text", "recipient", "deleted"].includes(variant)) expect(result?.text).toContain("失效");
+  },
+);
+it("distinguishes malformed, changed, missing and non-text authorization sources", async () => {
+  const f = fixture();
+  f.publish("ping", false);
+  const msg = f.message("本群开通示例查询", owner, [a]);
+  const original = f.messages.get(msg.messageId)!;
+  const raw = original.raw as { body: { content: string }; mentions: { id: string }[] };
+  expect(await f.rt.answer({ ...msg, rawContentType: "post" }, topic)).toContain("纯文字");
+  raw.mentions[0]!.id = b;
+  expect(await f.rt.answer(msg, topic)).toContain("变更");
+  raw.body.content = "not json";
+  expect(await f.rt.answer(msg, topic)).toContain("无法核实");
+  f.messages.delete(msg.messageId);
+  expect(await f.rt.answer(msg, topic)).toContain("无法核实");
+  expect(f.rt.proposals.read()).toEqual({});
 });
