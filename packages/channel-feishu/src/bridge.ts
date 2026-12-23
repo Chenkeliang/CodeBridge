@@ -92,6 +92,8 @@ export interface FeishuMention {
 export interface FeishuBridgeOptions {
   /** The host supplies the trusted owner binding, independent of the chat administrator list. */
   isHostOwner?: (senderId: string) => boolean;
+  onDeparture?: (chat: string, users: string[]) => void;
+  groupCommand?: (msg: FeishuMessage) => boolean;
   collaborate?: (msg: FeishuMessage, topicId: string | undefined) => Promise<string>;
   onCollaborationReply?: (msg: FeishuMessage, result: { messageId: string; displayedThrough?: number }, reply: string) => void;
   config: AppConfig;
@@ -393,6 +395,7 @@ export class FeishuBridge {
     });
 
     registerFeishuExtraEvents(this.channel, {
+      onDeparture: this.options.onDeparture,
       onP2pChatEntered: async (data) => {
         const chatId = data.chat_id;
         if (!chatId || data.last_message_id) return;
@@ -604,7 +607,7 @@ export class FeishuBridge {
     const restricted = !hostOwner && Boolean(collaboration || this.options.isHostOwner || this.config.access?.superAdmin
       || this.config.access?.feishuGrants || this.config.access?.admins?.length);
     const action = /^\/(?:action|confirm-action|my-access)(?:\s|$)/iu.test(msg.content.trim());
-    if (restricted || (action && collaboration)) {
+    if (restricted || ((action || this.options.groupCommand?.(msg)) && collaboration)) {
       const scope = this.chatKey(msg.chatId, msg.messageId);
       const saved = this.collaborationReplies.read();
       if (saved[scope]) return;

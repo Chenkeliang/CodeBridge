@@ -13,6 +13,8 @@
 
 [English README](README.md)
 
+[飞书群策略](docs/zh-CN/feishu-collaboration.md) 支持按群授权、专项 HTTPS 接口或本地 CLI、确认和结果回查，仅限源码版本，无需另装 MCP 服务。
+
 ## 版本与交付状态
 
 截至 2026-10-15，npm 最新正式包为 **`@graychennpm/codebridge@0.1.0`**（2026-10-10 发布）。本 README 同时说明当前源码；主分支在该包之后已有更新，源码包版本号仍为 `0.1.0`，不能仅凭 `--version` 判断是否包含修复。

@@ -313,3 +313,21 @@ it("completes verification, save and activation through the actual management co
   expect(status.channels[0]).toMatchObject({ configured: true, connected: true, connection: { state: "connected", identity: "Fixture runtime bot" } });
   expect(JSON.stringify(status)).not.toContain("fixture-runtime-secret");
 });
+
+it("requires the current revision before applying a local group restriction", async () => {
+  const f = fixture();
+  const restrict = vi.fn();
+  const app = createManagementApp({
+    store: f.store, dataDir: f.dataDir, token: "fixture-management-runner",
+    local: new LocalTaskManager({ dataDir: f.dataDir, home: f.root, platform: "darwin", run: vi.fn(() => "") }),
+    runbooks: new ManagedRunbooks(f.dataDir), groups: { summary: () => [], restrict },
+  });
+  const revoke = (version:string) => app.request("/v1/management/groups/oc_example/restrict", {
+    method: "POST", headers: { authorization: "Bearer fixture-management-runner", "if-match": version,
+      "content-type": "application/json" }, body: JSON.stringify({ user: "ou_example_member" }),
+  });
+  expect((await revoke("stale")).status).toBe(409);
+  expect(restrict).not.toHaveBeenCalled();
+  expect((await revoke((await f.snapshot()).revision)).status).toBe(200);
+  expect(restrict).toHaveBeenCalledWith("oc_example", "ou_example_member");
+});

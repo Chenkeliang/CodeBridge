@@ -6,6 +6,11 @@ export interface ManagedChannelConnection {
 export interface ChannelVerification { valid: true; identity: string; message: string }
 /** Public contracts only. Values are loaded from private per-host runtime configuration. */
 export interface ManagedChannel {
+  groupAccess?: Array<{
+    chat: string; environment: string; writes: boolean; defaults: string[];
+    users: Array<{ id: string; effective: string[] }>;
+    audit: Array<{ actor: string; action: string; state: string; at: number; confirmedBy?: string }>;
+  }>;
   superAdmin?: string;
   collaborationModel?: string;
   feishuGrants?: NonNullable<import("./config-schema.js").AppConfig["access"]>["feishuGrants"];

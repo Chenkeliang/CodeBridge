@@ -18,6 +18,7 @@ import {
 } from "@codebridge/core";
 import { McpRuntime, McpServerRegistry, SdkMcpClientFactory } from "@codebridge/mcp-runtime";
 import { FeishuAlertMonitor } from "./feishu-alert-monitor.js";
+import { GroupPolicyRuntime, policyIntent } from "./group-policy-runtime.js";
 import { FeishuCollaboration, feishuRole } from "./feishu-collaboration.js";
 import { initDefaults, runInitWizard, terminalIo } from "./init-wizard.js";
 import {
@@ -131,8 +132,15 @@ program
     const createFeishu = (current: typeof config) => new FeishuBridge({
       config: current, dataDir,
       isHostOwner,
-      collaborate: (message, topicId) => collaboration.answer(message, topicId),
-      onCollaborationReply: (message, sent, reply) => collaboration.recordReply(message, sent, reply),
+      groupCommand: m => m.chatType === "group" && policyIntent(m.content)
+        && !!store.get().access?.groupPolicies?.some(p => p.chatId === m.chatId),
+      onDeparture: (chat, users) => groups.departed(chat, users),
+      collaborate: (message, topicId) => store.get().access?.groupPolicies?.some(p => p.chatId === message.chatId)
+        ? groups.answer(message, topicId ?? message.messageId) : collaboration.answer(message, topicId),
+      onCollaborationReply: (message, sent, reply) => {
+        if (store.get().access?.groupPolicies?.some(p => p.chatId === message.chatId)) groups.record(message,sent.displayedThrough,reply);
+        else collaboration.recordReply(message, sent, reply);
+      },
       onDeploymentMessage: (message) => deployment.handleFeishuMessage(message),
       prepareAlertReply: (message, topicId) => alertMonitor?.prepareReply(message, topicId),
       onAlertReaction: async (reaction) => { await alertMonitor?.prepareReaction(reaction); },
@@ -222,6 +230,38 @@ program
       dataDir, config: () => store.get(), isOwner: id => deployment.isOwner(id),
       runner: runnerClient, policy: policyEngine, registry: mcpRegistry, tasks: () => tasks,
       readSource: async id => bridge?.readAlertUserMessage(id),
+    });
+    capabilityRegistry.bindGroupCapabilities(id => {
+      const tool = store.get().access?.groupCapabilities?.[id];
+      if (!tool?.enabled) return undefined;
+      const source = "url" in tool.endpoint ? {kind:"http" as const,ref:tool.endpoint.url}
+        : {kind:"cli" as const,ref:tool.endpoint.command};
+      return { ...tool, id, adapter:"group-"+source.kind, source:{...source,revision:tool.revision} };
+    });
+    const groups = new GroupPolicyRuntime({
+      config: () => store.get(), dataDir, policy: policyEngine, owner:isHostOwner,
+      members: async chat => await bridge?.listManagedChatMembers(chat) ?? [],
+      read: async id => bridge?.readAlertUserMessage(id),
+      save: next => {
+        store.update(c => {
+          const policies=c.access?.groupPolicies;
+          const at=policies?.findIndex(p=>p.chatId===next.chatId);
+          if (!policies || at===undefined || at<0 || policies[at]!.version!==next.version) throw Error("policy changed");
+          policies[at]={...next,version:(next.version??0)+1};
+          return c;
+        });
+      },
+      infer: async prompt => {
+        let answer="";
+        for await (const e of runnerClient.run({
+          runId:"collab_"+crypto.randomUUID(),sessionKey:{chatId:"group-policy",backendId:"feishu-collaboration",cwd:""},
+          model:store.get().access?.collaborationModel,prompt,
+        },{signal:AbortSignal.timeout(95_000)})) {
+          if (e.type==="error") throw Error("group inference failed");
+          if (e.type==="text_delta" && e.phase==="final_answer") answer+=e.text;
+        }
+        return answer;
+      },
     });
     const skillApp = createSkillApp(runnerClient, config.runner.token);
     const sessionCoordinator = new SessionCoordinator(workItemStore, {
@@ -669,7 +709,7 @@ skillApp,
 { taskTarget: (runId) => tasks.targetForRun(runId), taskFile: (runId, source) => tasks.prepareOutboundFile(runId, source) }
 );
     apiApp.route("/", createManagementApp({
-      isHostOwner,
+      groups, isHostOwner,
       store, dataDir, token: config.runner.token,
       local: new LocalTaskManager({ dataDir }), runbooks: new ManagedRunbooks(dataDir),
       connections, tasks, attention,

@@ -41,6 +41,7 @@ export function registerFeishuExtraEvents(
   channel: LarkChannel,
   handlers: {
     onP2pChatEntered?: (data: P2pChatEnteredEvent) => void | Promise<void>;
+    onDeparture?: (chat: string, users: string[]) => void;
     onBotMenu?: (data: BotMenuEvent) => void | Promise<void>;
   },
 ): void {
@@ -52,6 +53,13 @@ export function registerFeishuExtraEvents(
       await handlers.onP2pChatEntered!(
         extractEventPayload<P2pChatEnteredEvent>(raw),
       );
+    };
+  }
+
+  if (handlers.onDeparture) {
+    map["im.chat.member.user.deleted_v1"] = raw => {
+      const event = extractEventPayload<{ chat_id?: string; users?: { user_id?: { open_id?: string } }[] }>(raw);
+      if (event.chat_id) handlers.onDeparture!(event.chat_id, (event.users ?? []).flatMap(u => u.user_id?.open_id ? [u.user_id.open_id] : []));
     };
   }
 

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -18,7 +18,19 @@ export type CapabilityRisk =
   | "git_write"
   | "production_write";
 
+export function groupSourceDigest(value: unknown): string {
+  const stable = JSON.stringify(value, (_, v) => v && typeof v === "object" && !Array.isArray(v)
+    ? Object.fromEntries(Object.keys(v).sort().map(k => [k,v[k]])) : v);
+  return createHash("sha256").update(stable).digest("hex");
+}
+
+export type GroupPhase = "inspect" | "preview" | "execute" | "verify";
 export interface CapabilityDefinition {
+  endpoint?: { url: string; timeoutMs?: number; authSecretRef: string } | { command: string; sha256: string; timeoutMs?: number };
+  supportedPhases?: GroupPhase[];
+  allowedConfirmations?: string[];
+  inputSchema?: Record<string, unknown>;
+  verifyCapabilityId?: string;
   id: string;
   risk: CapabilityRisk;
   adapter: string;
@@ -47,6 +59,8 @@ export interface CapabilityRegistryOptions {
 }
 
 export interface PolicyContext {
+  phase?: GroupPhase;
+  confirmation?: string;
   environment: string;
   approvalGranted?: boolean;
 }
@@ -54,7 +68,7 @@ export interface PolicyContext {
 export type PolicyDecision =
   | { allowed: true; requiresApproval: false; capability: CapabilityDefinition }
   | { allowed: false; requiresApproval: true; reason: "approval_required"; capability: CapabilityDefinition }
-  | { allowed: false; requiresApproval: false; reason: "unknown_capability" | "environment_not_allowed" };
+  | { allowed: false; requiresApproval: false; reason: "unknown_capability" | "environment_not_allowed" | "invalid_phase" };
 
 export class CapabilityRegistry {
   private readonly definitions = new Map<string, CapabilityDefinition>();
@@ -129,6 +143,13 @@ export class CapabilityRegistry {
       );
   }
 
+  // Scoped capabilities come from the operator's validated config, never from tool discovery.
+  private scoped?: (id: string) => CapabilityDefinition | undefined;
+  bindGroupCapabilities(resolve: (id: string) => CapabilityDefinition | undefined) {
+    this.scoped = resolve;
+  }
+  groupCapability(id: string) { return this.scoped?.(id); }
+
   get(id: string): CapabilityDefinition | undefined {
     const definition = this.definitions.get(id);
     return definition
@@ -189,7 +210,7 @@ export class PolicyEngine {
   }
 
   evaluate(capabilityId: string, context: PolicyContext): PolicyDecision {
-    const capability = this.registry.get(capabilityId);
+    const capability = context.phase ? this.registry.groupCapability(capabilityId) : this.registry.get(capabilityId);
     if (!capability) {
       return { allowed: false, requiresApproval: false, reason: "unknown_capability" };
     }
@@ -198,6 +219,17 @@ export class PolicyEngine {
       !capability.environments.includes(context.environment)
     ) {
       return { allowed: false, requiresApproval: false, reason: "environment_not_allowed" };
+    }
+    if (context.phase) {
+      const write = capability.risk === "production_write";
+      if (!capability.environments?.includes(context.environment) || !capability.supportedPhases?.includes(context.phase)
+        || (!write && capability.risk !== "read_only") || capability.side_effects !== write
+        || context.phase === "inspect" && write
+        || ["preview","execute"].includes(context.phase) && (!write || !context.confirmation || context.confirmation === "none"
+          || !capability.allowedConfirmations?.includes(context.confirmation))) {
+        return { allowed: false, requiresApproval: false, reason: "invalid_phase" };
+      }
+      if (context.phase !== "execute") return { allowed: true, requiresApproval: false, capability };
     }
     if (capability.risk === "production_write" && !context.approvalGranted) {
       return {

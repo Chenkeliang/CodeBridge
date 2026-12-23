@@ -18,6 +18,7 @@ import type { FeishuMessage } from "@codebridge/channel-feishu";
 import { ClosureRuleCheckError, maintainClosureRule } from "./closure-rule-maintenance.js";
 
 export interface ChannelSettings {
+  groupAccess?: ManagedChannel["groupAccess"];
   superAdmin?: string; collaborationModel?: string; feishuGrants?: ManagedChannel["feishuGrants"];
   channel: "feishu" | "telegram"; configured: boolean; connected: boolean | null;
   credentialSource: string; administrators: string[]; allowedUsers: string[]; allowedChats: string[];
@@ -31,6 +32,7 @@ export interface AlertSettings {
   name?: string; enabled: boolean; pollIntervalMs: number;
 }
 export interface ManagementOptions {
+  groups?: Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"summary"|"restrict">;
   isHostOwner?: (id: string) => boolean;
   store: ConfigStore; dataDir: string; token: string; local: LocalTaskManager; runbooks: ManagedRunbooks;
   connections?: ChannelConnections;
@@ -71,6 +73,7 @@ export function createManagementApp(options: ManagementOptions): Hono {
     const config = options.store.get();
     const channels: ChannelSettings[] = [
       { channel: "feishu", ...connections.metadata("feishu"),
+        groupAccess: options.groups?.summary(),
         superAdmin: config.access?.superAdmin ?? config.access?.admins?.find(id => options.isHostOwner?.(id)),
         collaborationModel: config.access?.collaborationModel,
         feishuGrants: config.access?.feishuGrants ?? [],
@@ -103,6 +106,13 @@ export function createManagementApp(options: ManagementOptions): Hono {
   });
   app.onError((error, c) => c.json({ error: "management_action_failed", message: error.message }, error instanceof HTTPException ? error.status : "status" in error && error.status === 409 ? 409 : 400));
   app.get("/v1/management", (c) => c.json(snapshot()));
+  app.post("/v1/management/groups/:chat/restrict", async c => {
+    const body = record(await c.req.json());
+    if (!options.groups || typeof body.user !== "string") throw Error("群策略不可用");
+    checkRevision(c.req.header("if-match"));
+    options.groups.restrict(c.req.param("chat"),body.user);
+    return c.json(snapshot());
+  });
   const managedChannel = (value: string): ManagedChannelId => {
     if (value !== "feishu" && value !== "telegram") throw new HTTPException(404, { message: "未知渠道" });
     return value;

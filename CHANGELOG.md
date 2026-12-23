@@ -4,6 +4,7 @@
 
 Not published to npm. Source metadata still reports 0.1.0; record the Git commit as well. See [release availability](docs/release-status.md).
 
+- Add opt-in Feishu group policies, scoped skills, reviewed HTTPS and local CLI operations and local revocation controls. Existing per-project grants remain separate.
 - Feishu group requests use independent conversations; quoting a bot reply resumes its conversation and group replies mention the current requester (`fb5fb49`).
 - Preserve idle Feishu group reply sessions and restore archived Codex sessions before resuming (`8e3a0a0`).
 - Bound projection queries, reclaim active leases, and drain already-ready startup responses before declaring a timeout (`c6d763d`, `fae0cdc`).

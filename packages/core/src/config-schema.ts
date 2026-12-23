@@ -1,3 +1,5 @@
+import { groupAccess, validateGroupAccess } from "./group-policy.js";
+export * from "./group-policy.js";
 import { z } from "zod";
 
 /** Single source of truth for the npm ACP adapter package versions used as spawn defaults. */
@@ -92,6 +94,7 @@ function mergeDefaultBackends(
 }
 
 export const AccessConfigSchema = z.object({
+  ...groupAccess,
   allowedUsers: z.array(z.string()).optional(),
   allowedChats: z.array(z.string()).optional(),
   admins: z.array(z.string()).optional(),
@@ -114,7 +117,7 @@ export const AccessConfigSchema = z.object({
   }).strict().refine(g => (g.action === "query" || g.userId)
     && (g.action === "task_pause" ? g.environment === "local" : (g.candidateId && g.serverRevision && g.endpoint)),
   "仅查询可授予全群，其他动作必须指定管理员；业务工具必须绑定已审核的工具与服务版本")).max(500).optional(),
-});
+}).superRefine(validateGroupAccess);
 
 export const WorkspacesConfigSchema = z.object({
   root: z.string().optional(),

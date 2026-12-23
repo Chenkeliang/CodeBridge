@@ -151,6 +151,32 @@ function ChannelForm({ value, change, busy, revision }: { value: ManagedChannel;
     {value.channel === "feishu" && <MemberPicker chatIds={draft.allowedChats} onChoose={(id) => setDraft((s) => ({ ...s, administrators: [...new Set([...s.administrators, id])] }))} />}
     {value.channel === "feishu" && <section className="grid gap-4 border-t border-line pt-5" aria-label="协作权限">
       <h3 className="text-sm font-medium text-ink">协作权限</h3>
+      {value.groupAccess?.map(group => {
+        const restrict = (user:string) => {
+          if (window.confirm(user === "*" ? "暂停本群所有写操作？" : "撤销该成员本群全部业务权限？")) {
+            void change(`/groups/${encodeURIComponent(group.chat)}/restrict`, "POST", { user }).catch(() => {});
+          }
+        };
+        return <section className="grid gap-3 break-all rounded-md border border-line p-3 text-sm" key={group.chat}>
+          <strong>{group.chat} · {group.environment}</strong>
+          <p>群默认权限 · {group.defaults.join("、") || "无"}</p>
+          <Button className="w-fit" type="button" variant="outline" disabled={busy || accessDirty || !group.writes}
+            onClick={() => restrict("*")}>{group.writes ? "暂停本群写入" : "写入已关闭"}</Button>
+          <Button className="w-fit" type="button" variant="outline" disabled={busy || accessDirty}
+            onClick={() => {
+              const id = window.prompt("请输入本群成员的飞书 Open ID。撤销后将同时禁止继承群默认权限。")?.trim();
+              if (id) restrict(id);
+            }}>按成员 ID 撤权</Button>
+          {group.users.map(u => <div className="flex flex-wrap items-center gap-2" key={u.id}>
+            <span>{u.id} · {u.effective.join("、") || "无业务权限"}</span>
+            <Button type="button" size="sm" variant="outline" disabled={busy || accessDirty} onClick={() => restrict(u.id)}>撤销本群权限</Button>
+          </div>)}
+          <details><summary>近期授权和操作记录</summary>
+            {group.audit.map((row,i) => <p key={i} className="mt-2 text-xs">{new Date(row.at).toLocaleString()} · {row.actor} · {row.action} · {row.state} {row.confirmedBy && " · 确认人 " + row.confirmedBy}</p>)}
+            {!group.audit.length && <p>暂无记录</p>}
+          </details>
+        </section>;
+      })}
       <p className="break-all text-xs text-muted">超级管理员由主机指定。{value.superAdmin ?? "未单独指定时，仅已绑定的发布负责人且在管理员名单内可使用个人环境。"}</p>
       <TextField label="协作问答模型" hint="填写 provider/model，留空使用 Pi 默认模型。协作问答不加载本机工具。" value={draft.collaborationModel ?? ""} onValue={collaborationModel => setDraft(s => ({ ...s, collaborationModel }))} />
       {(draft.feishuGrants ?? []).map((grant, index) => {

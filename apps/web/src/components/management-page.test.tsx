@@ -165,3 +165,18 @@ it("distinguishes people with identical names using their app-scoped identity", 
   const body = vi.mocked(api.changeManagement).mock.calls.at(-1)![3] as { responsibleOpenIds: string[] };
   expect(body.responsibleOpenIds).toContain("ou_second000002"); expect(body.responsibleOpenIds).not.toContain("ou_first000001");
 });
+
+it("shows group permissions and restricts only the selected member", async () => {
+  const snapshot = structuredClone(data);
+  snapshot.channels[0]!.groupAccess = [{chat:"oc_fixture",environment:"test",writes:true,defaults:["example.read"],
+    users:[{id:"ou_example_member",effective:["example.read","example.write"]}],audit:[]}];
+  vi.mocked(api.management).mockResolvedValueOnce(snapshot);
+  vi.mocked(api.changeManagement).mockResolvedValueOnce(data);
+  const confirm = vi.spyOn(window,"confirm").mockReturnValue(true);
+  try {
+    await show("channels");
+    expect(container.textContent).toContain("example.write");
+    await click("撤销本群权限");
+    expect(api.changeManagement).toHaveBeenCalledWith("/groups/oc_fixture/restrict","POST","fixture-revision",{user:"ou_example_member"});
+  } finally { confirm.mockRestore(); }
+});

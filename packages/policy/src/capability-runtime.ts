@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -129,6 +130,8 @@ export class McpCapabilityAdapter implements CapabilityAdapter {
 }
 
 export interface CliCapabilityOptions {
+  /** Pin the reviewed group executable and do not inherit host credentials. */
+  groupSha256?: string;
   command: string;
   args?: string[];
   env?: Record<string, string>;
@@ -140,22 +143,39 @@ export class CliCapabilityAdapter implements CapabilityAdapter {
 
   constructor(readonly id: string, private readonly options: CliCapabilityOptions) {}
 
+  preflight(): void {
+    const { command, args = [], env, groupSha256: digest } = this.options;
+    if (digest !== undefined) {
+      const stat = fs.lstatSync(command);
+      fs.accessSync(command,fs.constants.X_OK);
+      if (!path.isAbsolute(command) || !stat.isFile() || (stat.mode & 0o022) || args.length || env ||
+        fs.realpathSync(command) !== command || createHash("sha256").update(fs.readFileSync(command)).digest("hex") !== digest) {
+        throw Error("Group executable is not approved");
+      }
+    }
+  }
+
   async execute(invocation: CapabilityInvocation): Promise<CapabilityExecutionResult> {
-    const { command, args = [], env, timeoutMs = 120_000 } = this.options;
+    this.preflight();
+    const { command, args = [], env, timeoutMs = 120_000, groupSha256: digest } = this.options;
     return new Promise((resolve, reject) => {
       const child = spawn(command, args, {
-        cwd: invocation.context.cwd,
-        env: { ...process.env, ...env },
+        cwd: digest ? path.dirname(command) : invocation.context.cwd,
+        env: digest ? {PATH:"/usr/bin:/bin", LANG:"en_US.UTF-8"} : { ...process.env, ...env },
         stdio: ["pipe", "pipe", "pipe"],
         signal: invocation.context.signal,
       });
       let stdout = "";
       let stderr = "";
-      const timer = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
+      const timer = setTimeout(() => {
+        if (digest) reject(Error("Group CLI timed out"));
+        child.kill(digest ? "SIGKILL" : "SIGTERM");
+      }, timeoutMs);
+      if (digest) child.stdin.on("error", () => { child.kill("SIGKILL"); reject(Error("Group CLI input failed")); });
       child.stdout.setEncoding("utf8");
       child.stderr.setEncoding("utf8");
-      child.stdout.on("data", (chunk: string) => { stdout += chunk; });
-      child.stderr.on("data", (chunk: string) => { stderr += chunk; });
+      child.stdout.on("data", (chunk: string) => { stdout += chunk; if (digest && Buffer.byteLength(stdout)>65536) { child.kill("SIGKILL"); reject(Error("Group CLI output too large")); } });
+      child.stderr.on("data", (chunk: string) => { if (!digest) stderr += chunk; });
       child.once("error", (error) => {
         clearTimeout(timer);
         reject(error);
@@ -174,6 +194,8 @@ export class CliCapabilityAdapter implements CapabilityAdapter {
 }
 
 export interface HttpCapabilityOptions {
+  /** Strict HTTPS POST for reviewed collaboration capabilities only. */
+  groupProtocol?: boolean;
   url: string;
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   headers?: Record<string, string>;
@@ -192,13 +214,21 @@ export class HttpCapabilityAdapter implements CapabilityAdapter {
       ? AbortSignal.any([invocation.context.signal, controller.signal])
       : controller.signal;
     try {
+      if (this.options.groupProtocol) {
+        const url = new URL(this.options.url);
+        if (url.protocol !== "https:" || url.username || url.password || url.hash || url.search ||
+            (this.options.method && this.options.method !== "POST")) throw Error("Invalid group endpoint");
+      }
       const response = await fetch(this.options.url, {
+        ...(this.options.groupProtocol ? { redirect: "error" as const } : {}),
         method: this.options.method ?? "POST",
         headers: { "content-type": "application/json", ...this.options.headers },
         body: this.options.method === "GET" ? undefined : JSON.stringify(invocation.input),
         signal,
       });
+      if (this.options.groupProtocol && !response.ok) throw Error("Group service failed: "+response.status);
       const text = await response.text();
+      if (this.options.groupProtocol && Buffer.byteLength(text)>65536) throw Error("Group result too large");
       if (!response.ok) throw new Error(`Capability HTTP failed (${response.status}): ${text.slice(0, 500)}`);
       return { output: parseOutput(text), metadata: { status: response.status } };
     } finally {
