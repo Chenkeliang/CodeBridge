@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Ajv } from "ajv";
@@ -35,6 +35,8 @@ type Pending = {
   expires: number;
   previewHash: string;
   displayed?: number;
+  privateThrough?: number;
+  confirmationHash?: string;
   confirmedBy?: string;
   targetMember?: string;
   patch?: GroupPolicy;
@@ -51,6 +53,7 @@ type Context = {
   policy: PolicyEngine;
   owner: (id: string) => boolean;
   members: (chat: string) => Promise<{ id: string; name: string }[]>;
+  privatePreview?: (actor: string, text: string) => Promise<number>;
   read: (id: string) => Promise<FeishuMessage | undefined>;
   save: (p: GroupPolicy) => void;
   infer: (prompt: string) => Promise<string>;
@@ -289,8 +292,9 @@ export class GroupPolicyRuntime {
     const key = this.id(m);
     if (!description.trim() || Buffer.byteLength(description) > 6000 || p.expires <= Date.now())
       return "无法完整展示有效预览，未建立提案。";
-    const reply =
-      description +
+    const reply = p.confirmationHash
+      ? description + "\n请发起人核对私聊预览，确认后在本话题回复私聊中的完整确认指令。"
+      : description +
       "\n确认人请在原话题回复 /group-confirm " +
       key +
       "（" +
@@ -489,7 +493,14 @@ export class GroupPolicyRuntime {
       data.summary.length > 2000
     )
       throw Error("invalid response");
-    return { ...data, summary: data.summary } as Input & { summary: string };
+    // Private actions may contain SQL or target identifiers even in an erroneous service response.
+    const summary = original.privatePreview
+      ? phase === "verify" ? "本次操作已核验。"
+        : phase === "execute" ? "请重新核对目标状态。"
+        : data.status === "ready" ? "已生成专项操作预览。"
+        : data.status === "no_op" ? "无需重复操作。" : "未满足执行条件，请人工复核。"
+      : data.summary;
+    return { ...data, summary } as Input & { summary: string };
   }
 
   private async verify(id: string, r: Pending) {
@@ -549,7 +560,10 @@ export class GroupPolicyRuntime {
     const members = new Set(people.map((x) => x.id));
     if (
       !confirmation ||
-      confirmation.text !== "/group-confirm " + id ||
+      (r.confirmationHash ? hash(confirmation.text) !== r.confirmationHash
+        : confirmation.text !== "/group-confirm " + id) ||
+      (r.binding && this.access().groupCapabilities?.[r.binding.id]?.privatePreview &&
+        (!r.confirmationHash || !r.privateThrough || confirmation.created <= r.privateThrough)) ||
       !Number.isFinite(confirmation.created) ||
       confirmation.created <= r.displayed ||
       !original ||
@@ -620,7 +634,7 @@ export class GroupPolicyRuntime {
     const text = m.content.trim();
     const members = new Map((await this.ctx.members(m.chatId)).map((x) => [x.id, x.name]));
     if (!members.has(m.senderId)) return "无法核实群成员身份。";
-    const command = /^\/group-(confirm|check) ([a-f0-9]{24})$/.exec(text);
+    const command = /^\/group-(confirm|check) ([a-f0-9]{24})(?: [a-f0-9]{32})?$/.exec(text);
     if (command) return this.confirm(m, topic, command[2]!, command[1] === "check");
     const native = await this.native(m);
     if (!native) return "请在本群使用原生文字发送。";
@@ -722,8 +736,22 @@ export class GroupPolicyRuntime {
         request.expires = Date.now() + 1000 * Math.min(b.proposalTtlSec ?? 300, result.expiresInSec);
         request.frozen = result.freezeHash;
         request.key = hash([p.environment, b.id, result.targetRef, result.freezeHash]);
+        if (defs[b.id]!.privatePreview) {
+          if (b.confirm !== "requester" || !this.ctx.privatePreview || typeof result.privatePreview !== "string"
+            || !result.privatePreview.trim() || Buffer.byteLength(result.privatePreview) > 10000
+            || this.proposals.read()[this.id(m)]) return "未能生成有效的私密预览，未执行。";
+          const code = "/group-confirm " + this.id(m) + " " + randomBytes(16).toString("hex");
+          const privateText = [p.environment, b.id, result.privatePreview,
+            "请核对以上完整操作。确认后在原群话题发送以下指令，有效期 " + Math.floor((request.expires - Date.now()) / 1000) + " 秒。不要转发本条消息。", code].join("\n");
+          try { request.privateThrough = await this.ctx.privatePreview(r.actor, privateText); }
+          catch { return "私聊预览未确认送达，未建立执行提案。"; }
+          if (!request.privateThrough || !Number.isFinite(request.privateThrough)) return "私聊预览未确认送达，未执行。";
+          request.confirmationHash = hash(code);
+          this.current(r);
+        }
         const approver = b.confirm === "requester" ? "发起人" : b.confirm === "owner" ? "所有者" : "指定审批人";
-        return this.stage(m, request, [p.environment, b.id, result.summary, "由" + approver + "确认"].join("\n"));
+        return this.stage(m, request, request.confirmationHash ? result.summary
+          : [p.environment, b.id, result.summary, "由" + approver + "确认"].join("\n"));
       }
       return "核查步骤超限，未执行写入。";
     } finally {

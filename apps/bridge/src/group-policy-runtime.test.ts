@@ -76,7 +76,7 @@ function setup(designated = false) {
         platform: "feishu",
         chatId: chat,
         environment: "test",
-        aliases: { 双账号: "support" },
+        aliases: { 工单排查: "support" },
         skills: ["example"],
         allow: { default: ["support"] },
         writeEnabled: true,
@@ -226,7 +226,7 @@ it.each(["execute", "verify"])("recovers %s timeout only through readback", asyn
 });
 it("checks the source and membership of a natural language authorization", async () => {
   const f = setup();
-  const text = "给刚进群的老师开一下双账号处理";
+  const text = "给刚进群的成员开一下工单排查";
   expect(policyIntent(text)).toBe(true);
   f.config.access!.groupPolicies![0]!.allow.default = [];
   const m = { ...f.message(text, owner), mentions: [{ openId: lead }] };
@@ -403,3 +403,41 @@ it("requires a usable independent verifier before preview and again before execu
   expect(await f.runtime.answer(f.message(cmd),topic)).toContain("未执行操作");
   expect(f.phases).not.toContain("execute");
 });
+
+it.each(["accepted", "delivery-failed", "missing-preview", "wrong-person", "early", "short"])(
+  "requires a delivered private proposal and requester proof (%s)", async variant => {
+    const f=setup();
+    const tool=f.config.access!.groupCapabilities!.repair!;
+    tool.allowedConfirmations=["requester"];
+    tool.privatePreview=true;
+    const p=f.config.access!.groupPolicies![0]!;
+    p.reviewedDigest=groupReviewDigest(f.config,f.options.dataDir,p);
+    const send=vi.fn(async(_actor:string,_text:string)=>{
+      if(variant==="delivery-failed")throw Error("undelivered");
+      return variant==="early"?3000:1100;
+    });
+    const original=globalThis.fetch;
+    vi.stubGlobal("fetch",async(url:string,init:RequestInit)=>{
+      const result=await (await original(url,init)).json() as Record<string,unknown>;
+      if(result.phase!=="inspect")result.summary="PRIVATE-SQL";
+      if(result.phase==="preview" && variant!=="missing-preview")result.privatePreview="PRIVATE-SQL";
+      return Response.json(result);
+    });
+    const runtime=new GroupPolicyRuntime({...f.options,privatePreview:send});
+    const request=f.message("示例专项处理");
+    const reply=await runtime.answer(request,topic);
+    expect(reply).not.toMatch(/PRIVATE-SQL|group-confirm/);
+    runtime.record(request,1000,reply);
+    if(variant==="delivery-failed"||variant==="missing-preview"){
+      expect(runtime.proposals.read()).toEqual({});
+      return;
+    }
+    expect(send).toHaveBeenCalledWith(actor,expect.stringContaining("PRIVATE-SQL"));
+    const command=send.mock.calls[0]![1].match(/\/group-confirm [a-f0-9]{24} [a-f0-9]{32}/)![0];
+    const confirmation=f.message(variant==="short"?command.split(" ").slice(0,2).join(" "):command,variant==="wrong-person"?lead:actor);
+    const result=await runtime.answer(confirmation,topic);
+    expect(result).not.toContain("PRIVATE-SQL");
+    await runtime.answer(confirmation,topic);
+    expect(f.phases.filter(x=>x==="execute")).toHaveLength(variant==="accepted"?1:0);
+  },
+);

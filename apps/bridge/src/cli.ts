@@ -67,7 +67,7 @@ import { startEventLoopLagMonitor } from "./event-loop-lag.js";
 const program = new Command();
 
 program.command("feishu-cli")
-  .description("飞书 CLI 安装、复用小V应用、按需授权与查人；消息提醒仍由当前告警任务绑定")
+  .description("飞书 CLI 安装、复用飞书应用、按需授权与查人；消息提醒仍由当前告警任务绑定")
   .argument("<action>", "install / setup / status / login / qrcode / complete / members / search-user")
   .option("--data-dir <path>", "CodeBridge 数据目录", DEFAULT_DATA_DIR)
   .option("--scope <scope>", "仅申请所需用户权限", "contact:user:search")
@@ -242,6 +242,10 @@ program
       config: () => store.get(), dataDir, policy: policyEngine, owner:isHostOwner,
       members: async chat => await bridge?.listManagedChatMembers(chat) ?? [],
       read: async id => bridge?.readAlertUserMessage(id),
+      privatePreview: async (actor, text) => {
+        if (!bridge) throw Error("Feishu unavailable");
+        return bridge.sendPrivatePreview(actor, text);
+      },
       save: next => {
         store.update(c => {
           const policies=c.access?.groupPolicies;

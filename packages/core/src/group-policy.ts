@@ -79,6 +79,7 @@ export const groupAccess = {
           supportedPhases: z.array(z.enum(["inspect", "preview", "execute", "verify"])).min(1),
           verifyCapabilityId: name.optional(),
           inspectCapabilityId: name.optional(),
+          privatePreview: z.boolean().optional(),
         })
         .strict(),
     )
@@ -129,6 +130,7 @@ export function validateGroupAccess(a: Access & { feishuGrants?: { chatId: strin
     }
     const v = t.verifyCapabilityId && tools[t.verifyCapabilityId];
     if (
+      (t.privatePreview && (!t.side_effects || t.allowedConfirmations.some(mode => mode !== "requester"))) ||
       t.inputSchema.type !== "object" ||
       t.inputSchema.additionalProperties !== false ||
       t.side_effects !== (t.risk === "production_write") ||

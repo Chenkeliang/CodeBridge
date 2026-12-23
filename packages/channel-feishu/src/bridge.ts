@@ -1595,6 +1595,19 @@ export class FeishuBridge {
   }
 
   /** Native identities from this app only; no organization-wide search or role inference. */
+  async sendPrivatePreview(actor: string, text: string): Promise<number> {
+    if (!this.channel || !/^ou_[a-zA-Z0-9_]+$/.test(actor)) throw Error("Private recipient unavailable");
+    const res = await this.channel.rawClient.im.v1.message.create({
+      params: { receive_id_type: "open_id" },
+      data: { receive_id: actor, msg_type: "text", content: JSON.stringify({ text }), uuid: groupPostUuid(text) },
+    });
+    const created = Number(res.data?.create_time);
+    if (res.code !== 0 || !res.data?.message_id || !Number.isFinite(created) || created <= 0) {
+      throw Error("Private delivery unverified");
+    }
+    return Math.floor(created / 1000) * 1000 + 999;
+  }
+
   async listManagedChatMembers(chatId: string): Promise<Array<{ id: string; name: string }>> {
     if (!this.channel) throw new Error("飞书尚未连接");
     const members: Array<{ id: string; name: string }> = [];
