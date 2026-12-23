@@ -151,6 +151,10 @@ function ChannelForm({ value, change, busy, revision }: { value: ManagedChannel;
     {value.channel === "feishu" && <MemberPicker chatIds={draft.allowedChats} onChoose={(id) => setDraft((s) => ({ ...s, administrators: [...new Set([...s.administrators, id])] }))} />}
     {value.channel === "feishu" && <section className="grid gap-4 border-t border-line pt-5" aria-label="协作权限">
       <h3 className="text-sm font-medium text-ink">协作权限</h3>
+      {!!value.catalog?.length && <div className="grid gap-2 text-sm" aria-label="能力目录">
+        <strong>能力目录</strong>
+        {value.catalog.map(item=><p className="break-all" key={item.id}>{item.name} · {item.version} · {item.risk==="read_only"?"只读":"受控写入"} · {item.status==="published"?"已上架":item.status==="disabled"?"已停用":"需重新审核"}</p>)}
+      </div>}
       {value.groupAccess?.map(group => {
         const restrict = (user:string) => {
           if (window.confirm(user === "*" ? "暂停本群所有写操作？" : "撤销该成员本群全部业务权限？")) {
@@ -158,7 +162,7 @@ function ChannelForm({ value, change, busy, revision }: { value: ManagedChannel;
           }
         };
         return <section className="grid gap-3 break-all rounded-md border border-line p-3 text-sm" key={group.chat}>
-          <strong>{group.chat} · {group.environment}</strong>
+          <strong>{group.chat} · {group.environment}{group.grantVersion!==undefined && " · 授权版本 "+group.grantVersion}</strong>
           <p>群默认权限 · {group.defaults.join("、") || "无"}</p>
           <Button className="w-fit" type="button" variant="outline" disabled={busy || accessDirty || !group.writes}
             onClick={() => restrict("*")}>{group.writes ? "暂停本群写入" : "写入已关闭"}</Button>

@@ -13,6 +13,8 @@ Control local **Cursor**, **Claude Code**, **Codex**, and optionally **Pi** from
 
 [简体中文](README.zh-CN.md)
 
+[Reviewed capability packages](docs/zh-CN/feishu-collaboration.md#能力包和群授权) add a local catalog, versioned grants and Feishu approval cards in source builds.
+
 [Feishu group policies](docs/zh-CN/feishu-collaboration.md) (source only) support scoped HTTPS tools and pinned local executables, approval previews and verified results without a separate MCP server.
 
 ## Release status

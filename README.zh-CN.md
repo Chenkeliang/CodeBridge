@@ -13,6 +13,8 @@
 
 [English README](README.md)
 
+[能力包和群授权](docs/zh-CN/feishu-collaboration.md#能力包和群授权) 支持在本地审核上架、按群分配权限和飞书卡片确认，仅限源码版本。
+
 [飞书群策略](docs/zh-CN/feishu-collaboration.md) 支持按群授权、专项 HTTPS 接口或本地 CLI、确认和结果回查，仅限源码版本，无需另装 MCP 服务。
 
 ## 版本与交付状态

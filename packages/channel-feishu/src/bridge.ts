@@ -89,7 +89,19 @@ export interface FeishuMention {
   isBot?: boolean;
 }
 
+type CardButtons = { kind:"group_proposal";proposalId:string;token:string };
+function proposalCard(text:string,buttons?:CardButtons) {
+  const elements:unknown[]=[{tag:"div",text:{tag:"plain_text",content:text}}];
+  if(buttons)elements.push({ tag:"action",actions:["confirm","cancel"].map((decision,i)=>({
+    tag:"button",text:{tag:"plain_text",content:i?"取消":"确认"},type:i?"default":"primary",value:{...buttons,decision}
+  })) });
+  return JSON.stringify({config:{wide_screen_mode:true,update_multi:true},elements});
+}
 export interface FeishuBridgeOptions {
+  proposalButtons?:(msg:FeishuMessage,reply:string)=>CardButtons|undefined;
+  handleCard?:(event:{actor:string;messageId:string;chatId:string;value:unknown})=>Promise<{
+    text:string;source:string;thread:boolean;ids:string[];private:boolean;proposalId:string
+  }|undefined>;
   /** The host supplies the trusted owner binding, independent of the chat administrator list. */
   isHostOwner?: (senderId: string) => boolean;
   onDeparture?: (chat: string, users: string[]) => void;
@@ -367,6 +379,18 @@ export class FeishuBridge {
       });
     });
 
+    if(this.options.handleCard)this.channel.on("cardAction",async event=>{
+      if(this.disconnecting||this.options.isMaintenance?.()||!event.operator.openId.startsWith("ou_"))return;
+      try {
+        const result=await this.options.handleCard!({actor:event.operator.openId,messageId:event.messageId,
+          chatId:event.chatId,value:event.action.value});
+        if(!result)return;
+        await this.updateProposalCards(result.ids,result.text);
+        if(result.private)await this.sendGroupPost(result.source,result.thread,groupPostUuid("approval:"+result.proposalId),
+          groupPostReply(result.text,()=>undefined,{}).content);
+      }catch {this.options.onLog?.("群操作卡片未完成，请核实提案状态。");}
+    });
+
     this.channel.on("reaction", (reaction) => {
       const handler = this.options.onAlertReaction;
       const rawEvent = (reaction.raw as { event?: { operator_type?: string }; operator_type?: string } | undefined);
@@ -635,7 +659,9 @@ export class FeishuBridge {
         requester: !isDm && msg.senderKind === "user" ? msg.senderId : undefined,
       });
       const key = groupPostUuid(`collaboration:${msg.chatId}:${msg.messageId}`);
-      const sent = await this.sendGroupPost(msg.messageId, Boolean(alert || msg.threadId), key, post.content);
+      const buttons=this.options.proposalButtons?.(msg,reply);
+      const sent = await this.sendGroupPost(msg.messageId, Boolean(alert || msg.threadId), key,
+        buttons?proposalCard(reply,buttons):post.content,buttons?"interactive":"post");
       if (post.overflow) {
         await this.getCardKitWriter().deliverOverflow(key, msg.messageId, post.overflow, { replyInThread: Boolean(alert || msg.threadId) });
       }
@@ -1595,6 +1621,27 @@ export class FeishuBridge {
   }
 
   /** Native identities from this app only; no organization-wide search or role inference. */
+  async updateProposalCards(ids:string[],text:string){
+    if (!this.channel) return;
+    for(const message_id of ids){
+      try {
+        const response=await this.channel.rawClient.im.v1.message.patch({path:{message_id},data:{content:proposalCard(text)}});
+        if(response.code!==0)throw Error("card failed");
+      }catch{this.options.onLog?.("确认卡片状态更新失败，请核实回执。");}
+    }
+  }
+
+  async sendProposalCard(actor:string,text:string,buttons:CardButtons) {
+    if (!this.channel || !/^ou_[a-zA-Z0-9_]+$/.test(actor)) throw Error("Private recipient unavailable");
+    const res=await this.channel.rawClient.im.v1.message.create({
+      params:{receive_id_type:"open_id"},
+      data:{receive_id:actor,msg_type:"interactive",content:proposalCard(text,buttons),uuid:groupPostUuid(text)}
+    });
+    const created=Number(res.data?.create_time);
+    if(res.code!==0||!res.data?.message_id||!Number.isFinite(created)||created<=0)throw Error("Private delivery unverified");
+    return {messageId:res.data.message_id,displayedThrough:Math.floor(created/1000)*1000+999};
+  }
+
   async sendPrivatePreview(actor: string, text: string): Promise<number> {
     if (!this.channel || !/^ou_[a-zA-Z0-9_]+$/.test(actor)) throw Error("Private recipient unavailable");
     const res = await this.channel.rawClient.im.v1.message.create({
@@ -1661,7 +1708,7 @@ export class FeishuBridge {
     finally { if (this.groupPostWrites.get(turnId) === job) this.groupPostWrites.delete(turnId); }
   }
 
-  private async sendGroupPost(sourceMessageId: string, replyInThread: boolean, uuid: string, content: string) {
+  private async sendGroupPost(sourceMessageId: string, replyInThread: boolean, uuid: string, content: string,msgType:"post"|"interactive"="post") {
     if (!this.channel) throw new Error("飞书通道未连接");
     const contentHash = groupPostUuid(content);
     const attempt = this.groupPostAttempts.read()[uuid];
@@ -1672,7 +1719,7 @@ export class FeishuBridge {
     if (!attempt) this.groupPostAttempts.update(all => ({ ...all, [uuid]: { startedAt: Date.now(), contentHash } }));
     const response = await this.channel.rawClient.im.v1.message.reply({
       path: { message_id: sourceMessageId },
-      data: { msg_type: "post", content, uuid, ...(replyInThread ? { reply_in_thread: true } : {}) },
+      data: { msg_type: msgType, content, uuid, ...(replyInThread ? { reply_in_thread: true } : {}) },
     });
     if (response.code !== 0 || !response.data?.message_id) throw new Error(`飞书话题回复发送失败（${response.code}）`);
     const created = Number(response.data.create_time);

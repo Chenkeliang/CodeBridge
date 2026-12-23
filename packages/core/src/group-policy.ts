@@ -130,7 +130,7 @@ export function validateGroupAccess(a: Access & { feishuGrants?: { chatId: strin
     }
     const v = t.verifyCapabilityId && tools[t.verifyCapabilityId];
     if (
-      (t.privatePreview && (!t.side_effects || t.allowedConfirmations.some(mode => mode !== "requester"))) ||
+      (t.privatePreview && !t.side_effects) ||
       t.inputSchema.type !== "object" ||
       t.inputSchema.additionalProperties !== false ||
       t.side_effects !== (t.risk === "production_write") ||
@@ -138,7 +138,6 @@ export function validateGroupAccess(a: Access & { feishuGrants?: { chatId: strin
       (t.side_effects
         ? !phases.includes("preview") ||
           !phases.includes("execute") ||
-          phases.includes("inspect") ||
           (t.verifyCapabilityId
             ? !v ||
               !v.enabled ||

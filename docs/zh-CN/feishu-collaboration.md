@@ -25,6 +25,63 @@
 
 未在生产验证可达性及完整闭环。上线前先核对超级管理员和协作模型，分别用普通成员、第二管理员和本人检查权限，再启用已审核的项目工具。
 
+## 能力包和群授权
+
+源码构建提供 `codebridge cap`。在宿主机上用运行 Bridge 的系统账号操作。审核与启停由本地文件权限保护，持有该账号权限的进程也能修改审核库。技能只提供意图和话术，不能替代业务端的数据范围校验。
+
+在数据目录的 `capabilities/example.lookup/` 下准备非空的 `SKILL.md`、`capability.yaml` 和可选的 `assets/`。目录权限为 0700，文件为 0600，不使用符号链接。以下是只读示例，地址和凭据引用需换成受信任的服务与本地配置。
+
+```yaml
+id: example.lookup
+version: v1
+displayName: 示例查询
+summary: 查询指定记录的状态
+visibility: group
+environments: [test]
+risk: read_only
+sideEffects: false
+supportedPhases: [inspect]
+allowedConfirmations: [none]
+defaultConfirmation: none
+inputSchema:
+  type: object
+  additionalProperties: false
+  required: [ref]
+  properties:
+    ref: {type: string, maxLength: 40}
+adapter:
+  kind: http
+  url: https://example.invalid/lookup
+  authSecretRef: env:CODEBRIDGE_GROUP_EXAMPLE
+outputGate:
+  maxPublicSummaryChars: 500
+  forbiddenPublicPatterns:
+    - {pattern: 'internal', flags: i}
+```
+
+本地工具改用 `adapter.kind: cli` 和 `command` 绝对路径，移除 URL 和授权引用。可执行文件放在包外且禁止其他用户修改。将所有静态资源逐项列入 `adapter.assets`，例如 `[assets/rules.json]`。运行态数据和凭据留在包外，驱动负责固定额外依赖和业务范围。审核会固定规范化配置、技能原文、资源路径和内容、可执行文件内容或 HTTPS 端点与凭据引用。
+
+```sh
+codebridge cap discover
+codebridge cap validate "$DATA_DIR/capabilities/example.lookup"
+codebridge cap publish "$DATA_DIR/capabilities/example.lookup" --data-dir "$DATA_DIR"
+codebridge cap list --data-dir "$DATA_DIR"
+codebridge cap inspect example.lookup --data-dir "$DATA_DIR"
+codebridge cap audit --limit 50 --data-dir "$DATA_DIR"
+```
+
+先将 `DATA_DIR` 设为目标实例的数据目录。发现命令只列候选名称和类型，不执行工具或自动上架。上架须核对文件和摘要，交互输入 yes，非交互使用已独立审核的 `--approve <digest>`。每次重新发布都会使旧授权失效，包括同版重发。每次调用重新核对审核库，文件变化后须重新发布并确认群授权。
+
+所有者在群里问“有哪些能力可以授权”只能看到公开目录，私聊还可查看 `owner_private`。该类能力不能授予群成员。新群可说“全群开通示例查询”，也可以原生选择多位群成员，例如“这个群开通示例查询和示例修复，给 @示例甲、@示例乙 开通修复权限，其他人只能查询”。示例修复需单独上架。首批能力须能确定唯一共同环境。核对群默认权限、个人例外、影响人数及写入开关后由所有者确认。全群默认权限包含以后入群的人。个人拒绝优先，恢复默认会移除个人例外。
+
+写能力用 `risk: production_write`、`sideEffects: true` 和 `supportedPhases: [inspect, preview, execute, verify]`，按需指定 `allowedConfirmations` 和 `defaultConfirmation`。可选发起人 requester、所有者 owner 或指定审批人 designated_approver。后者需明确“全群开通示例修复，由 @示例甲 审批”。写入默认关闭，首次授予写能力须在授权预览确认开启。已暂停的写入需另行确认恢复。模型只提议 inspect 和 preview，执行与回查由 Bridge 控制。
+
+沿用下方接口合同，**能力包响应使用 publicSummary 替代旧 summary**，只填适合在群里公开的纯文本。超长或命中禁用规则时替换成通用提示并停止生成提案。可选的 auditDetail 只入本地审计，不得含凭据。开启 `requirePrivatePreview: true` 后预览必须返回 privatePreview，完整预览只发给确认人。按钮绑定消息、确认人和一次性令牌。客户端无法点击时，按卡片要求在原话题发送完整的 `/group-confirm` 指令。以卡片更新和回执为准，SDK 的 cardAction 不转发即时弹窗。超时或结果不明使用 `/group-check` 核实，不能重放写入。
+
+- `codebridge cap revoke --chat <chat> [--user <id>]` 撤销整群或指定成员，`codebridge cap disable <id>` 全局停用。工作台渠道页可查看版本、审计、停写或撤权。独立的 catalog.sqlite 与 group-grants.sqlite 需与数据目录一起保护。停用、撤权使待确认提案失效，已提交的业务请求不会被撤回。
+- 旧 groupPolicies 继续按原配置执行。先为各项旧能力准备对应版本的包，核对原技能和业务校验，再执行 `codebridge cap migrate --chat <chat>`。确认后该群以独立授权库为准，默认停写。不会删除旧配置，回退旧版前须检查旧配置是否会恢复已撤销权限。与旧 feishuGrants 冲突时拒绝开通。更换应用身份后需重新加载 Bridge，并按新应用重新授权。
+- `codebridge doctor` 包含本地检查。仅在获准测试群使用 `codebridge doctor --group-access --probe-chat <chat> --probe-message <message>` 读取机器人、成员及原消息。自检不发送消息。PASS 表示实测可用，FAIL 表示确认失败，WARN 表示存在限制，UNKNOWN 表示未核实。近一天的私聊送达和事件记录不能证明所有成员可达或后台仍已订阅。
+
 ## 群策略与 HTTPS 或本地 CLI 工具
 
 仅在源码版本中提供。默认关闭，不继承个人 Agent、浏览器或终端权限。部署方先登记经过审核的工具，准备群技能和确认人，核对配置后再启用。群内消息不能注册工具、修改地址或替换身份。请先用独立测试群验证。

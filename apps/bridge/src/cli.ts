@@ -7,7 +7,7 @@ import { runTaskCommand, TASK_COMMAND_HELP } from "@codebridge/core/task-cli";
 import { ChannelConnections, type ManagedChannelAdapter } from "./channel-connections.js";
 import { inspectRuntimeSecrets, migrateRuntimeSecrets } from "./runtime-secret-migration.js";
 import { AgentRegistry, projectSetupState, supportedAgentSetupManifests } from "@codebridge/agent-registry";
-import { FeishuBridge, FeishuCli, runDoctor } from "@codebridge/channel-feishu";
+import { FeishuBridge, FeishuCli, runDoctor, probeGroupAccess } from "@codebridge/channel-feishu";
 import { TelegramBridge } from "@codebridge/channel-telegram";
 import {
   ConfigStore,
@@ -18,7 +18,10 @@ import {
 } from "@codebridge/core";
 import { McpRuntime, McpServerRegistry, SdkMcpClientFactory } from "@codebridge/mcp-runtime";
 import { FeishuAlertMonitor } from "./feishu-alert-monitor.js";
-import { GroupPolicyRuntime, policyIntent } from "./group-policy-runtime.js";
+import { catalogCheck } from "./cap-command.js";
+import { registerCapCommand } from "./cap-command.js";
+import { GroupDirectory } from "./group-grants.js";
+import { GroupPolicyRuntime, catalogQuestion, policyIntent } from "./group-policy-runtime.js";
 import { FeishuCollaboration, feishuRole } from "./feishu-collaboration.js";
 import { initDefaults, runInitWizard, terminalIo } from "./init-wizard.js";
 import {
@@ -65,6 +68,7 @@ import { ManagedRunbooks } from "./managed-runbooks.js";
 import { startEventLoopLagMonitor } from "./event-loop-lag.js";
 
 const program = new Command();
+registerCapCommand(program);
 
 program.command("feishu-cli")
   .description("飞书 CLI 安装、复用飞书应用、按需授权与查人；消息提醒仍由当前告警任务绑定")
@@ -132,13 +136,20 @@ program
     const createFeishu = (current: typeof config) => new FeishuBridge({
       config: current, dataDir,
       isHostOwner,
-      groupCommand: m => m.chatType === "group" && policyIntent(m.content)
-        && !!store.get().access?.groupPolicies?.some(p => p.chatId === m.chatId),
-      onDeparture: (chat, users) => groups.departed(chat, users),
-      collaborate: (message, topicId) => store.get().access?.groupPolicies?.some(p => p.chatId === message.chatId)
+      groupCommand: m => (policyIntent(m.content)||catalogQuestion(m.content)) && groups.handles(m),
+      proposalButtons: (m,reply)=>groups.buttons(m,reply),
+      handleCard: event=>{
+        directory.catalog.audit("card.action.trigger","",{appId:current.feishu.appId});
+        return groups.handleCardAction(event);
+      },
+      onDeparture: (chat, users) => {
+        groups.departed(chat,users);
+        directory.catalog.audit("im.chat.member.user.deleted_v1",chat,{appId:current.feishu.appId});
+      },
+      collaborate: (message, topicId) => groups.handles(message)
         ? groups.answer(message, topicId ?? message.messageId) : collaboration.answer(message, topicId),
       onCollaborationReply: (message, sent, reply) => {
-        if (store.get().access?.groupPolicies?.some(p => p.chatId === message.chatId)) groups.record(message,sent.displayedThrough,reply);
+        if (groups.handles(message)) groups.record(message,sent.displayedThrough,reply,sent.messageId);
         else collaboration.recordReply(message, sent, reply);
       },
       onDeploymentMessage: (message) => deployment.handleFeishuMessage(message),
@@ -231,15 +242,24 @@ program
       runner: runnerClient, policy: policyEngine, registry: mcpRegistry, tasks: () => tasks,
       readSource: async id => bridge?.readAlertUserMessage(id),
     });
-    capabilityRegistry.bindGroupCapabilities(id => {
-      const tool = store.get().access?.groupCapabilities?.[id];
+    const directory = new GroupDirectory(dataDir,config.feishu.appId);
+    capabilityRegistry.bindGroupCapabilities((id,catalog) => {
+      const tool = catalog ? directory.catalog.get(id)?.tool : store.get().access?.groupCapabilities?.[id];
       if (!tool?.enabled) return undefined;
       const source = "url" in tool.endpoint ? {kind:"http" as const,ref:tool.endpoint.url}
         : {kind:"cli" as const,ref:tool.endpoint.command};
       return { ...tool, id, adapter:"group-"+source.kind, source:{...source,revision:tool.revision} };
     });
     const groups = new GroupPolicyRuntime({
-      config: () => store.get(), dataDir, policy: policyEngine, owner:isHostOwner,
+      config: () => store.get(), dataDir, policy: policyEngine, owner:isHostOwner, directory,
+      ownerId:()=>store.get().access?.superAdmin??store.get().access?.admins?.find(isHostOwner),
+      sendPrivateCard:async(actor,text,button)=>{
+        if(!bridge)throw Error("Feishu unavailable");
+        const delivery=await bridge.sendProposalCard(actor,text,button);
+        directory.catalog.audit("privateDelivery","",{appId:store.get().feishu.appId});
+        return delivery;
+      },
+      finishCards:async(ids,status)=>bridge?.updateProposalCards(ids,status),
       members: async chat => await bridge?.listManagedChatMembers(chat) ?? [],
       read: async id => bridge?.readAlertUserMessage(id),
       privatePreview: async (actor, text) => {
@@ -267,6 +287,9 @@ program
         return answer;
       },
     });
+    const reconcileGrants=setInterval(()=>{
+      try{groups.reconcilePending();}catch{console.warn("群授权提案校验失败，请检查本地存储。");}
+    },2000).unref();
     const skillApp = createSkillApp(runnerClient, config.runner.token);
     const sessionCoordinator = new SessionCoordinator(workItemStore, {
       maxQueuedTurns:
@@ -631,6 +654,8 @@ program
       await telegram?.disconnect();
       approvalService.close();
       await mcpRuntime.close();
+      clearInterval(reconcileGrants);
+      directory.close();
       mcpRegistry.close();
       capabilityRegistry.close();
       clearInterval(recoveryInterval);
@@ -766,8 +791,11 @@ program
 program
   .command("doctor")
   .description("诊断配置与 Runner 连接")
+  .option("--group-access","执行飞书群权限只读检查")
+  .option("--probe-chat <id>","指定已授权测试群")
+  .option("--probe-message <id>","指定原消息")
   .option("--data-dir <path>", "数据目录", DEFAULT_DATA_DIR)
-  .action(async (opts: { dataDir: string }) => {
+  .action(async (opts: { dataDir: string; groupAccess?:boolean;probeChat?:string;probeMessage?:string }) => {
     // Inspect secrets first and without throwing: a broken ref is exactly what doctor must report.
     const secretReport = { ...ConfigStore.inspectSecrets(path.join(opts.dataDir, "config.yaml")), ...inspectRuntimeSecrets(opts.dataDir) };
     const warnings = [
@@ -777,7 +805,21 @@ program
     ];
     let report: unknown;
     try {
-      report = await runDoctor(new ConfigStore({ dataDir: opts.dataDir }).get(), opts.dataDir);
+      const cfg=new ConfigStore({dataDir:opts.dataDir}).get();
+      const diagnostic=await runDoctor(cfg,opts.dataDir);
+      let connected=false;
+      if(opts.groupAccess){
+        try{
+          const res=await fetch("http://127.0.0.1:"+(cfg.bridge?.apiPort??19790)+"/v1/management/connections",{
+            signal:AbortSignal.timeout(2000),redirect:"error",headers:{authorization:"Bearer "+cfg.runner.token}});
+          const metadata=await res.json() as {channels?:{channel:string;connected:boolean;connection?:{appId?:string}}[]};
+          connected=!!metadata.channels?.some(c=>c.channel==="feishu"&&c.connected&&c.connection?.appId===cfg.feishu.appId);
+        }catch{ /* A separate CLI cannot assume a running Bridge. */ }
+      }
+      const catalog=catalogCheck(opts.dataDir,cfg.feishu.appId);
+      const checks=await probeGroupAccess(cfg,{live:opts.groupAccess,chat:opts.probeChat,message:opts.probeMessage,connected,
+        events:catalog.events,requiresPrivate:catalog.requiresPrivate});
+      report={...diagnostic,groupAccess:[...checks,catalog]};
     } catch (error) {
       report = { ok: false, configError: error instanceof Error ? error.message : String(error) };
     }

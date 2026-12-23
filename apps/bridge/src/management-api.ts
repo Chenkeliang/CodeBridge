@@ -18,6 +18,7 @@ import type { FeishuMessage } from "@codebridge/channel-feishu";
 import { ClosureRuleCheckError, maintainClosureRule } from "./closure-rule-maintenance.js";
 
 export interface ChannelSettings {
+  catalog?:ManagedChannel["catalog"];
   groupAccess?: ManagedChannel["groupAccess"];
   superAdmin?: string; collaborationModel?: string; feishuGrants?: ManagedChannel["feishuGrants"];
   channel: "feishu" | "telegram"; configured: boolean; connected: boolean | null;
@@ -32,7 +33,7 @@ export interface AlertSettings {
   name?: string; enabled: boolean; pollIntervalMs: number;
 }
 export interface ManagementOptions {
-  groups?: Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"summary"|"restrict">;
+  groups?: Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"summary"|"restrict"|"management"|"grantVersions">;
   isHostOwner?: (id: string) => boolean;
   store: ConfigStore; dataDir: string; token: string; local: LocalTaskManager; runbooks: ManagedRunbooks;
   connections?: ChannelConnections;
@@ -65,7 +66,7 @@ export function createManagementApp(options: ManagementOptions): Hono {
   });
   const connections = options.connections ?? new ChannelConnections({ store: options.store });
   let diskRevision = fileRevision(options.store.path);
-  const revision = () => createHash("sha256").update([options.store.path, publishersPath(options.dataDir), path.join(options.dataDir, "managed-local-tasks.json")].map(fileRevision).join(":")).digest("hex");
+  const revision = () => createHash("sha256").update([options.store.path, publishersPath(options.dataDir), path.join(options.dataDir, "managed-local-tasks.json")].map(fileRevision).concat(JSON.stringify(options.groups?.grantVersions()??[])).join(":")).digest("hex");
   const checkRevision = (expected: string | undefined) => {
     if (expected !== revision()) throw new HTTPException(409, { message: "配置已更新，请刷新后再保存；当前草稿不会自动覆盖" });
   };
@@ -73,7 +74,7 @@ export function createManagementApp(options: ManagementOptions): Hono {
     const config = options.store.get();
     const channels: ChannelSettings[] = [
       { channel: "feishu", ...connections.metadata("feishu"),
-        groupAccess: options.groups?.summary(),
+        groupAccess: options.groups?.summary(), catalog:options.groups?.management?.(),
         superAdmin: config.access?.superAdmin ?? config.access?.admins?.find(id => options.isHostOwner?.(id)),
         collaborationModel: config.access?.collaborationModel,
         feishuGrants: config.access?.feishuGrants ?? [],

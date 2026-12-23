@@ -1,0 +1,117 @@
+import { z } from "zod";
+
+const identifier = z
+  .string()
+  .regex(/^[a-zA-Z][\w.-]{0,95}$/)
+  .refine((x) => !Object.hasOwn(Object.prototype, x));
+const label = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .regex(/^[^\r\n<>\x00]+$/);
+const mode = z.enum(["none", "requester", "designated_approver", "owner"]);
+const options = {
+  assets: z
+    .array(
+      z
+        .string()
+        .regex(/^assets\/[\w./-]+$/)
+        .refine((s) => s.split("/").every((p) => p && p !== "." && p !== "..")),
+    )
+    .default([]),
+  timeoutMs: z.number().int().positive().max(60000).default(20000),
+};
+const pattern = z
+  .object({
+    pattern: z.string().min(1).max(256),
+    flags: z
+      .string()
+      .regex(/^[imsu]*$/)
+      .default(""),
+  })
+  .strict()
+  .refine(({ pattern, flags }) => {
+    try {
+      new RegExp(pattern, flags);
+      return true;
+    } catch {
+      return false;
+    }
+  }, "Invalid JS regular expression");
+
+export const CapabilityPackageSchema = z
+  .object({
+    id: identifier,
+    version: z.string().regex(/^[\w.-]{1,64}$/),
+    displayName: label,
+    summary: label,
+    visibility: z.enum(["group", "owner_private"]),
+    aliases: z.array(label).default([]),
+    environments: z.array(identifier).min(1).default(["local"]),
+    risk: z.enum(["read_only", "production_write"]),
+    sideEffects: z.boolean(),
+    supportedPhases: z.array(z.enum(["inspect", "preview", "execute", "verify"])).min(1),
+    allowedConfirmations: z.array(mode).min(1),
+    defaultConfirmation: mode,
+    requirePrivatePreview: z.boolean().default(false),
+    proposalTtlSec: z.number().int().positive().max(300).default(300),
+    inputSchema: z.record(z.unknown()),
+    adapter: z.discriminatedUnion("kind", [
+      z.object({ ...options, kind: z.literal("cli"), command: z.string().regex(/^\/[^\0\r\n]+$/) }).strict(),
+      z
+        .object({
+          ...options,
+          kind: z.literal("http"),
+          url: z
+            .string()
+            .url()
+            .refine((s) => {
+              if (!URL.canParse(s)) return false;
+              const u = new URL(s);
+              return u.protocol === "https:" && !u.username && !u.password && !/[?#]/.test(s);
+            }),
+          authSecretRef: z
+            .string()
+            .regex(/^(env:CODEBRIDGE_GROUP_[A-Z0-9_]+|keychain:codebridge[.]group[.][a-zA-Z0-9_.-]+)$/),
+        })
+        .strict(),
+    ]),
+    outputGate: z
+      .object({
+        maxPublicSummaryChars: z.number().int().positive().max(2000),
+        forbiddenPublicPatterns: z.array(pattern).max(32).default([]),
+      })
+      .strict(),
+  })
+  .strict()
+  .superRefine((m, ctx) => {
+    const phases = new Set(m.supportedPhases);
+    if (
+      m.inputSchema.type !== "object" ||
+      m.inputSchema.additionalProperties !== false ||
+      m.sideEffects !== (m.risk === "production_write") ||
+      !m.allowedConfirmations.includes(m.defaultConfirmation) ||
+      m.allowedConfirmations.some((c) => (c === "none") === m.sideEffects) ||
+      (!m.sideEffects && (m.requirePrivatePreview || phases.size !== 1 || !phases.has("inspect"))) ||
+      (m.sideEffects && (!phases.has("preview") || !phases.has("execute") || !phases.has("verify"))) ||
+      new Set(m.adapter.assets).size !== m.adapter.assets.length
+    )
+      ctx.addIssue({ code: "custom", message: "Inconsistent capability contract" });
+  });
+export type CapabilityPackage = z.infer<typeof CapabilityPackageSchema>;
+
+/** A blocked preview must not result in a confirmable proposal. */
+export function enforceOutputGate(m: CapabilityPackage, value: unknown) {
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value.length > m.outputGate.maxPublicSummaryChars ||
+    /[\x00-\x08\x0b-\x1f]|<at\b|\[\[mention:|(?:authorization|password|cookie|token|secret)\s*[:=]|\b(?:UPDATE|SELECT|INSERT|DELETE)\b/i.test(
+      value,
+    ) ||
+    m.outputGate.forbiddenPublicPatterns.some((rule) => new RegExp(rule.pattern, rule.flags).test(value))
+  )
+    return { blocked: true, publicSummary: "结果包含受限内容，请联系负责人核实。" };
+  return { blocked: false, publicSummary: value.trim() };
+}

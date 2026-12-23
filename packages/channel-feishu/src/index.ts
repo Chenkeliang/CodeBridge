@@ -1,3 +1,4 @@
+export * from "./access-doctor.js";
 export { FeishuBridge, runDoctor } from "./bridge.js";
 export type {
   FeishuBridgeOptions,

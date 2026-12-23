@@ -60,6 +60,7 @@ export interface CapabilityRegistryOptions {
 
 export interface PolicyContext {
   phase?: GroupPhase;
+  catalog?: boolean;
   confirmation?: string;
   environment: string;
   approvalGranted?: boolean;
@@ -144,11 +145,11 @@ export class CapabilityRegistry {
   }
 
   // Scoped capabilities come from the operator's validated config, never from tool discovery.
-  private scoped?: (id: string) => CapabilityDefinition | undefined;
-  bindGroupCapabilities(resolve: (id: string) => CapabilityDefinition | undefined) {
+  private scoped?: (id: string, catalog?:boolean) => CapabilityDefinition | undefined;
+  bindGroupCapabilities(resolve: (id: string, catalog?:boolean) => CapabilityDefinition | undefined) {
     this.scoped = resolve;
   }
-  groupCapability(id: string) { return this.scoped?.(id); }
+  groupCapability(id: string,catalog?:boolean) { return this.scoped?.(id,catalog); }
 
   get(id: string): CapabilityDefinition | undefined {
     const definition = this.definitions.get(id);
@@ -210,7 +211,7 @@ export class PolicyEngine {
   }
 
   evaluate(capabilityId: string, context: PolicyContext): PolicyDecision {
-    const capability = context.phase ? this.registry.groupCapability(capabilityId) : this.registry.get(capabilityId);
+    const capability = context.phase ? this.registry.groupCapability(capabilityId,context.catalog) : this.registry.get(capabilityId);
     if (!capability) {
       return { allowed: false, requiresApproval: false, reason: "unknown_capability" };
     }
@@ -224,7 +225,6 @@ export class PolicyEngine {
       const write = capability.risk === "production_write";
       if (!capability.environments?.includes(context.environment) || !capability.supportedPhases?.includes(context.phase)
         || (!write && capability.risk !== "read_only") || capability.side_effects !== write
-        || context.phase === "inspect" && write
         || ["preview","execute"].includes(context.phase) && (!write || !context.confirmation || context.confirmation === "none"
           || !capability.allowedConfirmations?.includes(context.confirmation))) {
         return { allowed: false, requiresApproval: false, reason: "invalid_phase" };

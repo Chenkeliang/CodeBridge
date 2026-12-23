@@ -320,7 +320,7 @@ it("requires the current revision before applying a local group restriction", as
   const app = createManagementApp({
     store: f.store, dataDir: f.dataDir, token: "fixture-management-runner",
     local: new LocalTaskManager({ dataDir: f.dataDir, home: f.root, platform: "darwin", run: vi.fn(() => "") }),
-    runbooks: new ManagedRunbooks(f.dataDir), groups: { summary: () => [], restrict },
+    runbooks: new ManagedRunbooks(f.dataDir), groups: { summary: () => [], restrict, management:()=>[],grantVersions:()=>[] },
   });
   const revoke = (version:string) => app.request("/v1/management/groups/oc_example/restrict", {
     method: "POST", headers: { authorization: "Bearer fixture-management-runner", "if-match": version,

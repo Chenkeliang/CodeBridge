@@ -1,4 +1,5 @@
 export * from "./types.js";
+export * from "./capability-package.js";
 export * from "./session-event-wire.js";
 export * from "./workspace-key.js";
 export * from "./config-schema.js";
