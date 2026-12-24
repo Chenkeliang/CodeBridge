@@ -100,6 +100,11 @@ export function createManagementApp(options: ManagementOptions): Hono {
     if (currentDisk !== diskRevision) { options.store.reload(); diskRevision = currentDisk; }
     const origin = c.req.header("origin");
     if (origin && origin !== new URL(c.req.url).origin) return c.json({ error: "management_origin_forbidden" }, 403);
+    await next();
+  });
+  // This app is mounted at "/" before /deploy/command. Only management writes
+  // edit a versioned snapshot; sibling routes retain the origin and token checks.
+  app.use("/v1/management/*", async (c, next) => {
     if (!["GET", "HEAD"].includes(c.req.method) && c.req.header("if-match") !== revision()) {
       return c.json({ error: "management_revision_conflict", message: "配置已更新，请刷新后再保存；当前草稿不会自动覆盖" }, 409);
     }

@@ -4,8 +4,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DeploymentService, hasPublishIntent, mountDeploymentRoutes, parseDeploymentCommand } from "./deployment.js";
 import { createOutboundApp } from "./outbound-api.js";
+import { createManagementApp } from "./management-api.js";
+import { LocalTaskManager } from "./managed-local-tasks.js";
+import { ManagedRunbooks } from "./managed-runbooks.js";
 import type { SqliteEventStore } from "@codebridge/work-items";
-import { defaultConfig } from "@codebridge/core";
+import { ConfigStore, defaultConfig } from "@codebridge/core";
 import { FeishuBridge, type FeishuMessage } from "@codebridge/channel-feishu";
 const directories: string[] = [];
 afterEach(() => directories.splice(0).forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })));
@@ -18,6 +21,48 @@ function setup(config: object = { token: "secret", ownerOpenId: "ou_owner" }) {
 }
 const message = { senderId: "ou_owner", messageId: "om_native", chatId: "oc_chat", chatType: "p2p" as const, content: "CodeBridge 准备发布" };
 describe("deployment ingress", () => {
+  it("keeps management revisions off authenticated deployment commands in production mount order", async () => {
+    const { dir, service, request } = setup();
+    const token = "fixture-runner";
+    const app = createOutboundApp({} as never, token);
+    app.route("/", createManagementApp({
+      token, dataDir: dir, store: new ConfigStore({ dataDir: dir }),
+      local: new LocalTaskManager({ dataDir: dir, home: dir, platform: "darwin", run: vi.fn(() => "") }),
+      runbooks: new ManagedRunbooks(dir),
+    }));
+    const store = {
+      getRun: () => ({ id: "run_1", turnId: "turn_1", status: "running" }),
+      getTurn: () => ({ turnId: "turn_1", message: { actorRef: { channel: "feishu", id: message.senderId } } }),
+      listDeliveries: () => [{ turnId: "turn_1", runId: "run_1", conversationId: message.chatId + "|", replyToMessageId: message.messageId }],
+    } as unknown as SqliteEventStore;
+    mountDeploymentRoutes(app, service, store);
+    const ref = "a".repeat(40);
+    const post = (url: string, action: string, extra: Record<string, string> = {}) => app.request(url, {
+      method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json", ...extra },
+      body: JSON.stringify({ runId: "run_1", action, ...(action === "prepare" ? { ref, publishAfterPrepare: true } : {}) }),
+    });
+    for (const headers of [undefined, { "if-match": "stale" }]) {
+      const blocked = await post("/v1/management/connections/feishu/test", "test", headers);
+      expect(blocked.status).toBe(409);
+      expect(await blocked.json()).toMatchObject({ error: "management_revision_conflict" });
+    }
+    const path = "/deploy/command";
+    expect((await post(path, "status", { authorization: "" })).status).toBe(401);
+    expect((await post(path, "status", { origin: "https://example.invalid" })).status).toBe(403);
+    await service.handleFeishuMessage({ ...message, content: "仅准备，不要上线" });
+    const denied = await post(path, "prepare");
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toMatchObject({ error: "explicit_publish_intent_required" });
+    expect(request).not.toHaveBeenCalled();
+    await service.handleFeishuMessage({ ...message, content: "发布示例版本，测试通过后上线" });
+    expect((await post(path, "prepare")).status).toBe(200);
+    expect(JSON.parse(request.mock.calls[0]![1]!.body as string)).toMatchObject({
+      action: "prepare", ref, publishAfterPrepare: true, actorId: message.senderId, messageId: message.messageId,
+    });
+    expect((await post(path, "status")).status).toBe(200);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["上线吧", "准备发布", "发布这次修改", "上线了吗？", "取消这次发布", "退回上一个版本", "测好后上线"])("leaves unqualified project intent to the current agent: %s", async (content) => {
     const { service, request } = setup();
     const native = { ...message, content };

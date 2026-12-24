@@ -4,6 +4,8 @@
 
 Not published to npm. Source metadata still reports 0.1.0; record the Git commit as well. See [release availability](docs/release-status.md).
 
+- Fix spurious configuration revision conflicts when authenticated Feishu runs issue deployment commands or check release status. Management writes still require a matching revision.
+
 - Restyle Feishu approvals, access grants and group reply previews with scoped fields, inline actions and button-free outcomes. Keep private operation details out of receipts and soften the successful reply footer.
 
 - Add conversational handoffs, private case selection, scoped Feishu escalations, owner-only investigation and single-use private proposals with independent read and execute credentials. Add local experience summaries, draft generation, offline contract tests and package diffs.
