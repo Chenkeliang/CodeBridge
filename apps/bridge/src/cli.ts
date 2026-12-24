@@ -269,9 +269,9 @@ program
       finishCards:async(ids,status)=>bridge?.updateProposalCards(ids,status),
       members: async chat => await bridge?.listManagedChatMembers(chat) ?? [],
       read: async id => bridge?.readAlertUserMessage(id),
-      chooseCase:async(actor,heading,choices)=>{
+      chooseCase:async(actor,heading,choices,view)=>{
         if(!bridge)throw Error("Feishu unavailable");
-        return bridge.sendCaseChoices(actor,heading,choices);
+        return bridge.sendCaseChoices(actor,heading,choices,view);
       },
       notifyCase: async (actor,text,key)=>{
         if(!bridge)throw Error("Feishu unavailable");

@@ -354,7 +354,9 @@ it("routes a native group grant card and binds a private card to its delivery re
   const data = reply.mock.calls[0]![0].data;
   expect(data.msg_type).toBe("interactive");
   expect(data.content).not.toContain("/group-confirm");
-  const value = JSON.parse(data.content).elements[1].actions[0].value;
+  const rendered = JSON.parse(data.content);
+  expect(rendered.header.template).toBe("orange");
+  const value = rendered.elements.at(-1).actions[0].value;
   expect(Object.keys(value).sort()).toEqual(["decision", "kind", "proposalId", "token"]);
   const result = await f.rt.handleCardAction({ actor: owner, chatId: chat, messageId: "om_native_card", value });
   expect(result?.text).toContain("已更新");

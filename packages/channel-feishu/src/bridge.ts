@@ -1,3 +1,4 @@
+import { choiceCard, proposalCard, resultCard, type CardButtons, type DecisionView, type DecisionSummary } from "./decision-card.js";
 import { FeishuCli } from "./feishu-cli.js";
 import { canonicalSlashCommand, parseNativeSessionCommand } from "@codebridge/core/native-session-command";
 import type { FeishuAlertMessage, FeishuAlertPage, FeishuAlertReply, FeishuAlertReaction } from "./alert-types.js";
@@ -90,26 +91,6 @@ export interface FeishuMention {
   isBot?: boolean;
 }
 
-type CardButtons = { kind:"group_proposal";proposalId:string;token:string;canContinue?:boolean };
-function proposalCard(text:string,buttons?:CardButtons) {
-  if (buttons && !buttons.canContinue) {
-    // The plain text transport keeps its fallback. Interactive cards need only the controls.
-    text = text.replace(/\n确认人请在原话题回复 \/group-confirm ([a-f0-9]{24})（(\d+) 秒内有效）。$/u,
-      (line,id,seconds) => id===buttons.proposalId ? "\n请在 "+seconds+" 秒内核对并选择。" : line);
-    text = text.replace(/\n请核对以上完整操作。确认后在原群话题发送以下指令，有效期 (\d+) 秒。不要转发本条消息。\n\/group-confirm ([a-f0-9]{24}) [a-f0-9]{32}$/u,
-      (line,seconds,id) => id===buttons.proposalId ? "\n请核对操作并在 "+seconds+" 秒内选择。请勿转发。" : line);
-  }
-  const elements:unknown[]=[{tag:"div",text:{tag:"plain_text",content:text}}];
-  if (buttons) {
-    const { canContinue, ...value } = buttons;
-    const choices = canContinue ? ["确认执行", "取消", "继续排查"] : ["确认", "取消"];
-    elements.push({ tag:"action",actions:choices.map((content,i)=>({
-      tag:"button",text:{tag:"plain_text",content},type:i?"default":"primary",
-      value:{...value,decision:["confirm","cancel","continue"][i]}
-    })) });
-  }
-  return JSON.stringify({config:{wide_screen_mode:true,update_multi:true},elements});
-}
 export interface ProposalResult {
   requester?: string;
   text: string;
@@ -720,6 +701,7 @@ export class FeishuBridge {
         const buttons=this.options.proposalButtons?.(msg,reply);
         const sent = await this.sendGroupPost(msg.messageId, Boolean(alert || msg.threadId), key,
           buttons?proposalCard(reply,buttons):post.content,buttons?"interactive":"post");
+        if (buttons?.view) this.rememberDecision(sent.messageId, buttons.view);
         if (post.overflow) {
           await this.getCardKitWriter().deliverOverflow(key, msg.messageId, post.overflow, { replyInThread: Boolean(alert || msg.threadId) });
         }
@@ -1728,13 +1710,22 @@ export class FeishuBridge {
     if (this.disconnecting || this.channel !== approvalChannel) throw new Error("Feishu disconnected");
   }
 
+  private readonly decisionSummaries = new Map<string, DecisionSummary>();
+
+  private rememberDecision(id: string, view: DecisionView) {
+    if (!view.fields && !view.summary) return;
+    if (this.decisionSummaries.size >= 256)
+      this.decisionSummaries.delete(this.decisionSummaries.keys().next().value!);
+    this.decisionSummaries.set(id, { fields: view.fields, summary: view.summary });
+  }
+
   async updateProposalCards(ids: string[], text: string) {
     await Promise.all(ids.map(async id => {
       if (!this.channel || this.disconnecting) return;
       try {
         const response = await this.channel.rawClient.request<{ code: number }>({
           method: "PATCH", url: "open-apis/im/v1/messages/" + encodeURIComponent(id),
-          data: { content: proposalCard(text) }, timeout: 3000,
+          data: { content: resultCard(text, this.decisionSummaries.get(id)) }, timeout: 3000,
         });
         if (response.code === 0) return;
       } catch { /* The write may have reached Feishu. The final result is checked by readback. */ }
@@ -1758,8 +1749,17 @@ export class FeishuBridge {
         if (res.code !== 0 || msg?.msg_type !== "interactive") return false;
         const card = JSON.parse(msg.body?.content ?? "{}");
         const elements = card?.elements;
-        return Array.isArray(elements) && elements.length === 1 && elements[0]?.tag === "div"
-          && elements[0].text?.content === text && !elements[0].actions;
+        if (!Array.isArray(elements) || /"(?:actions|behaviors|action_id)"\s*:|"tag"\s*:\s*"(?:button|action|form)"/.test(JSON.stringify(card))) return false;
+        const expected = JSON.parse(resultCard(text, this.decisionSummaries.get(id)));
+        if (card.header && (card.header.template !== expected.header.template ||
+          card.header.title?.content !== expected.header.title.content)) return false;
+        return elements.length === expected.elements.length && elements.every((el, i) => {
+          const want = expected.elements[i];
+          return el?.tag === want.tag && el.text?.content === want.text?.content &&
+            el.fields?.length === want.fields?.length &&
+            (!want.fields || want.fields.every((f: { text: { content: string } }, j: number) =>
+              el.fields[j]?.text?.content === f.text.content));
+        });
       } catch { return false; }
     };
     const results = await Promise.all(ids.map(async id => {
@@ -1782,14 +1782,12 @@ export class FeishuBridge {
   }
 
   /** Native identities from this app only; no organization-wide search or role inference. */
-  async sendCaseChoices(actor:string,heading:string,choices:{label:string;value:{kind:"case_choice";token:string}}[]){
+  async sendCaseChoices(actor:string,heading:string,choices:{label:string;value:{kind:"case_choice";token:string}}[],view?:DecisionView){
     if(!this.channel||!/^ou_\w+$/.test(actor)||!choices.length||choices.length>5)throw Error("Invalid case choice");
-    const content=JSON.stringify({config:{wide_screen_mode:true,update_multi:true},elements:[
-      {tag:"div",text:{tag:"plain_text",content:heading}},
-      ...choices.map(({label,value})=>({tag:"action",actions:[{tag:"button",text:{tag:"plain_text",content:label},type:"default",value}]}))
-    ]});
+    const content = choiceCard(heading, choices, view);
     const res=await this.channel.rawClient.im.v1.message.create({params:{receive_id_type:"open_id"},data:{receive_id:actor,msg_type:"interactive",content,uuid:groupPostUuid(content)}});
     if(res.code!==0||!res.data?.message_id||!res.data.chat_id)throw Error("Choice delivery unverified");
+    if (view) this.rememberDecision(res.data.message_id, view);
     return {messageId:res.data.message_id,chatId:res.data.chat_id};
   }
 
@@ -1801,6 +1799,7 @@ export class FeishuBridge {
     });
     const created=Number(res.data?.create_time);
     if(res.code!==0||!res.data?.message_id||!Number.isFinite(created)||created<=0)throw Error("Private delivery unverified");
+    if (buttons.view) this.rememberDecision(res.data.message_id, buttons.view);
     return {messageId:res.data.message_id,displayedThrough:Math.floor(created/1000)*1000+999};
   }
 

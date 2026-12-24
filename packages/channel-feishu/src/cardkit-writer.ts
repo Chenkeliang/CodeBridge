@@ -67,6 +67,8 @@ export function runCardJson(parts: RunCardParts): RunCardJson {
   const answer = preview(fullAnswer, 18_000);
   const progress = preview(fullProgress, 6_000);
   const overflow = answer !== fullAnswer || progress !== fullProgress;
+  const status = preview(parts.status, 2_000).replace(/^本轮回复已结束 · 用时 [^\n<>]+/u,
+    line => "<font color='grey'>" + line + "</font>");
   return {
     ...(overflow ? { overflowText: [parts.answer, parts.progress].filter(Boolean).join("\n\n---\n\n") } : {}),
     schema: "2.0",
@@ -79,7 +81,7 @@ export function runCardJson(parts: RunCardParts): RunCardJson {
       ...(parts.recipientId ? [{ tag: "markdown" as const, element_id: "recipient", content: `<at id="${parts.recipientId}"></at>` }] : []),
       { tag: "markdown", element_id: "answer", content: answer || " " },
       { tag: "markdown", element_id: "progress", content: (progress + (overflow ? "\n\n正文较长，完成后以 Markdown 文件交付完整结果。" : "")) || " " },
-      { tag: "markdown", element_id: "status", content: preview(parts.status, 2_000) || " " },
+      { tag: "markdown", element_id: "status", content: status || " " },
     ] },
   };
 }

@@ -14,7 +14,7 @@ import {
   type TemporaryAgentGrant,
   type AppConfig,
 } from "@codebridge/core";
-import type { FeishuBridge, FeishuMessage } from "@codebridge/channel-feishu";
+import type { DecisionView, FeishuBridge, FeishuMessage } from "@codebridge/channel-feishu";
 import {
   CapabilityRuntime,
   groupSourceDigest,
@@ -33,7 +33,7 @@ import type { CatalogItem } from "./catalog.js";
 type Binding = (ReturnType<typeof groupBindings> extends Map<string, infer B> ? B : never) & {
   readOnly?: boolean;
 };
-export type ProposalButton = { canContinue?: boolean; proposalId: string; token: string; kind: "group_proposal" };
+export type ProposalButton = { canContinue?: boolean; proposalId: string; token: string; kind: "group_proposal"; view?: DecisionView };
 export type CardClick = { actor: string; messageId: string; chatId: string; value: unknown };
 type Input = Record<string, unknown>;
 type Outcome = {
@@ -67,7 +67,7 @@ type Pending = {
     facts: string[];
     handoff?: "owner_agent";
     summary?: string;
-    notice?: { chatId: string; messageId: string; label: string };
+    notice?: { chatId: string; messageId: string; label: string; group?: string; requester?: string };
     preview?: {
       messageId: string;
       expires: number;
@@ -144,6 +144,7 @@ type Context = {
     actor: string,
     heading: string,
     choices: ChoiceButton[],
+    view?: DecisionView,
   ) => Promise<{ messageId: string; chatId: string }>;
   notifyCase?: (actor: string, text: string, key: string) => Promise<{ messageId: string; chatId?: string }>;
   handoffToOwnerAgent?: FeishuBridge["startOwnerCaseHandoff"];
@@ -715,7 +716,12 @@ export class GroupPolicyRuntime {
       all[id]!.pendingCard = hash(token);
       return all;
     });
-    return { kind: "group_proposal", proposalId: id, token };
+    const permission = row.grant ?? row.patch;
+    const view: DecisionView = permission
+      ? { kind: "permission", deadline: row.expires, hint: "仅所有者可确认",
+          fields: [["环境", permission.environment], ["变更后写入", permission.writeEnabled ? "开启" : "关闭"]] }
+      : { kind: "approval", deadline: row.expires };
+    return { kind: "group_proposal", proposalId: id, token, view };
   }
 
   record(m: FeishuMessage, displayed: number | undefined, reply: string, messageId?: string) {
@@ -1183,9 +1189,16 @@ export class GroupPolicyRuntime {
       options[hash(token)] = action;
       return { label, value: { kind: "case_choice", token } };
     };
+    const deadline = Math.min(row.expires, Date.now() + 300000);
     const sent = await this.ctx.chooseCase(owner,
       "待确认回群 · " + notice.label + "\n\n将引用原消息并 @ 原提问人：\n" + gate.publicSummary,
-      [button("发送并结案", "send"), button("仅结案", "close"), button("取消", "cancel")]);
+      [button("发送并结案", "send"), button("仅结案", "close"), button("取消", "cancel")],
+      { kind: "reply", deadline, hint: "将引用原消息并 @ 提问人，选择仅结案不会发群消息",
+        ...(notice.group && notice.requester ? {
+          fields: [["目标群", notice.group], ["原提问人", notice.requester]] as const,
+          sections: [["原问题", info.summary || notice.label], ["回群正文", gate.publicSummary]] as const,
+        } : {}),
+        summary: gate.publicSummary });
     if (!sent.messageId || sent.chatId !== chat || !this.ctx.owner(owner) ||
         this.ctx.config().feishu.appId !== this.dir.grants.appId) throw Error("Private card unavailable");
     this.proposals.update((all) => {
@@ -1193,8 +1206,7 @@ export class GroupPolicyRuntime {
       const e = live.escalation;
       if (live.state !== "pending" || live.feedback || live.expires <= Date.now() || e?.owner !== owner ||
           e.preview?.messageId !== info.preview?.messageId) throw Error("Case changed");
-      e.preview = { messageId: sent.messageId, text: gate.publicSummary, options,
-        expires: Math.min(live.expires, Date.now() + 300000) };
+      e.preview = { messageId: sent.messageId, text: gate.publicSummary, options, expires: deadline };
       return all;
     });
     this.dir!.catalog.audit("case_reply_preview", row.chat, { id, actor: owner });
@@ -1299,18 +1311,23 @@ export class GroupPolicyRuntime {
     }
     const group = await this.ctx.chatName?.(row.chat);
     if (!group || !this.ctx.chooseCase || !this.ctx.owner(row.actor)) return "无法核实群名或发送确认卡，未授权。";
+    const groupName = group.replace(/[\r\n<>]/g, " ");
+    const until = new Date(request).toLocaleString("zh-CN", { hour12: false, timeZoneName: "short" });
+    const warning = "本机登录态和工具凭据仍属于你，使用人可能通过 Agent 访问你的数据。只授权给可信成员。";
+    const limits = "不可转授权、管理群权限、审批或发布。仅群内使用，不开放私聊。可随时撤销。";
     const heading = [
       "临时使用个人 Agent · 仅限本群",
       "使用人：" + name + "（" + user + "）",
-      "群：" + group.replace(/[\r\n<>]/g, " ") + "（" + row.chat + "）",
-      "截止：" + new Date(request).toLocaleString("zh-CN", { hour12: false, timeZoneName: "short" }),
-      "本机登录态和工具凭据仍属于你，使用人可能通过 Agent 访问你的数据。只授权给可信成员。",
-      "不可转授权、管理群权限、审批或发布。仅群内使用，不开放私聊。可随时撤销。",
+      "群：" + groupName + "（" + row.chat + "）",
+      "截止：" + until, warning, limits,
     ].join("\n");
     const card = await this.ctx.chooseCase(row.actor, heading, [
       { label: "确认临时授权", value: { kind: "case_choice", token: allow } },
       { label: "取消", value: { kind: "case_choice", token: deny } },
-    ]);
+    ], { kind: "temporary", deadline: Math.min(row.expires, request), hint: "仅本人可确认",
+      fields: [["使用人", name], ["授权范围", groupName]],
+      sections: [["授权截止", until], ["将使用你的本机登录态", warning + "\n" + limits],
+        ["核对身份", "成员 " + user + "\n群 " + row.chat]] });
     if (!card.messageId || !/^oc_\w+$/.test(card.chatId) || card.chatId === row.chat) return "未核实私聊送达，未授权。";
     this.proposals.update(rows => {
       if (rows[id]?.state === "pending") rows[id]!.temporary!.card = card;
@@ -1933,6 +1950,12 @@ export class GroupPolicyRuntime {
       proposalId,
       token,
       canContinue: true,
+      view: { kind: "approval", deadline: pending.expires, hint: "仅本单有效，继续排查将作废此方案",
+        fields: [["操作环境", p.environment], ["预计影响", String(preview.expectedCount)]],
+        summary: tool.manifest.displayName,
+        sections: [["审批内容", tool.manifest.displayName + "\n目标 " + preview.targetRef],
+          ["完整参数", JSON.stringify(input)], ["操作内容", String(result.privatePreview)],
+          ["回查方案", String(result.verifyPlan)], ["回退方案", String(result.rollbackPlan)]] },
     });
     if (!sent.messageId || !Number.isFinite(sent.displayedThrough) || sent.displayedThrough <= 0)
       return "无法核实私聊卡片送达。";
@@ -2001,7 +2024,8 @@ export class GroupPolicyRuntime {
       propose_fix: "请选择要拟定方案的事项，选择不会执行修改",
       scaffold_draft: "确认在本机生成草稿？不会自动上架或授权。",
     }[intent];
-    const sent = await this.ctx.chooseCase(request.actor, heading, choices);
+    const sent = await this.ctx.chooseCase(request.actor, heading, choices,
+      { kind: "choice", deadline: request.expires, hint: "仅本人可选" });
     if (!sent?.messageId || !sent.chatId || !this.ctx.owner(request.actor))
       return "无法确认选择卡送达，请稍后再试。";
     const key = hash([sent.messageId, request.actor]).slice(0, 24);
@@ -2222,10 +2246,14 @@ export class GroupPolicyRuntime {
     this.dir!.catalog.audit("takeover_requested", r.chat, { id, actor: r.actor });
     let sent;
     let label = "";
+    let group: string | undefined;
+    let requester: string | undefined;
     try {
       const name = await this.ctx.chatName?.(row.chat);
       const clean = (value: string) => value.replace(/[\r\n<>]/g, " ").slice(0, 60);
-      label = clean(name || "原群") + " · " + clean(details.requester || "原提问人") + "\n问题摘要：" + details.summary;
+      group = clean(name || "原群");
+      requester = clean(details.requester || "原提问人");
+      label = group + " · " + requester + "\n问题摘要：" + details.summary;
       sent = await this.notifyCase(
         id,
         r.actor,
@@ -2257,7 +2285,7 @@ export class GroupPolicyRuntime {
         if (!sent?.chatId || !sent.messageId || live?.escalation?.handoff !== "owner_agent" ||
             live.escalation.takeover?.source !== r.source || (await this.checkCase(live, r.actor)) !== untrusted)
           throw Error("Unverified case handoff");
-        const notice = { chatId: sent.chatId, messageId: sent.messageId, label };
+        const notice = { chatId: sent.chatId, messageId: sent.messageId, label, group, requester };
         this.proposals.update((all) => {
           const current = all[id]!;
           if (current.state !== "pending" || current.escalation?.owner !== r.actor) throw Error("Case changed");
@@ -2600,6 +2628,9 @@ export class GroupPolicyRuntime {
                   kind: "group_proposal",
                   proposalId: this.id(m),
                   token,
+                  view: { kind: "approval", deadline: request.expires, hint: "仅指定确认人可操作，请勿转发",
+                    fields: [["操作环境", p.environment], ["操作", this.packages(p).get(b.id)?.manifest.displayName ?? b.id]],
+                    sections: [["完整操作", result.privatePreview]] },
                 });
                 (request.cards ??= {})[sent.messageId] = {
                   actor: who,

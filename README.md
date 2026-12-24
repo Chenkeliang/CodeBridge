@@ -17,6 +17,8 @@ Control local **Cursor**, **Claude Code**, **Codex**, and optionally **Pi** from
 
 [Feishu group policies](docs/zh-CN/feishu-collaboration.md) (source only) support scoped HTTPS tools and pinned local executables, approval previews and verified results without a separate MCP server.
 
+Feishu decision cards group the scope, proposed action and deadline together. Blue headers indicate a decision, orange highlights access changes, and the result replaces the buttons after processing.
+
 Owners can grant a trusted member [temporary access to the personal agent in one group](docs/zh-CN/feishu-collaboration.md#群内临时使用个人-agent). Grants require private confirmation, default to ten hours and can be revoked early. The agent still runs under the owner's local account.
 
 [Owner investigations](docs/zh-CN/feishu-collaboration.md#专项接管) default to the owner's personal Feishu DM agent with its existing tool permissions after the owner takes over. The owner can preview a reply in the DM and choose to send it to the original group or close the case silently. A matching approved HTTPS package keeps the case on the scoped path with read-only checks and private approval cards for one-time actions. Local drafts require separate review.

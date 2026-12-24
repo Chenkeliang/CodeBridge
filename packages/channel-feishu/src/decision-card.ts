@@ -1,0 +1,123 @@
+// Only trusted presentation fields belong in the receipt. Never cache a private
+// preview, a confirmation code or the action values alongside it.
+type Pair = readonly [label: string, value: string];
+export type DecisionView = {
+  kind: "approval" | "permission" | "temporary" | "reply" | "choice";
+  fields?: readonly [Pair, Pair];
+  sections?: readonly Pair[];
+  deadline?: number;
+  hint?: string;
+  summary?: string;
+};
+export type DecisionSummary = Pick<DecisionView, "fields" | "summary">;
+export type CardButtons = {
+  kind: "group_proposal";
+  proposalId: string;
+  token: string;
+  canContinue?: boolean;
+  view?: DecisionView;
+};
+type Button = { label: string; value: object; type?: "primary" | "default" | "danger" };
+const plain = (content: string) => ({ tag: "plain_text", content });
+const block = (text: string) => ({ tag: "div", text: plain(text) });
+const divider = { tag: "hr" };
+const titles = {
+  approval: ["blue", "待审批 · 确认操作"],
+  permission: ["orange", "待确认 · 调整群权限"],
+  temporary: ["orange", "待授权 · 临时使用个人 Agent"],
+  reply: ["blue", "待确认 · 回复原群"],
+  choice: ["blue", "请选择事项"],
+} as const;
+
+function card(template: string, title: string, elements: object[]) {
+  return JSON.stringify({
+    config: { wide_screen_mode: true, update_multi: true },
+    header: { template, title: plain(title) },
+    elements,
+  });
+}
+
+function fields(pairs: readonly [Pair, Pair]) {
+  return { tag: "div", fields: pairs.map(([label, value]) => ({
+    is_short: true, text: plain(label + "\n" + value),
+  })) };
+}
+
+function actions(buttons: Button[]) {
+  return { tag: "action", actions: buttons.map(({ label, type, value }) => ({
+    tag: "button", type: type ?? "default", text: plain(label), value,
+  })) };
+}
+
+function decision(text: string, view: DecisionView, buttons: Button[]) {
+  const [color, title] = titles[view.kind];
+  const elements: object[] = [];
+  if (view.fields) elements.push(fields(view.fields), divider);
+  if (view.sections?.length) {
+    for (const [label, content] of view.sections) {
+      // Only application-owned labels are markdown. Treat even an approved
+      // tool's payload as literal text, including any <at> or link markup.
+      elements.push({ tag: "div", text: { tag: "lark_md", content: "**" + label + "**" } });
+      if (["回群正文", "将使用你的本机登录态", "操作内容", "完整操作"].includes(label)) {
+        elements.push({ tag: "column_set", flex_mode: "stretch", background_style: "grey",
+          columns: [{ tag: "column", width: "weighted", weight: 1, elements: [block(content)] }] });
+      } else elements.push(block(content));
+    }
+  } else elements.push(block(text));
+  const deadline = view.deadline ? new Date(view.deadline).toLocaleTimeString("zh-CN", {
+    hour12: false, timeZoneName: "short",
+  }) + " 前有效" : undefined;
+  const note = [view.hint, deadline].filter(Boolean).join(" · ");
+  if (note) elements.push({ tag: "note", elements: [plain(note)] });
+  if (view.kind === "choice") {
+    for (const button of buttons) elements.push(actions([button]));
+  } else elements.push(actions(buttons));
+  return card(color, view.kind === "approval" && view.summary ? "待审批 · " + view.summary : title, elements);
+}
+
+export function proposalCard(text: string, buttons: CardButtons) {
+  const { kind, proposalId, token, canContinue, view } = buttons;
+  if (!canContinue) {
+    text = text.replace(/\n确认人请在原话题回复 \/group-confirm ([a-f0-9]{24})（(\d+) 秒内有效）。$/u,
+      (line, id, seconds) => id === proposalId ? (view?.deadline ? "" : "\n请在 " + seconds + " 秒内核对并选择。") : line);
+    text = text.replace(/\n请核对以上完整操作。确认后在原群话题发送以下指令，有效期 (\d+) 秒。不要转发本条消息。\n\/group-confirm ([a-f0-9]{24}) [a-f0-9]{32}$/u,
+      (line, seconds, id) => id === proposalId ? (view?.deadline ? "" : "\n请核对操作并在 " + seconds + " 秒内选择。请勿转发。") : line);
+  }
+  const value = { kind, proposalId, token };
+  const choices: Button[] = [
+    { label: view?.kind === "permission" ? "确认变更" : "确认执行", type: "primary", value: { ...value, decision: "confirm" } },
+  ];
+  if (canContinue) choices.push({ label: "继续排查", value: { ...value, decision: "continue" } });
+  choices.push({ label: "取消", type: "danger", value: { ...value, decision: "cancel" } });
+  return decision(text, view ?? { kind: "approval" }, choices);
+}
+
+export function choiceCard(heading: string, choices: Button[], view: DecisionView = { kind: "choice" }) {
+  return decision(heading, view, choices.map((item, i) => ({
+    ...item, type: view.kind === "choice" ? "default" : i === 0 ? "primary" : i === choices.length - 1 ? "danger" : "default",
+  })));
+}
+
+function resultHeading(text: string): [string, string] {
+  if (text === "已确认，执行中") return ["blue", "执行中"];
+  if (text === "已反馈至原群并结案。") return ["green", "已反馈 · 工单已结案"];
+  if (text === "已更新本群授权。") return ["green", "群权限已更新"];
+  if (/^已授权 .+ 在原群使用个人 Agent，截止 /.test(text)) return ["green", "临时授权已生效"];
+  if (/^(回查通过。|专项操作已完成，回查通过。)/.test(text)) return ["green", "已执行 · 回查通过"];
+  if (/^已取消/.test(text)) return ["grey", "已取消"];
+  if (/^已结案，未向群内发送/.test(text)) return ["grey", "仅结案 · 未发送"];
+  if (/^(执行结果不明|写入已提交|未能核实|工单已失效，发送结果未确认)/.test(text)) return ["orange", "需要核实"];
+  if (/^(操作未提交|专项操作未提交|执行或回查工具未通过)/.test(text)) return ["red", "操作未提交"];
+  if (/已失效|已过期|已有新版/.test(text)) return ["grey", "已失效"];
+  return ["grey", "处理结果"];
+}
+
+export function resultCard(text: string, summary?: DecisionSummary) {
+  const [color, title] = resultHeading(text);
+  const elements: object[] = [];
+  if (summary?.fields) elements.push(fields(summary.fields));
+  if (summary?.summary) elements.push(block(summary.summary));
+  if (elements.length) elements.push(divider);
+  elements.push(block(text));
+  return card(color, title, elements);
+}

@@ -175,3 +175,52 @@ it("serializes concurrent private outcomes into one public receipt", async () =>
   expect(JSON.stringify(f.reply.mock.calls)).toContain(f.text);
   expect(JSON.stringify(f.reply.mock.calls)).not.toContain("om_card");
 });
+
+it("verifies the new receipt with retained scope and no private payload, even after a late stale update", async () => {
+  const f = await fixture();
+  const create = vi.fn(async (_req: unknown) => ({code:0,data:{message_id:"om_card",create_time:"3000"}}));
+  const channel = (f.bridge as unknown as { channel: { rawClient: { im: { v1: { message: { create: typeof create } } } } } }).channel;
+  channel.rawClient.im.v1.message.create = create;
+  await f.bridge.sendProposalCard("ou_example", "private-only", {
+    kind:"group_proposal",proposalId:"a".repeat(24),token:"one-time",
+    view:{ kind:"approval",fields:[["环境","测试环境"],["影响范围","1 条"]], sections:[["操作内容","private-only"]] },
+  });
+  let n = 0;
+  f.get.mockImplementation(async () => {
+    const result = f.received(f.text);
+    const request = f.patch.mock.calls.at(-1)![0] as {data:{content:string}};
+    const card = JSON.parse(request.data.content);
+    if (++n === 2) card.elements[0].fields[0].text.content = "过期的字段";
+    result.data.items[0]!.body.content = JSON.stringify(card);
+    return result;
+  });
+  f.click();
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(f.patch).toHaveBeenCalledTimes(2);
+  expect(f.reply).not.toHaveBeenCalled();
+  const updates = JSON.stringify(f.patch.mock.calls);
+  expect(updates).toContain("测试环境");
+  expect(updates).not.toMatch(/private-only|button|one-time/);
+  expect(f.handleCard).toHaveBeenCalledOnce();
+});
+
+it("uses a single reply action row and keeps the approved public message on the final card", async () => {
+  const f = await fixture();
+  const create = vi.fn(async (_req: unknown) => ({code:0,data:{message_id:"om_preview",chat_id:"oc_private"}}));
+  const channel = (f.bridge as unknown as { channel: { rawClient: { im: { v1: { message: { create: typeof create } } } } } }).channel;
+  channel.rawClient.im.v1.message.create = create;
+  const choices = ["发送并结案","仅结案","取消"].map((label,i) => ({
+    label,value:{kind:"case_choice" as const,token:"opaque-"+i},
+  }));
+  await f.bridge.sendCaseChoices("ou_example", "fallback", choices, {
+    kind:"reply", fields:[["目标群","示例群"],["原提问人","示例成员"]],
+    summary:"请重新尝试。",sections:[["回群正文","请重新尝试。"]],
+  });
+  const content = JSON.parse((create.mock.calls[0]![0] as {data:{content:string}}).data.content);
+  expect(content.elements.at(-1).actions.map((v:{value:unknown})=>v.value)).toEqual(choices.map(c=>c.value));
+  await f.bridge.updateProposalCards(["om_preview"], "已反馈至原群并结案。");
+  const done = JSON.parse((f.patch.mock.calls[0]![0] as {data:{content:string}}).data.content);
+  expect(done.header.template).toBe("green");
+  expect(JSON.stringify(done)).toContain("请重新尝试。");
+  expect(JSON.stringify(done)).not.toMatch(/opaque|button|actions/);
+});
