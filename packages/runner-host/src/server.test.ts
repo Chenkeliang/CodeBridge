@@ -859,6 +859,24 @@ describe("RunnerHost session lifecycle", () => {
     host.shutdown();
   });
 
+  it("keeps management credentials and deployment tools out of delegated runs", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "delegated-run-"));
+    tmpDirs.push(dataDir);
+    const host = new RunnerHost({ token:"private-runner-token", config:defaultConfig(), dataDir });
+    const execute = vi.spyOn(host as unknown as {
+      executeAcpRun(runId:string, ctx:RunContext, lost?:unknown, delegated?:boolean):AsyncGenerator<AgentEvent>;
+    }, "executeAcpRun").mockImplementation(async function* () { yield {type:"done",exitCode:0}; });
+    try {
+      await collect(host.executeRun({ ...request(dataDir), delegated:true, mode:"bypassPermissions" }));
+      const args = execute.mock.calls[0]!;
+      expect(args[3]).toBe(true);
+      expect(args[1].mcpServers).toEqual([]);
+      expect(args[1].mode).toBeUndefined();
+      expect(args[1].extraEnv).toMatchObject({ FCB_TOKEN:"", RUNNER_TOKEN:"", FCB_API:"" });
+      expect(JSON.stringify(args[1])).not.toContain("private-runner-token");
+    } finally { host.shutdown(); }
+  });
+
   it("refuses to resume a session already running in this Runner", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fcb-runner-"));
     tmpDirs.push(dataDir);

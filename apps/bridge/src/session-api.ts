@@ -362,9 +362,14 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
             : "unknown",
         }
       : undefined;
+    const temporary = (body.reply_context as { temporary?: { grantId?: unknown } } | undefined)?.temporary;
+    if (temporary !== undefined && (actorRef?.channel !== "feishu" || !temporary ||
+        typeof temporary.grantId !== "string" || !/^[a-f0-9]{24}$/.test(temporary.grantId)))
+      return c.json({ error: "invalid_temporary_grant" }, 403);
     const slot: ChannelSlot = {
       channel,
-      conversationId,
+      // A grant gets its own session. The delivery still targets the original group topic.
+      conversationId: temporary ? conversationId + "|temporary:" + temporary.grantId : conversationId,
       agentId: agent.agentId,
       workspaceKey: canonicalWorkspaceKey(cwd ?? options.defaultCwd ?? "").key,
       generation,
@@ -378,7 +383,7 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
       title: asNullableString(body.title),
     });
     if (options.coordinator && typeof options.catalog.listChannelBindings === "function") {
-      for (const binding of options.catalog.listChannelBindings(channel, conversationId)) {
+      for (const binding of options.catalog.listChannelBindings(channel, slot.conversationId)) {
         if (binding.sessionId === session.id) continue;
         options.coordinator.pauseQueue({
           sessionId: binding.sessionId,

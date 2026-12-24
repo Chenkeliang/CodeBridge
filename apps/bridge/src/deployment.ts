@@ -161,7 +161,9 @@ export function mountDeploymentRoutes(app: Hono, service: DeploymentService, sto
     const turn = run?.turnId ? store.getTurn(run.turnId) : undefined;
     const delivery = turn ? store.listDeliveries("feishu").find((item) => item.turnId === turn.turnId && item.runId === run?.id) : undefined;
     const actor = turn?.message.actorRef;
-    if (!run || run.status !== "running" || !delivery || actor?.channel !== "feishu" || !service.isOwner(actor.id)) {
+    if (!run || run.status !== "running" || !delivery || actor?.channel !== "feishu" ||
+        (turn?.message.replyContext?.deliveryMode === "group_post" && turn.message.replyContext.temporary) ||
+        !service.isOwner(actor.id)) {
       return c.json({ error: "owner_feishu_run_required" }, 403);
     }
     const native = service.nativeContext(delivery.replyToMessageId);

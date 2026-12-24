@@ -1079,10 +1079,10 @@ export class RunnerHost {
         backendConfig: profile,
         model: request.model,
         effort: request.effort,
-        mode: request.mode,
-        claudePermissionMode: request.claudePermissionMode,
-        acpConfig: request.acpConfig,
-        mcpServers: [createDeploymentMcpServerConfig(
+        mode: request.delegated ? undefined : request.mode,
+        claudePermissionMode: request.delegated ? undefined : request.claudePermissionMode,
+        acpConfig: request.delegated ? undefined : request.acpConfig,
+        mcpServers: request.delegated ? [] : [createDeploymentMcpServerConfig(
           this.deploymentMcpServerPath,
           {
             api: `http://127.0.0.1:${this.options.config.bridge?.apiPort ?? 19790}`,
@@ -1090,13 +1090,16 @@ export class RunnerHost {
             runId: request.runId,
           },
         )],
-        extraEnv: await this.buildAgentEnv(request),
+        extraEnv: request.delegated
+          ? { FCB_API: "", FCB_TOKEN: "", FCB_RUN_ID: "", FCB_CHAT_ID: "", FCB_TOPIC_ID: "",
+              RUNNER_TOKEN: "", FEISHU_APP_SECRET: "", TELEGRAM_BOT_TOKEN: "" }
+          : await this.buildAgentEnv(request),
       };
       if (lifecycle.cancelRequested) return;
       if (profile.type === "pi-sdk") {
         yield* this.executePiRun(request.runId, ctx);
       } else {
-        yield* this.executeAcpRun(request.runId, ctx, sessionLease?.lost);
+        yield* this.executeAcpRun(request.runId, ctx, sessionLease?.lost, request.delegated);
       }
     } finally {
       if (localAttachments.length > 0) {
@@ -1110,6 +1113,7 @@ export class RunnerHost {
     runId: string,
     ctx: RunContext,
     sessionLockLost?: Promise<Error>,
+    delegated = false,
   ): AsyncGenerator<AgentEvent> {
     const handleRef: Parameters<typeof runAcpSession>[2] = {};
     const activeRun: ActiveRun = {
@@ -1144,7 +1148,7 @@ export class RunnerHost {
       if (queue.length === 0) this.pendingPermissions.delete(runId);
     };
     const requestDecision =
-      this.acpPermissionPolicy === "prompt_feishu"
+      !delegated && this.acpPermissionPolicy === "prompt_feishu"
         ? (info: { title: string }) =>
             new Promise<boolean>((resolve) => {
               const requestId = crypto.randomUUID();
@@ -1182,10 +1186,10 @@ export class RunnerHost {
       for await (const event of runAcpSession(
         ctx,
         {
-          permissionPolicy: this.acpPermissionPolicy,
+          permissionPolicy: delegated ? "prompt_deny" : this.acpPermissionPolicy,
           isAborted: () => activeRun.aborted,
           ...this.acpRunOptions,
-          sessionPool: this.sessionPool,
+          sessionPool: delegated ? undefined : this.sessionPool,
           requestDecision,
           pollOutOfBandEvents: () => oobEvents.splice(0),
         },

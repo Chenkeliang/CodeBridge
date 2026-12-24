@@ -17,6 +17,7 @@ import {
   type ChannelSessionIngress,
   type ChannelSlot,
   type RunAttachment,
+  type TemporaryAgentGrant,
   type ManagedChat,
   type ManagedAlertSource,
   type ManagedAlertSourcePage,
@@ -125,6 +126,7 @@ export interface FeishuBridgeOptions {
   handleCard?:(event:{actor:string;messageId:string;chatId:string;value:unknown})=>Promise<ProposalResult | undefined>;
   /** The host supplies the trusted owner binding, independent of the chat administrator list. */
   isHostOwner?: (senderId: string) => boolean;
+  temporaryAgent?: (message: FeishuMessage) => TemporaryAgentGrant | undefined;
   onDeparture?: (chat: string, users: string[]) => void;
   groupCommand?: (msg: FeishuMessage) => boolean;
   routeOwner?: (msg:FeishuMessage,topic:string)=>Promise<boolean>;
@@ -674,6 +676,25 @@ export class FeishuBridge {
         topicActive: alert || Boolean(msg.threadId && (prior || this.botParticipatedTopics.has(msg.threadId))),
       })) return;
       if (this.options.isMaintenance?.()) return this.sendMarkdown(msg.chatId, "正在维护，请稍后重试。", msg.messageId);
+      // Keep delegated turns out of every owner, session-control and alert command path.
+      if (!isDm && !hostOwner && !direct && !alert && this.sessionIngress && msg.senderKind === "user" &&
+          !msg.content.trim().startsWith("/") && topicId) {
+        const grant = this.options.temporaryAgent?.(msg);
+        if (grant && grant.appId === this.config.feishu.appId && grant.expiresAt > Date.now() &&
+            this.options.isHostOwner?.(grant.grantedBy)) {
+          const senderName = grant.senderName;
+          const prompt = [
+            "本轮为所有者临时授权的群内使用人。使用人不代表所有者，不可转授权、审批、管理权限或部署发布。",
+            "本机登录态属于所有者。禁止读取无关私人文件或修改本机配置。生产写入或对外发送前须展示方案、影响和回退办法，等待有权人员确认。仅在原群回复必要的脱敏结果。",
+            JSON.stringify({ senderId: msg.senderId, senderName, grantedBy: grant.grantedBy }),
+            FEISHU_POST_OUTPUT_STYLE_GUIDANCE,
+            msg.content,
+          ].join("\n\n");
+          if (msg.threadId) this.botParticipatedTopics.add(msg.threadId);
+          await this.submitAndStream({ ...msg, senderName }, prompt, topicId, false, false, grant);
+          return;
+        }
+      }
       // Acknowledging a case is distinct from authorizing a business operation.
       if (alert && msg.senderKind === "user" && msg.rawContentType === "text"
         && /^(?:无需处理|不用处理|不需要处理|不用再处理|不用处理了|这条无需处理|这个无需处理|这条不用处理|这几条无需处理)[。！!]*$/u.test(msg.content.trim())) {
@@ -1319,6 +1340,7 @@ export class FeishuBridge {
     topicId: string | undefined,
     referenceOnly = false,
     alert = false,
+    temporary?: TemporaryAgentGrant,
   ): Promise<void> {
     if (this.options.isMaintenance?.()) {
       await this.sendMarkdown(msg.chatId, "正在安全发布，当前任务会先完成；新任务暂不接收，请发布完成后重发。可以发送“发布状态”或“取消这次发布”。", msg.messageId);
@@ -1329,16 +1351,17 @@ export class FeishuBridge {
       return;
     }
     const isGroupReply = msg.chatType === "group" && Boolean(msg.threadId || msg.rootId || msg.replyToMessageId);
-    await this.rotateStaleSession(msg.chatId, topicId, msg.messageId, isGroupReply);
+    if (!temporary) await this.rotateStaleSession(msg.chatId, topicId, msg.messageId, isGroupReply);
     const isAlert = alert || this.options.isAlertMessage?.(msg.chatId, msg.messageId);
     const threadId = msg.threadId ?? (isAlert ? topicId : undefined);
     const replyContext: ChannelReplyContext | undefined = msg.chatType === "group"
       ? { deliveryMode: "group_post", ...(threadId ? { threadId } : {}),
+          ...(temporary ? { temporary } : {}),
           ...(isAlert ? { alert: true as const } : {}),
           ...(!isAlert && !referenceOnly && msg.senderKind === "user" ? { senderId: msg.senderId } : {}) }
       : undefined;
     const binding = this.orchestrator.router.getBinding(msg.chatId, topicId);
-    const showThinking = binding.showThinking ?? FEISHU_DEFAULT_SHOW_THINKING;
+    const showThinking = temporary ? false : binding.showThinking ?? FEISHU_DEFAULT_SHOW_THINKING;
     const slot = this.orchestrator.router.buildSlot(msg.chatId, topicId);
     const receipt = await this.sessionIngress.submit({
       channel: "feishu",
@@ -1349,7 +1372,7 @@ export class FeishuBridge {
       message: prompt,
       model: binding.model,
       effort: binding.effort,
-      permissionMode: binding.mode,
+      permissionMode: temporary ? undefined : binding.mode,
       attachments: msg.attachments,
       idempotencyKey: msg.messageId,
       replyToMessageId: msg.messageId,
@@ -1936,7 +1959,7 @@ export class FeishuBridge {
         const notice = context.alert && noticeCurrent ? pending : undefined;
         const appendix = context.alert && closureCurrent ? closure : undefined;
         const noticeText = hasResult && notice?.recipients.length && !notice.feedbackKey ? undefined : notice?.text;
-        const result = groupPostReply(text, ref => context.alert ? undefined
+        const result = groupPostReply(text, ref => context.alert || context.temporary ? undefined
           : this.mentionRegistry.resolve({ chatId: chatId!, topicId: topic || undefined }, ref),
         { requester: context.senderId, recipients: notice?.recipients, notice: noticeText, appendix: appendix?.text });
         const sent = await this.sendGroupPost(delivery.replyToMessageId, Boolean(context.threadId), key, result.content);

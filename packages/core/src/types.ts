@@ -23,6 +23,8 @@ export interface RunAttachment {
 
 export interface RunRequest {
   runId: string;
+  /** Never supply the host control plane to a delegated Feishu run. */
+  delegated?: true;
   sessionKey: SessionKey;
   prompt: string;
   attachments?: RunAttachment[];
@@ -176,10 +178,18 @@ export interface ChannelRuntimeApproval {
 }
 
 /** A thread-only reply has a destination but does not mention or authorize a sender. */
+export interface TemporaryAgentGrant {
+  grantId: string;
+  appId: string;
+  grantedBy: string;
+  expiresAt: number;
+  senderName: string;
+}
+
 export type ChannelReplyContext =
   | { deliveryMode?: "card_stream"; senderId: string; threadId?: string }
   | { deliveryMode?: "card_stream"; senderId?: never; threadId: string }
-  | { deliveryMode: "group_post"; senderId?: string; threadId?: string; alert?: true };
+  | { deliveryMode: "group_post"; senderId?: string; threadId?: string; alert?: true; temporary?: TemporaryAgentGrant };
 
 export interface ChannelSessionMessage {
   channel: string;

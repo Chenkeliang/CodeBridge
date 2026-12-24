@@ -136,6 +136,7 @@ program
     const createFeishu = (current: typeof config) => new FeishuBridge({
       config: current, dataDir,
       isHostOwner,
+      temporaryAgent: m => groups.temporaryAgent(m),
       groupCommand: m => groups.groupCommand(m),
       routeOwner: (m,topic)=>groups.routeOwner(m,topic),
       proposalButtons: (m,reply)=>groups.buttons(m,reply),
@@ -324,6 +325,7 @@ program
     // runExecutor 在下面才构造，这里先用闭包延迟引用，供恢复扫描判断
     // 「这个过期租约是不是我自己仍在执行的 Run」。
     let runExecutor: RunExecutor;
+    const delegatedRuns = new Map<string, { chat: string; actor: string; grantId: string }>();
     const sessionRecovery = new SessionRecoveryService(
       workItemStore,
       sessionCoordinator,
@@ -359,13 +361,22 @@ program
         }
       },
       resolveRequest: async (workItem, run) => {
-        const actor = run.turnId ? workItemStore.getTurn(run.turnId)?.message.actorRef : undefined;
+        const turn = run.turnId ? workItemStore.getTurn(run.turnId)?.message : undefined;
+        const actor = turn?.actorRef;
+        const temporary = turn?.replyContext?.deliveryMode === "group_post" ? turn.replyContext.temporary : undefined;
         const delivery = run.turnId
           ? workItemStore.listDeliveries("feishu").find(row => row.runId === run.id && row.turnId === run.turnId) : undefined;
         if (delivery && actor?.channel !== "feishu" || actor?.channel === "feishu" && !delivery) {
           throw new Error("缺少可信飞书来源，未启动宿主任务。");
         }
-        if (actor?.channel === "feishu" && !isHostOwner(actor.id)) {
+        if (temporary) {
+          const [chat, topic, extra] = delivery?.conversationId.split("|") ?? [];
+          if (!delivery || !chat || !topic || extra !== undefined || actor?.channel !== "feishu" ||
+              turn?.replyContext?.senderId !== actor.id || isHostOwner(actor.id) ||
+              !await groups.authorizeTemporaryRun(chat, actor.id, temporary, delivery.replyToMessageId, run.id))
+            throw Error("本群临时授权已失效或无法核实使用人，未执行。");
+          delegatedRuns.set(run.id, { chat, actor: actor.id, grantId: temporary.grantId });
+        } else if (actor?.channel === "feishu" && !isHostOwner(actor.id)) {
           const [chat, root] = delivery?.conversationId.split("|") ?? [];
           const monitor = store.get().feishu.alertMonitor;
           const automatic = chat && root && delivery?.replyToMessageId === root && monitor?.enabled !== false
@@ -398,11 +409,12 @@ program
             : resolveDefaultAgentId(config);
         const basePrompt =
           typeof latestMessage === "string" ? latestMessage : workItem.title;
-        const deploymentGuidance = deployment.guidanceForRun(run.id, workItemStore);
+        const deploymentGuidance = temporary ? "" : deployment.guidanceForRun(run.id, workItemStore);
         const guidedPrompt = deploymentGuidance ? `${basePrompt}\n\n${deploymentGuidance}` : basePrompt;
         const prompt = guidedPrompt;
         const request = {
           runId: run.id,
+          ...(temporary ? { delegated: true as const } : {}),
           sessionKey: {
             chatId: workItem.conversationId,
             backendId,
@@ -416,6 +428,7 @@ program
           resumeSessionId: run.providerSessionId ?? undefined,
           additionalDirectories: linkedSession?.additionalDirectories,
         };
+        if (temporary) return { ...request, prompt: turn!.text, additionalDirectories: undefined };
         const prepared = tasks ? await tasks.prepareRunRequest(run, request) : request;
         return prepared === request ? request : { ...prepared, prompt: deploymentGuidance ? `${prepared.prompt}\n\n${deploymentGuidance}` : prepared.prompt };
       },
@@ -457,6 +470,11 @@ program
     const cancellationInterval = setInterval(() => {
       try {
         sessionRecovery.scanCancellationDeadlines();
+        for (const [id, active] of delegatedRuns) {
+          const run = workItemStore.getRun(id);
+          if (!run || !["running","waiting","queued"].includes(run.status)) delegatedRuns.delete(id);
+          else if (!groups.currentTemporary(active.chat, active.actor, active.grantId)) runExecutor.cancelRun(id);
+        }
       } catch (error) {
         console.error(
           "Session cancellation scan failed:",

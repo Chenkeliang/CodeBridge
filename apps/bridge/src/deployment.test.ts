@@ -98,6 +98,24 @@ describe("deployment ingress", () => {
     expect(response.status).toBe(200); expect(await response.json()).toMatchObject({ ok: true, feishuConnected: false });
     expect((await app.request("/deploy/command", { method: "POST", headers: { authorization: "Bearer runner-secret", "content-type": "application/json" }, body: JSON.stringify({ action: "prepare", runId: "forged", actorId: "ou_owner" }) })).status).toBe(403);
   });
+  it("denies deployment from a temporary grant even if the submitter claims the owner identity", async () => {
+    const { service, request } = setup();
+    const app = createOutboundApp({} as never, "runner-secret");
+    const store = {
+      getRun: () => ({id:"run_1",status:"running",turnId:"turn_1"}),
+      getTurn: () => ({turnId:"turn_1",message:{ actorRef:{channel:"feishu",id:"ou_member"},
+        replyContext:{deliveryMode:"group_post",temporary:{grantedBy:"ou_owner"}} }}),
+      listDeliveries: () => [{runId:"run_1",turnId:"turn_1",conversationId:"oc_chat|thread",replyToMessageId:"om_native"}],
+    } as unknown as SqliteEventStore;
+    mountDeploymentRoutes(app, service, store);
+    for (const action of ["prepare","publish","rollback","cancel","status"]) {
+      const result = await app.request("/deploy/command", {method:"POST",
+        headers:{ authorization:"Bearer runner-secret","content-type":"application/json" },
+        body:JSON.stringify({action,runId:"run_1",actorId:"ou_owner"})});
+      expect(result.status).toBe(403);
+    }
+    expect(request).not.toHaveBeenCalled();
+  });
   it("requires native publish authorization even for a persisted owner run", async () => {
     const { service, request } = setup();
     const app = createOutboundApp({} as never, "runner-secret");

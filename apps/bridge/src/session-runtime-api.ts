@@ -1,4 +1,5 @@
 import type { CapabilityRegistry } from "@codebridge/policy";
+import type { TemporaryAgentGrant } from "@codebridge/core";
 import { discoveredAgentCommands } from "@codebridge/router";
 import type { RunExecutor } from "@codebridge/run-executor";
 import type { SessionCatalogStore } from "@codebridge/session-catalog";
@@ -52,7 +53,14 @@ export function registerSessionRuntimeCommandRoutes(
       return c.json({ error: "invalid_delivery" }, 400);
     }
     const actorRef = origin === "channel" ? channelActorRef(body.actor_ref) : undefined;
-    const replyContext = body.reply_context as { senderId?: unknown; threadId?: unknown; deliveryMode?: unknown; alert?: unknown } | undefined;
+    const replyContext = body.reply_context as { senderId?: unknown; threadId?: unknown; deliveryMode?: unknown; alert?: unknown; temporary?: TemporaryAgentGrant } | undefined;
+    const temporary = replyContext?.temporary;
+    if (temporary !== undefined && (!temporary || !delivery || replyContext?.deliveryMode !== "group_post" ||
+        replyContext.alert || !replyContext.senderId || !/^oc_\w+\|[^|]+$/.test(delivery.conversationId) ||
+        !/^[a-f0-9]{24}$/.test(temporary.grantId) || typeof temporary.appId !== "string" ||
+        typeof temporary.senderName !== "string" || !/^ou_\w+$/.test(temporary.grantedBy) ||
+        !Number.isSafeInteger(temporary.expiresAt) || temporary.expiresAt <= Date.now()))
+      return c.json({ error: "invalid_temporary_grant" }, 403);
     if (replyContext !== undefined && (origin !== "channel" || !delivery
       || delivery.channel !== "feishu" || actorRef?.channel !== "feishu"
       || !replyContext || typeof replyContext !== "object"
@@ -83,6 +91,7 @@ export function registerSessionRuntimeCommandRoutes(
             : actorRef,
           ...(replyContext ? { replyContext: replyContext.deliveryMode === "group_post"
             ? { deliveryMode: "group_post" as const,
+                ...(temporary ? { temporary } : {}),
                 ...(typeof replyContext.senderId === "string" ? { senderId: replyContext.senderId } : {}),
                 ...(typeof replyContext.threadId === "string" ? { threadId: replyContext.threadId } : {}),
                 ...(replyContext.alert === true ? { alert: true as const } : {}) }

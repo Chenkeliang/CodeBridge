@@ -1,4 +1,4 @@
-import type { AppConfig, GroupPolicy } from "@codebridge/core";
+import type { AppConfig, GroupPolicy, TemporaryAgentGrant } from "@codebridge/core";
 import { CapabilityCatalog, privateDatabase, type CatalogItem } from "./catalog.js";
 import { groupSourceDigest } from "@codebridge/policy";
 
@@ -43,6 +43,32 @@ export class GroupGrantStore {
     this.db.exec(
       "CREATE TABLE IF NOT EXISTS grants(app TEXT, chat TEXT, version INTEGER, body TEXT, PRIMARY KEY(app,chat)); CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY, app TEXT,chat TEXT,actor TEXT,at INTEGER,version INTEGER,body TEXT)",
     );
+    this.db.exec(`CREATE TABLE IF NOT EXISTS temporary_agents(
+      appId TEXT NOT NULL, chatId TEXT NOT NULL, userId TEXT NOT NULL, grantedBy TEXT NOT NULL,
+      expiresAt INTEGER NOT NULL, revokedAt INTEGER, grantId TEXT NOT NULL, senderName TEXT NOT NULL,
+      PRIMARY KEY(appId,chatId,userId))`);
+  }
+
+  temporary(chat: string, user: string): TemporaryAgentGrant | undefined {
+    const row = this.db.prepare(`SELECT appId, grantId, grantedBy, expiresAt, senderName FROM temporary_agents
+      WHERE appId=? AND chatId=? AND userId=? AND revokedAt IS NULL AND expiresAt>?`)
+      .get(this.appId, chat, user, Date.now());
+    if (row) return { appId: this.appId, grantId: String(row.grantId), grantedBy: String(row.grantedBy),
+      expiresAt: Number(row.expiresAt), senderName: String(row.senderName) };
+  }
+
+  activateTemporary(chat: string, user: string, grant: TemporaryAgentGrant) {
+    if (!/^oc_\w+$/.test(chat) || grant.appId !== this.appId || !/^ou_\w+$/.test(user) ||
+        user === grant.grantedBy || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= Date.now())
+      throw Error("Invalid temporary grant");
+    this.db.prepare(`INSERT OR REPLACE INTO temporary_agents
+      (appId, chatId, userId, grantedBy, expiresAt, revokedAt, grantId, senderName) VALUES(?,?,?,?,?,NULL,?,?)`)
+      .run(this.appId, chat, user, grant.grantedBy, grant.expiresAt, grant.grantId, grant.senderName);
+  }
+
+  revokeTemporary(chat: string, user?: string) {
+    this.db.prepare(`UPDATE temporary_agents SET revokedAt=? WHERE appId=? AND chatId=? AND revokedAt IS NULL
+      AND (? IS NULL OR userId=? OR grantedBy=?)`).run(Date.now(), this.appId, chat, user ?? null, user ?? null, user ?? null);
   }
   // Keep local decisions, grants and their pending receipts in the same SQLite transaction.
   private writing = false;
@@ -170,7 +196,10 @@ export class GroupGrantStore {
         row.userDenies = {};
       }
     }
-    return this.save(row, actor);
+    return this.transaction(() => {
+      if (!pause) this.revokeTemporary(chat, user);
+      return this.save(row, actor);
+    });
   }
   depart(chat: string, users: string[]) {
     const row = this.read(chat);
@@ -182,7 +211,10 @@ export class GroupGrantStore {
         .map((b) => b.capabilityId);
       if (approvals.length) row.userDenies[id] = [...new Set([...(row.userDenies[id] ?? []), ...approvals])];
     }
-    this.save(row, "departure");
+    this.transaction(() => {
+      for (const user of users) this.revokeTemporary(chat, user);
+      this.save(row, "departure");
+    });
   }
 }
 

@@ -1426,3 +1426,193 @@ it("isolates stale private card refresh errors from preview, delivery and closur
   expect(f.rt.proposals.read()[id]).toMatchObject({state:"verified",feedbackDelivered:true});
   expect(f.dir.catalog.history(chat)[0]?.action).toBe("case_card_refresh_failed");
 });
+
+function temporaryFixture() {
+  const f = fixture();
+  f.dir.grants.save(f.dir.blank(chat, "test"), owner);
+  f.options.chatName = async () => "示例群";
+  let n = 0;
+  f.options.chooseCase = vi.fn(async () => ({ messageId: "om_temporary_" + ++n, chatId: "oc_private" }));
+  async function propose(text = "给 临时开 2 小时能力") {
+    const message = f.message(text, owner, [a]);
+    expect(f.rt.groupCommand(message)).toBe(true);
+    expect(await f.rt.answer(message, topic)).toContain("私聊");
+    const [recipient, heading, buttons] = vi.mocked(f.options.chooseCase!).mock.calls.at(-1)!;
+    expect(recipient).toBe(owner);
+    expect(heading).toMatch(/示例成员0[\s\S]*示例群[\s\S]*截止[\s\S]*登录态[\s\S]*不可转授权/);
+    const event = { actor: owner, messageId: "om_temporary_" + n, chatId: "oc_private", value: buttons[0]!.value };
+    return { message, event, cancel: { ...event, value: buttons[1]!.value } };
+  }
+  return { ...f, propose };
+}
+
+it("binds temporary access to a private owner click, the original @ and one app, group and member", async () => {
+  const f = temporaryFixture();
+  const now = Date.now();
+  const { event } = await f.propose();
+  const request = f.message("核实示例", a);
+  for (const changed of [{ actor: a }, { chatId: chat }, { messageId: "om_else" },
+    { value: { ...event.value, token: "fake" } }])
+    expect(await f.rt.handleCardAction({ ...event, ...changed })).toBeUndefined();
+  expect(f.rt.temporaryAgent(request)).toBeUndefined();
+  const rt = new GroupPolicyRuntime(f.options);
+  const results = await Promise.all([rt.handleCardAction(event), rt.handleCardAction(event)]);
+  expect(results.filter(Boolean)).toHaveLength(1);
+  expect(results.find(Boolean)?.privateOnly).toBe(true);
+  const grant = rt.temporaryAgent(request)!;
+  expect(grant).toMatchObject({ grantedBy: owner, appId: f.config.feishu.appId, senderName: "示例成员0" });
+  expect(grant.expiresAt).toBeGreaterThanOrEqual(now + 7200000);
+  expect(grant.expiresAt).toBeLessThanOrEqual(Date.now() + 7200000);
+  expect(f.options.owner(a)).toBe(false);
+  expect(await rt.authorizeTemporaryRun(chat, a, grant, request.messageId, "run_example")).toBe(true);
+  expect(f.dir.catalog.history(chat)[0]).toMatchObject({ action:"temporary_used", detail:{ userId:a, grantedBy:owner } });
+  for (const change of [{ chatType: "p2p" }, { senderId:b }, { chatId:"oc_other" }, { senderKind:"bot" }, { senderKind:"unknown" }] as const)
+    expect(rt.temporaryAgent({ ...request, ...change })).toBeUndefined();
+  for (const content of ["给 临时开2小时能力", "收回权限", "/group-run 查", "/takeover", "/approve", "我来处理", "CodeBridge 发布状态", "测好后上线", "部署服务", "开启安全发布 123"])
+    expect(rt.temporaryAgent({ ...request, content })).toBeUndefined();
+  expect(await rt.answer(f.message("给 临时开2小时能力", a, [b]), topic)).toContain("所有者");
+  expect(await rt.answer(f.message("/group-run 示例", a), topic)).toContain("所有者");
+  expect(f.options.chooseCase).toHaveBeenCalledOnce();
+  f.config.feishu.appId = "cli_other";
+  expect(rt.temporaryAgent(request)).toBeUndefined();
+});
+
+it("expires default ten hour grants and rejects old queued work after revocation and re-grant", async () => {
+  const f = temporaryFixture();
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    await f.rt.handleCardAction((await f.propose("临时开通个人 Agent")).event);
+    const m = f.message("核实示例", a);
+    const grant = f.rt.temporaryAgent(m)!;
+    expect(grant.expiresAt).toBe(Date.now() + 36000000);
+    now.mockReturnValue(grant.expiresAt);
+    expect(f.rt.temporaryAgent(m)).toBeUndefined();
+    expect(await f.rt.authorizeTemporaryRun(chat, a, grant, m.messageId, "run_late")).toBe(false);
+    await f.rt.handleCardAction((await f.propose("临时授权到明天18:00")).event);
+    const second = f.rt.temporaryAgent(m)!;
+    expect(new Date(second.expiresAt).getHours()).toBe(18);
+    const stale = await f.propose();
+    expect(await f.rt.answer(f.message("收回 的临时权限", owner, [a]), topic)).toContain("已收回");
+    expect(await f.rt.handleCardAction(stale.event)).toBeUndefined();
+    expect(f.rt.temporaryAgent(m)).toBeUndefined();
+    await f.rt.handleCardAction((await f.propose()).event);
+    expect(await f.rt.authorizeTemporaryRun(chat, a, second, m.messageId, "run_revoked")).toBe(false);
+    expect(f.rt.temporaryAgent(m)).toBeTruthy();
+    f.rt.departed(chat, [a]);
+    expect(f.rt.temporaryAgent(m)).toBeUndefined();
+  } finally { now.mockRestore(); }
+});
+
+it("rejects invalid grants and changed or cancelled requests without falling back to permanent access", async () => {
+  const f = temporaryFixture();
+  for (const m of [f.message("临时授权"), f.message("临时授权",owner,[a,b]),
+    f.message("临时开 0 小时能力",owner,[a]), f.message("临时开 -2 小时能力",owner,[a]),
+    f.message("临时授权",owner,[owner]), f.message("临时授权",owner,["ou_absent"]),
+    f.message("临时授权",owner,[a],"oc_unknown"), { ...f.message("临时授权",owner,[a]),senderKind:"bot" as const }])
+    await f.rt.answer(m,topic);
+  expect(f.options.chooseCase).not.toHaveBeenCalled();
+  const canceled = await f.propose();
+  await f.rt.handleCardAction(canceled.cancel);
+  await f.rt.handleCardAction(canceled.event);
+  const changed = await f.propose();
+  Object.assign(f.messages.get(changed.message.messageId)!.raw!, { deleted: true });
+  await f.rt.handleCardAction(changed.event);
+  const missing = await f.propose();
+  f.people.splice(f.people.indexOf(a), 1);
+  await f.rt.handleCardAction(missing.event);
+  expect(f.rt.currentTemporary(chat, a)).toBeUndefined();
+  expect(f.dir.grants.read(chat)?.grantVersion).toBe(1);
+});
+
+it("routes a verified temporary member to a group turn without any owner or command handling", async () => {
+  const f = temporaryFixture();
+  await f.rt.handleCardAction((await f.propose()).event);
+  const submit = vi.fn(async (_request:unknown) => ({ runId:"run_example", sessionId:"session", turnId:"turn" }));
+  const management = vi.fn();
+  const restricted = vi.fn(async () => null);
+  const bridge = new FeishuBridge({
+    config:f.config, dataDir:f.root, isHostOwner:f.options.owner,
+    temporaryAgent: m => f.rt.temporaryAgent(m), groupCommand:m => f.rt.groupCommand(m),
+    collaborate:restricted, onDeploymentMessage:management, routeOwner:management,
+    sessionIngress:{submit,listDeliveries:async()=>[]} as never,
+  });
+  const entry = bridge as unknown as {dispatchInboundMessage(m:FeishuMessage):Promise<void>;ensureSessionWatcher():unknown};
+  entry.ensureSessionWatcher = () => ({ openCardForRun:vi.fn(),start:vi.fn() });
+  const dispatch = (m:FeishuMessage, id=a) => entry.dispatchInboundMessage({
+    ...m, raw:{...m.raw as object,sender:{sender_type:"user",sender_id:{open_id:id}}},
+  });
+  const request = f.message("核实示例", a);
+  await dispatch(request);
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+    conversationId: chat+"|"+request.messageId, actorRef:{ channel:"feishu", id:a },
+    message:expect.stringMatching(/临时授权[\s\S]*展示方案[\s\S]*示例成员0/),
+    replyContext:expect.objectContaining({senderId:a,temporary:expect.objectContaining({grantedBy:owner})}),
+  }));
+  for (const text of ["/approve", "/group-run 查询", "CodeBridge 上线", "临时授权", "我来处理"])
+    await dispatch(f.message(text,a));
+  await dispatch(f.message("冒充",owner));
+  await dispatch({...f.message("私聊",a),chatType:"p2p"});
+  await dispatch(f.message("跨群",a,[],"oc_other"));
+  await dispatch({...f.message("未提及",a),mentionedBot:false});
+  expect(submit).toHaveBeenCalledOnce();
+  expect(management).not.toHaveBeenCalled();
+});
+
+it("rolls back the click decision, grant and journal together on storage errors", async () => {
+  const f = temporaryFixture();
+  const { event } = await f.propose();
+  const db = f.dir.grants;
+  const id = Object.keys(f.rt.proposals.read())[0]!;
+  const activate = db.activateTemporary.bind(db);
+  const fail = vi.spyOn(db, "activateTemporary").mockImplementationOnce((...args) => {
+    activate(...args);
+    throw Error("simulated storage failure");
+  });
+  await expect(f.rt.handleCardAction(event)).rejects.toThrow("storage failure");
+  fail.mockRestore();
+  expect(db.temporary(chat,a)).toBeUndefined();
+  expect(db.hasDecision(chat,id)).toBe(false);
+  expect(f.rt.proposals.read()[id]!.state).toBe("pending");
+  await f.rt.handleCardAction(event);
+  expect(db.temporary(chat,a)).toBeDefined();
+  const old = await f.propose();
+  const revoke = f.message("收回 的临时权限",owner,[a]);
+  const claim = db.claim.bind(db);
+  const failRevoke = vi.spyOn(db, "claim").mockImplementationOnce((...args) => {
+    claim(...args);
+    throw Error("simulated revoke failure");
+  });
+  await expect(f.rt.answer(revoke,topic)).rejects.toThrow("revoke failure");
+  failRevoke.mockRestore();
+  expect(db.temporary(chat,a)).toBeDefined();
+  expect(await f.rt.answer(revoke, topic)).toContain("已收回");
+  expect(await f.rt.handleCardAction(old.event)).toBeUndefined();
+  expect(db.temporary(chat,a)).toBeUndefined();
+});
+
+it("accepts real inline mention positions in a configured group and never grants by plain name", async () => {
+  const f = fixture();
+  const skill = path.join(f.root,"group-skills","example");
+  fs.mkdirSync(skill, {recursive:true});
+  fs.writeFileSync(path.join(skill,"SKILL.md"),"---\nid: example\ncapabilities: []\nmode: collaboration\n---\n示例");
+  f.config.access = AccessConfigSchema.parse({ groupPolicies:[{
+    platform:"feishu", chatId:chat, environment:"test", skills:["example"], allow:{default:[]},
+    writeEnabled:false, reviewedDigest:"a".repeat(64),
+  }]});
+  const policy = f.config.access.groupPolicies![0]!;
+  policy.reviewedDigest = groupReviewDigest(f.config,f.root,policy);
+  f.options.chatName = async () => "示例群";
+  f.options.chooseCase = vi.fn(async () => ({ messageId:"om_private", chatId:"oc_private" }));
+  const msg = f.message("给 示例成员 临时开 2 小时能力",owner,["ou_example_bot",a]);
+  msg.mentions![0]!.isBot = true;
+  const content = JSON.stringify({text:"@_user_1 给 @_user_2 在这个群临时开 2 小时个人能力。"});
+  Object.assign((msg.raw as {message:object}).message, {content});
+  Object.assign((f.messages.get(msg.messageId)!.raw as {body:object}).body,{content});
+  expect(await f.rt.answer(msg,topic)).toContain("私聊");
+  const button = vi.mocked(f.options.chooseCase).mock.calls[0]![2][0]!;
+  await f.rt.handleCardAction({actor:owner,chatId:"oc_private",messageId:"om_private",value:button.value});
+  expect(f.rt.currentTemporary(chat,a)).toBeDefined();
+  expect(await f.rt.answer(f.message("给 示例成员 临时开 2 小时能力"),topic)).toContain("原生 @");
+  f.config.access.groupPolicies = [];
+  expect(f.rt.currentTemporary(chat,a)).toBeUndefined();
+});

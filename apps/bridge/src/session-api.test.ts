@@ -935,6 +935,46 @@ describe("session API", () => {
     workItems.close();
   });
 
+  it("isolates temporary sessions by grant while retaining the original topic, actor and delivery", async () => {
+    const catalog = new SessionCatalogStore(":memory:");
+    const workItems = new SqliteEventStore(":memory:");
+    const coordinator = new SessionCoordinator(workItems, {maxQueuedTurns:8});
+    const app = createSessionApp({ catalog, agents, workItems, coordinator }, TOKEN);
+    const ingress = createChannelSessionIngress(app, TOKEN);
+    const temporary = { grantId:"a".repeat(24), appId:"cli_example", senderName:"示例成员",
+      grantedBy:"ou_owner", expiresAt:Date.now()+3600000 };
+    const conversationId = "oc_example|om_topic";
+    const submit = (id:string, grantId?:string) => {
+      const senderId = grantId ? "ou_member" : temporary.grantedBy;
+      return ingress.submit({
+        channel:"feishu", conversationId, agentId:"codex", actorRef:{channel:"feishu",id:senderId},
+        replyContext:{deliveryMode:"group_post",senderId,...(grantId ? {temporary:{...temporary,grantId}} : {})},
+        message:"核实示例", idempotencyKey:id,replyToMessageId:id,showThinking:false,
+      });
+    };
+    try {
+      const host = await submit("om_owner");
+      const member = await submit("om_first",temporary.grantId);
+      const second = await submit("om_second",temporary.grantId);
+      const renewed = await submit("om_renewed","b".repeat(24));
+      expect(new Set([host.sessionId, member.sessionId, renewed.sessionId]).size).toBe(3);
+      expect(second.sessionId).toBe(member.sessionId);
+      expect(second.acceptance).toBe("queued");
+      expect(workItems.getTurn(second.turnId)?.message).toMatchObject({
+        actorRef:{ channel:"feishu", id:"ou_member" }, replyContext:{senderId:"ou_member",temporary},
+      });
+      expect(workItems.listDeliveries("feishu",undefined,"om_first")[0]).toMatchObject({
+        conversationId, replyContext:{senderId:"ou_member",temporary},
+      });
+      const spoof = await app.request("/v1/channels/feishu/conversations/oc_example%7Com_topic/messages", {
+        method:"POST", headers:{authorization:"Bearer "+TOKEN,"content-type":"application/json"},
+        body: JSON.stringify({ message:"伪造来源", actor_ref:{channel:"feishu",id:temporary.grantedBy},
+          reply_context:{deliveryMode:"group_post",senderId:temporary.grantedBy,temporary} }),
+      });
+      expect(spoof.status).toBe(403);
+    } finally { catalog.close(); workItems.close(); }
+  });
+
   it("submits channel messages atomically when the Session Coordinator is enabled", async () => {
     const catalog = new SessionCatalogStore(":memory:");
     const workItems = new SqliteEventStore(":memory:");

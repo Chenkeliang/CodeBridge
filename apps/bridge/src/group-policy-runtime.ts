@@ -11,6 +11,7 @@ import {
   groupBindings,
   type GroupPolicy,
   type ManagedChannel,
+  type TemporaryAgentGrant,
   type AppConfig,
 } from "@codebridge/core";
 import type { FeishuBridge, FeishuMessage } from "@codebridge/channel-feishu";
@@ -24,6 +25,7 @@ import {
 } from "@codebridge/policy";
 
 import { GroupDirectory, allEntries, type GroupGrantRecord } from "./group-grants.js";
+import { hasPublishIntent, parseDeploymentCommand } from "./deployment.js";
 import { caseOptions, classifyOwner, hasAnchor, parseIntent, type GroupLine, type Intent } from "./case-router.js";
 import { scaffoldCase } from "./case-draft.js";
 import { caseCredential, casePreview } from "./owner-plan.js";
@@ -47,6 +49,13 @@ type Outcome = {
 type ChoiceAction = "takeover" | "investigate" | "propose_fix" | "scaffold_draft";
 type ChoiceButton = { label: string; value: { kind: "case_choice"; token: string } };
 type Pending = {
+  temporary?: {
+    user: string;
+    grant: TemporaryAgentGrant;
+    allow: string;
+    deny: string;
+    card?: { messageId: string; chatId: string };
+  };
   selector?: {
     intent: ChoiceAction;
     messageId: string;
@@ -190,6 +199,27 @@ function nativeBody(content: unknown, rawMentions: unknown) {
 const caseCommand =
   /^(?:\/(?:escalate|takeover|case)(?=\s|$)|(?:这笔我来查|这单我来查|深入排查一下|允许按方案处理)[。！! ]*$)/iu;
 const groupRun = /^\/group-run(?=\s|$)/iu;
+const temporaryIntent = /(?:临时|限时).{0,50}(?:开|授权|权限|能力|使用|个人\s*Agent|收回|撤销)|(?:收回|撤销|取消|关闭|授权|开通).{0,50}(?:临时|限时)/iu;
+
+// Parse only explicit requests. An invalid duration must never silently become ten hours.
+function temporaryRequest(text: string, now: number) {
+  const s = text.normalize("NFKC").replace(/@_user_\d+\b|\s/gu, "").replace(/[。!]+$/u, "")
+    .replace(/^(?:请)?(?:帮我)?/, "").replace(/(?:在|仅限)(?:这个群|本群)/, "").replace("个人能力", "能力");
+  if (/^(?:(?:收回|撤销|取消|关闭)(?:给|对)?的?(?:临时|限时)(?:使用)?(?:个人agent)?(?:权限|授权|能力)?|(?:临时|限时)(?:权限|授权)(?:收回|撤销))$/i.test(s))
+    return "revoke";
+  const match = /^(?:给|为)?(?:临时|限时)(?:开通|开放|开启|开|授权|使用|允许使用)?(?:个人agent)?(?:使用)?(?:能力|权限|授权)?(?:(\d+(?:\.\d+)?)(小时|分钟|h|min)|(?:到|至)(今天|明天)?(\d{1,2})(?::(\d{2})|点))?(?:的)?(?:个人agent)?(?:能力|权限|使用权限)?$/i.exec(s);
+  if (!match || !/(开|授权|能力|权限|使用)/.test(s)) return;
+  let expiresAt = now + 10 * 3600000;
+  if (match[1]) expiresAt = now + Number(match[1]) * (/^(分钟|min)$/i.test(match[2]!) ? 60000 : 3600000);
+  if (match[4]) {
+    const until = new Date(now);
+    if (Number(match[4]) > 23 || Number(match[5] ?? 0) > 59) return;
+    if (match[3] === "明天") until.setDate(until.getDate() + 1);
+    until.setHours(Number(match[4]), Number(match[5] ?? 0), 0, 0);
+    expiresAt = until.getTime();
+  }
+  if (Number.isSafeInteger(expiresAt) && expiresAt > now && Number.isFinite(new Date(expiresAt).getTime())) return expiresAt;
+}
 
 export function catalogQuestion(text: string) {
   return /^\/(?:cap|capabilities)(?:\s+list)?$|(?:哪些|查看|列出|有哪些|可用|可开通).{0,16}能力|能力(?:清单|目录|列表)/u.test(
@@ -371,7 +401,7 @@ export class GroupPolicyRuntime {
         }
         continue;
       }
-      if (r.state !== "pending" || (!r.grant && !this.entries(r.chat))) continue;
+      if (r.state !== "pending" || (!r.grant && !r.temporary && !this.entries(r.chat))) continue;
       try {
         if (r.expires > Date.now()) {
           this.current(r);
@@ -384,6 +414,7 @@ export class GroupPolicyRuntime {
       changed = true;
       this.dir.catalog.audit("invalidated", r.chat, { actor: r.actor, id, state: r.state });
       if (r.cards) void this.ctx.finishCards?.(Object.keys(r.cards), "该提案已失效。").catch(() => {});
+      if (r.temporary?.card) void this.finishCaseCards(r.chat, [r.temporary.card.messageId], "临时授权确认已失效。");
     }
     if (changed) this.proposals.write(rows);
   }
@@ -456,6 +487,7 @@ export class GroupPolicyRuntime {
   }
 
   groupCommand(m: FeishuMessage) {
+    if (temporaryIntent.test(m.content)) return true;
     if (caseCommand.test(m.content.trim())) return m.chatType === "group" || m.content.trim().startsWith("/");
     return (
       groupRun.test(m.content.trim()) ||
@@ -463,6 +495,7 @@ export class GroupPolicyRuntime {
     );
   }
   handles(m: FeishuMessage) {
+    if (temporaryIntent.test(m.content)) return true;
     if (this.routed.has(m)) return true;
     if (caseCommand.test(m.content.trim())) return true;
     if (groupRun.test(m.content.trim())) return true;
@@ -726,6 +759,7 @@ export class GroupPolicyRuntime {
       this.invalidate(chat);
       return;
     }
+    for (const id of ids) this.dir?.grants.revokeTemporary(chat, id);
     const p = this.policy(chat);
     if (!p || !ids.length) return;
     this.invalidate(chat);
@@ -1199,11 +1233,134 @@ export class GroupPolicyRuntime {
       privateOnly: true, private: true, ids: [event.messageId], source: row.source, thread: false, proposalId: id };
   }
 
+  currentTemporary(chat: string, user: string, expectedId?: string) {
+    const dir = this.dir;
+    if (!dir || dir.grants.appId !== this.ctx.config().feishu.appId || this.ctx.owner(user)) return;
+    const grant = dir.grants.temporary(chat, user);
+    if (!grant || (expectedId && grant.grantId !== expectedId) || !this.ctx.owner(grant.grantedBy) ||
+        !this.policy(chat)) return;
+    return grant;
+  }
+
+  temporaryAgent(m: FeishuMessage) {
+    if (m.chatType !== "group" || m.senderKind !== "user" || !/^ou_\w+$/.test(m.senderId) ||
+        !/^oc_\w+$/.test(m.chatId) || this.groupCommand(m)) return;
+    const text = m.content.normalize("NFKC").trim();
+    if (!text || text.startsWith("/") || parseDeploymentCommand(text) || hasPublishIntent(text) ||
+        /部署|发布|上线|回滚|开启安全发布|授权|转授|接管|审批|我来处理|我来查|交给我|(?:^|\s)(?:deploy|publish|rollback|fcb|codebridge)\b/i.test(text)) return;
+    return this.currentTemporary(m.chatId, m.senderId);
+  }
+
+  async authorizeTemporaryRun(chat: string, user: string, grant: TemporaryAgentGrant, sourceId: string, runId: string) {
+    if (!this.currentTemporary(chat, user, grant.grantId)) return false;
+    const [message, members] = await Promise.all([this.ctx.read(sourceId), this.ctx.members(chat)]);
+    const current = this.currentTemporary(chat, user, grant.grantId);
+    if (!current || current.appId !== grant.appId || current.grantedBy !== grant.grantedBy ||
+        current.expiresAt !== grant.expiresAt || current.senderName !== grant.senderName ||
+        message?.chatType !== "group" || message.chatId !== chat || message.messageId !== sourceId ||
+        message.senderId !== user || message.senderKind !== "user" || !isRecord(message.raw) || message.raw.deleted ||
+        !members.some(x => x.id === user) || !members.some(x => x.id === current.grantedBy)) return false;
+    this.dir!.catalog.audit("temporary_used", chat, { ...current, userId: user, sourceId, runId });
+    return true;
+  }
+
+  private async temporaryRequest(m: FeishuMessage, row: Pending, text: string, members: Map<string, string>) {
+    const dir = this.dir;
+    if (!dir || !this.policy(row.chat) || !this.ctx.owner(row.actor)) return "仅群策略已纳管的群允许所有者本人操作。";
+    const targets = (m.mentions ?? []).filter(x => !x.isBot);
+    const user = targets[0]?.openId;
+    if (targets.length !== 1 || !user || !members.has(user) || this.ctx.owner(user) || !/^ou_\w+$/.test(user))
+      return "请在本群原生 @ 一位其他真人成员。";
+    const request = temporaryRequest(text, row.at);
+    if (!request) return "请明确临时授权时长，例如“给 @成员 临时开 2 小时能力”，或“收回 @成员 的临时权限”。";
+    const id = this.id(m);
+    const name = members.get(user)!.replace(/[\r\n<>]/g, " ").slice(0, 80);
+    if (this.proposals.read()[id] || dir.grants.hasDecision(row.chat, id)) return "这条请求已处理。";
+    const allow = randomBytes(24).toString("hex"), deny = randomBytes(24).toString("hex");
+    this.proposals.update(rows => {
+      for (const item of Object.values(rows)) {
+        if (item.chat === row.chat && item.temporary?.user === user && item.state === "pending") item.state = "failed";
+      }
+      if (request === "revoke") {
+        dir.grants.revokeTemporary(row.chat, user);
+        dir.grants.claim(row.chat, id, row.actor, "revoke_temporary");
+      } else {
+        rows[id] = { ...row, expires: Math.min(row.expires, request), temporary: {
+          user, allow: hash(allow), deny: hash(deny),
+          grant: { appId: dir.grants.appId, grantId: id, grantedBy: row.actor, expiresAt: request, senderName: name },
+        } };
+      }
+      return rows;
+    });
+    const details = { appId: dir.grants.appId, userId: user, grantedBy: row.actor, senderName: name };
+    if (request === "revoke") {
+      dir.catalog.audit("temporary_revoked", row.chat, details);
+      return "本群临时使用权限已收回，未确认的授权卡已失效。";
+    }
+    const group = await this.ctx.chatName?.(row.chat);
+    if (!group || !this.ctx.chooseCase || !this.ctx.owner(row.actor)) return "无法核实群名或发送确认卡，未授权。";
+    const heading = [
+      "临时使用个人 Agent · 仅限本群",
+      "使用人：" + name + "（" + user + "）",
+      "群：" + group.replace(/[\r\n<>]/g, " ") + "（" + row.chat + "）",
+      "截止：" + new Date(request).toLocaleString("zh-CN", { hour12: false, timeZoneName: "short" }),
+      "本机登录态和工具凭据仍属于你，使用人可能通过 Agent 访问你的数据。只授权给可信成员。",
+      "不可转授权、管理群权限、审批或发布。仅群内使用，不开放私聊。可随时撤销。",
+    ].join("\n");
+    const card = await this.ctx.chooseCase(row.actor, heading, [
+      { label: "确认临时授权", value: { kind: "case_choice", token: allow } },
+      { label: "取消", value: { kind: "case_choice", token: deny } },
+    ]);
+    if (!card.messageId || !/^oc_\w+$/.test(card.chatId) || card.chatId === row.chat) return "未核实私聊送达，未授权。";
+    this.proposals.update(rows => {
+      if (rows[id]?.state === "pending") rows[id]!.temporary!.card = card;
+      return rows;
+    });
+    dir.catalog.audit("temporary_requested", row.chat, { ...details, grantId: id, expiresAt: request });
+    return "已向所有者私聊发送确认卡，确认后才生效。";
+  }
+
+  private async confirmTemporary(id: string, row: Pending, event: CardClick, token: string): Promise<Outcome | undefined> {
+    const dir = this.dir!;
+    const temp = row.temporary!;
+    const accept = temp.allow === hash(token);
+    if ((!accept && temp.deny !== hash(token)) || row.actor !== event.actor || !this.ctx.owner(event.actor) ||
+        temp.card?.chatId !== event.chatId || temp.card.messageId !== event.messageId ||
+        row.state !== "pending" || row.expires <= Date.now()) return;
+    const [source, people] = await Promise.all([this.source(row.source, row.actor, row.chat), this.ctx.members(row.chat)]);
+    const policy = this.policy(row.chat);
+    const valid = policy && this.version(policy) === row.version &&
+      typeof source !== "string" && source.sourceHash === row.sourceHash &&
+      people.some(x => x.id === row.actor) && people.some(x => x.id === temp.user) && !this.ctx.owner(temp.user);
+    const decision = !accept ? "cancelled" : valid ? "granted" : "invalid";
+    let claimed = false;
+    this.proposals.update(rows => {
+      const live = rows[id];
+      if (live?.state !== "pending" || live.expires <= Date.now() || !this.ctx.owner(event.actor) ||
+          this.ctx.config().feishu.appId !== dir.grants.appId || live.temporary?.card?.messageId !== event.messageId ||
+          !dir.grants.claim(row.chat, id, event.actor, "temporary_" + decision)) return rows;
+      if (decision === "granted") dir.grants.activateTemporary(row.chat, temp.user, temp.grant);
+      live.state = decision === "granted" ? "verified" : "failed";
+      claimed = true;
+      return rows;
+    });
+    if (!claimed) return;
+    dir.catalog.audit("temporary_" + decision, row.chat, { ...temp.grant, userId: temp.user });
+    return { private: true, privateOnly: true, ids: [event.messageId], proposalId: id, source: row.source, thread: false,
+      text: decision === "granted" ? "已授权 " + temp.grant.senderName + " 在原群使用个人 Agent，截止 " +
+        new Date(temp.grant.expiresAt).toLocaleString("zh-CN", { hour12: false }) :
+        decision === "cancelled" ? "已取消，未授权。" : "原消息、群成员或权限已变化，未授权。" };
+  }
+
   async handleCardAction(event: CardClick) {
     if (this.dir && this.ctx.config().feishu.appId !== this.dir.grants.appId) return;
     this.reconcilePending();
     const value = event.value;
     if (isRecord(value) && value.kind === "case_choice") {
+      const temporary = Object.entries(this.proposals.read()).find(([, row]) =>
+        row.temporary?.card?.messageId === event.messageId && !!event.messageId);
+      if (temporary && typeof value.token === "string")
+        return this.confirmTemporary(temporary[0], temporary[1], event, value.token);
       const found = Object.entries(this.proposals.read()).find(([, row]) =>
         row.escalation?.preview?.messageId === event.messageId);
       if (found && typeof value.token === "string") return this.finishCase(found[0], found[1], event, value.token);
@@ -1270,7 +1427,7 @@ export class GroupPolicyRuntime {
     click?: { decision: string },
   ) {
     const r = this.proposals.read()[id];
-    if (!r || r.escalation || r.selector || r.chat !== msg.chatId || r.topic !== topic)
+    if (!r || r.escalation || r.selector || r.temporary || r.chat !== msg.chatId || r.topic !== topic)
       return "本话题没有对应提案。";
     const actor = msg.senderId;
     if (check) {
@@ -2134,6 +2291,9 @@ export class GroupPolicyRuntime {
   private readonly topics = new WeakMap<FeishuMessage, string>();
   async answer(m: FeishuMessage, topic: string) {
     if (m.chatType === "group") this.topics.set(m, topic);
+    const temporary = temporaryIntent.test(m.content);
+    if (temporary && (m.chatType !== "group" || m.senderKind !== "user" ||
+        !this.ctx.owner(m.senderId) || !this.dir || !this.policy(m.chatId))) return "临时授权仅限所有者本人在已纳管群中操作。";
     const intent = this.routed.get(m);
     if (intent && m.chatType === "p2p") return this.privateCase(m, intent);
     if (intent && (!this.ctx.owner(m.senderId) || m.senderKind !== "user")) return "无法核实发起人。";
@@ -2206,6 +2366,7 @@ export class GroupPolicyRuntime {
       previewHash: "",
       state: "pending",
     };
+    if (temporary) return this.temporaryRequest(m, r, native.text, members);
     if (intent === "takeover") return this.takeover(r, "/takeover", m);
     if (intent === "escalate") return this.escalate(r, [], m);
     if (intent && intent !== "group_run") return "请在原话题说明是否要接管排查，具体方案请在私聊确认。";
