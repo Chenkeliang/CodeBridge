@@ -30,6 +30,7 @@ export interface FeishuRunStatus {
   phase: string;
   state: FeishuRunState;
   endedAt?: number;
+  terminalReason?: string;
   transport: FeishuTransportSnapshot;
   verificationError?: string;
   /** 请求的 model 未被适配器采纳时的请求值/实际生效值对照（见 model_resolved 事件） */
@@ -124,7 +125,7 @@ export function applyRunSnapshot(
   if (status.state !== "running") return status.state === terminalState;
   status.state = terminalState;
   status.endedAt = updatedAt ?? now;
-  if (snapshot.terminalReason) status.phase = snapshot.terminalReason;
+  if (snapshot.terminalReason) status.terminalReason = snapshot.terminalReason;
   return true;
 }
 
@@ -203,7 +204,7 @@ export function renderFeishuRunStatus(
 
   if (status.state !== "running") {
     const titles: Record<Exclude<FeishuRunState, "running">, string> = {
-      succeeded: "✅ **已完成**",
+      succeeded: "本轮回复已结束",
       failed: "❌ **已失败**",
       cancelled: "⏹ **已停止**",
       interrupted: "⚠️ **已中断**",
@@ -223,7 +224,7 @@ export function renderFeishuRunStatus(
     if (quiet) phase = `${phase}（暂无新事件）`;
   }
 
-  const lines = [
+  const lines = terminal ? [`${title} · 用时 ${formatElapsed(elapsed)}`] : [
     `任务状态：${title}`,
     `运行时长：${formatElapsed(elapsed)}`,
     `最近任务事件：${formatElapsed(sinceActivity)}前`,
@@ -240,6 +241,8 @@ export function renderFeishuRunStatus(
         : `请求的模型 ${requested} 未生效，本次运行使用了该 Agent 的默认模型。`,
     );
   }
-  lines.push(`当前阶段：${phase}`);
+  if (!terminal) lines.push(`当前阶段：${phase}`);
+  else if (status.state !== "succeeded" && status.terminalReason)
+    lines.push(`原因：${status.terminalReason.replace(/[\r\n]+/g, " ").trim()}`);
   return lines.join("\n");
 }

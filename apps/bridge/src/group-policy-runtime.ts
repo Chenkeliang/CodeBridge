@@ -24,7 +24,7 @@ import {
 } from "@codebridge/policy";
 
 import { GroupDirectory, allEntries, type GroupGrantRecord } from "./group-grants.js";
-import { caseOptions, classifyOwner, hasAnchor, parseIntent, type Intent } from "./case-router.js";
+import { caseOptions, classifyOwner, hasAnchor, parseIntent, type GroupLine, type Intent } from "./case-router.js";
 import { scaffoldCase } from "./case-draft.js";
 import { caseCredential, casePreview } from "./owner-plan.js";
 import type { CatalogItem } from "./catalog.js";
@@ -42,6 +42,7 @@ type Outcome = {
   private: boolean;
   privateOnly?: boolean;
   proposalId: string;
+  requester?: string;
 };
 type ChoiceAction = "takeover" | "investigate" | "propose_fix" | "scaffold_draft";
 type ChoiceButton = { label: string; value: { kind: "case_choice"; token: string } };
@@ -56,6 +57,14 @@ type Pending = {
   escalation?: {
     facts: string[];
     handoff?: "owner_agent";
+    summary?: string;
+    notice?: { chatId: string; messageId: string; label: string };
+    preview?: {
+      messageId: string;
+      expires: number;
+      text: string;
+      options: Record<string, "send" | "close" | "cancel">;
+    };
     links?: string[];
     prior?: { source: string; hash: string };
     pins?: Record<string, string>;
@@ -114,6 +123,7 @@ type Context = {
   members: (chat: string) => Promise<{ id: string; name: string }[]>;
   directory?: GroupDirectory;
   ownerId?: () => string | undefined;
+  chatName?: (chat: string) => Promise<string | undefined>;
   sendPrivateCard?: (
     actor: string,
     text: string,
@@ -134,6 +144,20 @@ type Context = {
   infer: (prompt: string, investigation?: boolean) => Promise<string>;
 };
 const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
+const caseGate = {
+  outputGate: {
+    maxPublicSummaryChars: 500,
+    forbiddenPublicPatterns: [
+      { pattern: "[<>@＠\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]|https?://|\\[[^\\]]*\\]\\(", flags: "i" },
+      { pattern: "\\b(sql|alter|drop|truncate|replace|grant|bearer|authorization|token|cookie|secret|password|api[_-]?key|trace[_-]?id)\\b|密钥|验证码|口令|密码|私钥", flags: "i" },
+      { pattern: "(?:ou|oc|om)_[a-z0-9_]+|\\d{8,}|[a-z0-9_-]{24,}|/(?:Users|home|var|etc|private)/|\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b", flags: "i" },
+    ],
+  },
+};
+function caseSummary(text: string) {
+  const clean = text.replace(/@_user_\d+|^\/escalate/gu, "").replace(/\s+/gu, " ").trim();
+  return enforceOutputGate(caseGate, clean).blocked ? "请查看原群提问" : clean.slice(0, 100);
+}
 const isRecord = (v: unknown): v is Input => !!v && typeof v === "object" && !Array.isArray(v);
 const ajv = new Ajv({ strict: true, ownProperties: true, addUsedSchema: false });
 
@@ -270,10 +294,27 @@ export class GroupPolicyRuntime {
       try {
         const live = this.proposals.read()[id]?.feedback;
         if (!live || live.next > Date.now() || live.text !== entry.text) continue;
+        if (entry.requester && (r.state !== "pending" || r.expires <= Date.now())) {
+          this.proposals.update((rows) => {
+            const current = rows[id]!;
+            if (current.state === "pending") current.state = "failed";
+            delete current.feedback;
+            return rows;
+          });
+          this.dir.catalog.audit("case_delivery_expired", r.chat, { id });
+          await this.finishCaseCards(r.chat, entry.ids, "工单已失效，发送结果未确认，请核对原话题。");
+          continue;
+        }
         let sent = false;
         try {
           if (!this.permittedChat(r.chat) || this.ctx.config().feishu.appId !== this.dir.grants.appId)
             throw Error("Delivery not permitted");
+          if (entry.requester) {
+            const owner = r.escalation?.owner;
+            if (!owner || r.actor !== entry.requester || r.state !== "pending" ||
+                !(await this.checkCase(r, owner)) || this.proposals.read()[id]?.state !== "pending")
+              throw Error("Case no longer valid");
+          }
           await deliver(entry);
           sent = true;
         } catch {
@@ -285,6 +326,7 @@ export class GroupPolicyRuntime {
           if (sent) {
             delete row.feedback;
             row.feedbackDelivered = true;
+            if (entry.requester) row.state = "verified";
           } else {
             row.feedback.attempts++;
             row.feedback.next = Date.now() + Math.min(300000, 2000 * 2 ** Math.min(row.feedback.attempts, 8));
@@ -295,6 +337,8 @@ export class GroupPolicyRuntime {
           id,
           attempt: entry.attempts + 1,
         });
+        if (entry.requester && sent)
+          await this.finishCaseCards(r.chat, entry.ids, "已反馈至原群并结案。");
       } finally {
         this.delivering.delete(id);
       }
@@ -348,6 +392,8 @@ export class GroupPolicyRuntime {
   }
   private readonly routed = new WeakMap<FeishuMessage, Intent>();
   private readonly linked = new WeakMap<FeishuMessage, string>();
+  private readonly candidates = new WeakMap<FeishuMessage, string[]>();
+  private readonly conversations = new Map<string, { at: number; lines: GroupLine[] }>();
   async routeOwner(m: FeishuMessage, topic: string) {
     if (!this.dir || m.senderKind !== "user" || !this.ctx.owner(m.senderId) || m.content.trim().startsWith("/"))
       return false;
@@ -356,11 +402,13 @@ export class GroupPolicyRuntime {
     const rows = this.proposals.read();
     const anchor = m.replyToMessageId || m.rootId;
     // A different active specialist case must not capture a reply to the personal Agent's notice.
-    if (dm && anchor && Object.values(rows).some(({ escalation: e }) =>
-      e?.owner === m.senderId && e.handoff === "owner_agent" && e.links?.includes(anchor)
+    if (dm && Object.values(rows).some(({ escalation: e, state, expires }) =>
+      e?.owner === m.senderId && e.handoff === "owner_agent" &&
+      (anchor ? e.links?.includes(anchor) : e.notice?.chatId === m.chatId && state === "pending" && expires > Date.now())
     )) return false;
     const quoted = hasAnchor(rows, m);
-    const active = caseOptions(rows, m, topic).length;
+    const ids = caseOptions(rows, m, topic);
+    const active = ids.length;
     const completed = dm ? caseOptions(rows, m, topic, true).length : 0;
     if (
       dm &&
@@ -372,7 +420,19 @@ export class GroupPolicyRuntime {
       )
     )
       return false;
-    const intent = await classifyOwner(this.ctx.infer, m, active, completed, quoted);
+    const candidates = ids.map((id, i) => ({
+      ref: "c" + (i + 1),
+      summary: rows[id]!.topic === topic ? rows[id]!.escalation?.summary : undefined,
+    }));
+    const recent = !dm && this.conversations.get(hash([m.chatId, topic]));
+    const { intent, ref } = await classifyOwner(this.ctx.infer, m, candidates, completed, quoted,
+      recent && Date.now() - recent.at < 1800000 ? recent.lines : []);
+    if (!dm && intent === "takeover") {
+      const preferred = ids[candidates.findIndex((x) => x.ref === ref)];
+      this.candidates.set(m, preferred ? [preferred, ...ids.filter((id) => id !== preferred)] : ids);
+    }
+    if (!dm && active === 1 && quoted && (intent === "clarify" || intent === "chat"))
+      this.linked.set(m, ids[0]!);
     if (intent === "chat" && !quoted && (dm || !active)) return false;
     this.routed.set(m, intent);
     return true;
@@ -626,6 +686,16 @@ export class GroupPolicyRuntime {
   }
 
   record(m: FeishuMessage, displayed: number | undefined, reply: string, messageId?: string) {
+    if (m.chatType === "group" && m.senderKind === "user" && this.entries(m.chatId) &&
+        !m.content.trim().startsWith("/") && !policyIntent(m.content)) {
+      const key = hash([m.chatId, this.topics.get(m) ?? m.threadId ?? m.rootId ?? m.messageId]);
+      const previous = this.conversations.get(key);
+      const lines = previous && Date.now() - previous.at < 1800000 ? previous.lines : [];
+      lines.push({ role: this.ctx.owner(m.senderId) ? "owner" : "member", text: m.content.slice(0, 600) },
+        { role: "assistant", text: reply.slice(0, 600) });
+      if (this.conversations.size >= 200) this.conversations.delete(this.conversations.keys().next().value!);
+      this.conversations.set(key, { at: Date.now(), lines: lines.slice(-12) });
+    }
     const link = this.linked.get(m);
     if (link && messageId) this.link(link, messageId);
     const id = this.id(m);
@@ -1053,10 +1123,92 @@ export class GroupPolicyRuntime {
     }
   }
 
+  private async finishCaseCards(chat: string, ids: string[], status: string) {
+    try {
+      await this.ctx.finishCards?.(ids, status);
+    } catch {
+      this.dir?.catalog.audit("case_card_refresh_failed", chat, {});
+    }
+  }
+
+  async previewCaseReply(id: string, text: string, owner: string, chat: string, bound: (notice: string) => boolean) {
+    if (!this.dir || this.ctx.config().feishu.appId !== this.dir.grants.appId || !this.ctx.owner(owner))
+      throw Error("Case unavailable");
+    const gate = enforceOutputGate(caseGate, text);
+    if (gate.blocked) throw Error("请只提供简短的脱敏业务结论。");
+    const row = this.proposals.read()[id];
+    const info = row?.escalation;
+    const notice = info?.notice;
+    if (!this.ctx.chooseCase || !this.ctx.deliver || !notice || !row || !info || notice.chatId !== chat ||
+        info.handoff !== "owner_agent" || info.owner !== owner || row.feedback ||
+        !bound(notice.messageId) || !(await this.checkCase(row, owner)) || !bound(notice.messageId))
+      throw Error("Case unavailable");
+    const options: NonNullable<typeof info.preview>["options"] = {};
+    const button = (label: string, action: "send" | "close" | "cancel"): ChoiceButton => {
+      const token = randomBytes(24).toString("hex");
+      options[hash(token)] = action;
+      return { label, value: { kind: "case_choice", token } };
+    };
+    const sent = await this.ctx.chooseCase(owner,
+      "待确认回群 · " + notice.label + "\n\n将引用原消息并 @ 原提问人：\n" + gate.publicSummary,
+      [button("发送并结案", "send"), button("仅结案", "close"), button("取消", "cancel")]);
+    if (!sent.messageId || sent.chatId !== chat || !this.ctx.owner(owner) ||
+        this.ctx.config().feishu.appId !== this.dir.grants.appId) throw Error("Private card unavailable");
+    this.proposals.update((all) => {
+      const live = all[id]!;
+      const e = live.escalation;
+      if (live.state !== "pending" || live.feedback || live.expires <= Date.now() || e?.owner !== owner ||
+          e.preview?.messageId !== info.preview?.messageId) throw Error("Case changed");
+      e.preview = { messageId: sent.messageId, text: gate.publicSummary, options,
+        expires: Math.min(live.expires, Date.now() + 300000) };
+      return all;
+    });
+    this.dir!.catalog.audit("case_reply_preview", row.chat, { id, actor: owner });
+    if (info.preview) await this.finishCaseCards(row.chat, [info.preview.messageId], "已有新版回复，请核对新卡片。");
+  }
+
+  private async finishCase(id: string, row: Pending, event: CardClick, token: string) {
+    if (!this.dir || this.ctx.config().feishu.appId !== this.dir.grants.appId) return;
+    const info = row.escalation!;
+    const preview = info.preview!;
+    const decision = preview.options[hash(token)];
+    if (!decision || info.owner !== event.actor || info.notice?.chatId !== event.chatId ||
+        preview.expires <= Date.now() || row.feedback || !(await this.checkCase(row, event.actor))) return;
+    let accepted = false;
+    this.proposals.update((all) => {
+      const live = all[id]!;
+      const e = live.escalation;
+      if (live.state !== "pending" || live.feedback || e?.preview?.messageId !== event.messageId ||
+          e.preview.expires <= Date.now() || e.owner !== event.actor || !this.ctx.owner(event.actor)) return all;
+      accepted = true;
+      delete e.preview;
+      if (decision === "close") live.state = "verified";
+      if (decision === "send") {
+        live.feedback = { proposalId: id, text: preview.text, source: live.source, thread: !!live.thread,
+          requester: live.actor, private: true, ids: [event.messageId], attempts: 0, next: 0 };
+      }
+      return all;
+    });
+    if (!accepted) return;
+    this.dir!.catalog.audit("case_reply_" + decision, row.chat, { id, actor: event.actor });
+    if (decision === "send") {
+      await this.deliverPending();
+      return;
+    }
+    return { text: decision === "close" ? "已结案，未向群内发送消息。" : "已取消本次预览，可继续排查。",
+      privateOnly: true, private: true, ids: [event.messageId], source: row.source, thread: false, proposalId: id };
+  }
+
   async handleCardAction(event: CardClick) {
+    if (this.dir && this.ctx.config().feishu.appId !== this.dir.grants.appId) return;
     this.reconcilePending();
     const value = event.value;
-    if (isRecord(value) && value.kind === "case_choice") return this.selectCase(event, value.token);
+    if (isRecord(value) && value.kind === "case_choice") {
+      const found = Object.entries(this.proposals.read()).find(([, row]) =>
+        row.escalation?.preview?.messageId === event.messageId);
+      if (found && typeof value.token === "string") return this.finishCase(found[0], found[1], event, value.token);
+      return this.selectCase(event, value.token);
+    }
     if (
       !isRecord(value) ||
       value.kind !== "group_proposal" ||
@@ -1388,17 +1540,19 @@ export class GroupPolicyRuntime {
       return "待处理的升级单已达上限，请先处理已有请求。";
     this.proposals.update((all) => ({
       ...all,
-      [id]: { ...r, expires: Date.now() + 30 * 60_000, escalation: { facts, prior } },
+      [id]: { ...r, expires: Date.now() + 30 * 60_000, escalation: {
+        facts, prior, summary: caseSummary(prior && checked && typeof checked !== "string" ? checked.body.text : natural?.content ?? ""),
+      } },
     }));
     dir.catalog.audit("escalate", r.chat, { id, actor: r.actor });
     if (natural) {
       this.linked.set(natural, id);
-      return "已登记技术排查，尚未修改数据。负责人可以在原话题回复“我来处理”。";
+      return "已登记技术排查，负责人可以引用这条消息回复“我来处理”。";
     }
     return "升级单 " + id + " 已登记，未执行修改。所有者可在原话题回复 /takeover " + id + " 接管排查。";
   }
 
-  private async checkCase(row: Pending, owner: string) {
+  private async checkCase(row: Pending, owner: string, details?: { requester?: string; summary?: string }) {
     const info = row.escalation;
     if (
       !this.dir ||
@@ -1424,6 +1578,10 @@ export class GroupPolicyRuntime {
       row.expires <= Date.now()
     )
       return false;
+    if (details) {
+      details.requester = people.find((x) => x.id === row.actor)?.name;
+      details.summary = caseSummary(prior && typeof prior !== "string" ? prior.body.text : origin.body.text);
+    }
     if (info.takeover && (!takeover || typeof takeover === "string" || takeover.sourceHash !== info.takeover.hash))
       return false;
     const p = this.policy(row.chat);
@@ -1675,7 +1833,9 @@ export class GroupPolicyRuntime {
     };
     const choices = ids.slice(0, 4).map((id, i) => {
       const time = new Date(rows[id]!.at).toLocaleString("zh-CN", { hour12: false });
-      return button((intent === "scaffold_draft" ? "生成草稿 · " : "选择 " + (i + 1) + " · ") + time, id);
+      const summary = intent === "takeover" ? rows[id]!.escalation?.summary : undefined;
+      return button((intent === "scaffold_draft" ? "生成草稿 · " : "选择 " + (i + 1) + " · ") + time +
+        (summary ? " · " + summary.slice(0, 30) : ""), id);
     });
     if (ids.length > 4) choices.push(button("下一页", "next"));
     const heading = {
@@ -1753,9 +1913,10 @@ export class GroupPolicyRuntime {
     const row = this.proposals.read()[id];
     if (!row?.escalation) return result("原事项已失效。");
     if (selector.intent === "takeover") {
-      if (row.chat !== request.chat || row.topic !== request.topic || row.version !== request.version)
+      if (row.chat !== request.chat || (row.topic !== request.topic && request.topic !== request.source) ||
+          row.version !== request.version)
         return result("该事项已失效。");
-      return result(await this.takeover(request, "/takeover " + id));
+      return result(await this.takeover({ ...request, topic: row.topic }, "/takeover " + id));
     }
     if (row.escalation.owner !== event.actor || request.chat !== event.chatId)
       return result("仅限本人在原私聊选择。");
@@ -1843,17 +2004,21 @@ export class GroupPolicyRuntime {
     const cmd = /^\/takeover(?:\s+([a-f0-9]{24}))?$/i.exec(text);
     if (!cmd && !/^(这笔我来查|这单我来查|深入排查一下|允许按方案处理)[。！! ]*$/.test(text))
       return "请在原话题使用 /takeover 升级单编号。";
-    const targets = message ? caseOptions(this.proposals.read(), message, r.topic) : undefined;
-    const matches = Object.entries(this.proposals.read()).filter(
+    const rows = this.proposals.read();
+    const targets = message ? caseOptions(rows, message, r.topic) : undefined;
+    const frozen = message && this.candidates.get(message);
+    if (frozen && (frozen.length !== targets?.length || frozen.some((id) => !targets.includes(id))))
+      return "待接管事项已变化，请引用要处理的那条消息。";
+    const matches = Object.entries(rows).filter(
       ([id, x]) =>
         x.escalation &&
-        (!targets || targets.includes(id)) &&
+        (targets ? targets.includes(id) : x.topic === r.topic) &&
         x.chat === r.chat &&
-        x.topic === r.topic &&
         x.state === "pending" &&
         x.expires > Date.now() &&
         (!cmd?.[1] || cmd[1] === id),
     );
+    if (frozen) matches.sort(([a], [b]) => frozen.indexOf(a) - frozen.indexOf(b));
     if (matches.length > 1 && this.ctx.chooseCase)
       return this.promptChoice(
         r,
@@ -1861,10 +2026,11 @@ export class GroupPolicyRuntime {
         "takeover",
       );
     if (matches.length !== 1)
-      return message ? "请引用需要接管的那条排查消息。" : "请核对原话题和唯一的升级单编号。";
+      return message ? "请引用标有“已登记技术排查”的原消息，避免接错事项。" : "请核对原话题和唯一的升级单编号。";
     const [id, row] = matches[0]!;
     if (row.escalation!.owner) return "该升级单已被接管。";
-    const untrusted = await this.checkCase(row, r.actor);
+    const details: { requester?: string; summary?: string } = {};
+    const untrusted = await this.checkCase(row, r.actor, details);
     if (!untrusted) return "原消息、成员或群权限已变化，未接管。";
     const policy = this.current(r);
     const pins = Object.fromEntries(
@@ -1898,13 +2064,17 @@ export class GroupPolicyRuntime {
     });
     this.dir!.catalog.audit("takeover_requested", r.chat, { id, actor: r.actor });
     let sent;
+    let label = "";
     try {
+      const name = await this.ctx.chatName?.(row.chat);
+      const clean = (value: string) => value.replace(/[\r\n<>]/g, " ").slice(0, 60);
+      label = clean(name || "原群") + " · " + clean(details.requester || "原提问人") + "\n问题摘要：" + details.summary;
       sent = await this.notifyCase(
         id,
         r.actor,
-        handoff
-          ? "已接管，正在转交本私聊的个人 Agent 只读排查。生产写入或对外发送前需你在这里明确确认具体方案。"
-          : "已接管本次排查，尚未执行修改。可以直接回复排查要求，或说“给我出个修复方案”。",
+        "已接管 · " + label + "\n" + (handoff
+          ? "正在只读排查。需要反馈时可以说“拟一条群回复”，核对私聊卡片后再发送。"
+          : "尚未执行修改。可以直接回复排查要求，或说“给我出个修复方案”。"),
         "takeover",
       );
       if (message) this.linked.set(message, id);
@@ -1914,6 +2084,7 @@ export class GroupPolicyRuntime {
         if (live.escalation?.takeover?.source === r.source)
           live.escalation = {
             facts: live.escalation.facts,
+            summary: live.escalation.summary,
             links: live.escalation.links,
             prior: live.escalation.prior,
           };
@@ -1929,6 +2100,13 @@ export class GroupPolicyRuntime {
         if (!sent?.chatId || !sent.messageId || live?.escalation?.handoff !== "owner_agent" ||
             live.escalation.takeover?.source !== r.source || (await this.checkCase(live, r.actor)) !== untrusted)
           throw Error("Unverified case handoff");
+        const notice = { chatId: sent.chatId, messageId: sent.messageId, label };
+        this.proposals.update((all) => {
+          const current = all[id]!;
+          if (current.state !== "pending" || current.escalation?.owner !== r.actor) throw Error("Case changed");
+          current.escalation.notice = notice;
+          return all;
+        });
         await handoff({
           owner: r.actor,
           privateChatId: sent.chatId,
@@ -1950,10 +2128,12 @@ export class GroupPolicyRuntime {
         return "已接管，专项核查暂未完成，请所有者在私聊中继续。";
       }
     }
-    return "所有者已接管此单，尚未执行修改。";
+    return "负责人已接管此单，尚未执行修改。";
   }
 
+  private readonly topics = new WeakMap<FeishuMessage, string>();
   async answer(m: FeishuMessage, topic: string) {
+    if (m.chatType === "group") this.topics.set(m, topic);
     const intent = this.routed.get(m);
     if (intent && m.chatType === "p2p") return this.privateCase(m, intent);
     if (intent && (!this.ctx.owner(m.senderId) || m.senderKind !== "user")) return "无法核实发起人。";

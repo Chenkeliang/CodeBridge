@@ -278,7 +278,7 @@ describe("FeishuBridge streaming", () => {
 
   it("preserves repeated letters split across ACP deltas", async () => {
     const rendered = await renderThroughSdk(["Me", "epo"]);
-    expect(rendered).toContain("✅ **已完成**");
+    expect(rendered).toContain("本轮回复已结束");
     expect(rendered).toContain("Meepo");
   });
 
@@ -289,7 +289,7 @@ describe("FeishuBridge streaming", () => {
       "5382",
       "277A",
     ]);
-    expect(rendered).toContain("✅ **已完成**");
+    expect(rendered).toContain("本轮回复已结束");
     expect(rendered).toContain("6928188209255382277A");
   });
 
@@ -417,7 +417,7 @@ describe("FeishuBridge streaming", () => {
 
     releaseAgent();
     await running;
-    expect(rendered).toContain("✅ **已完成**");
+    expect(rendered).toContain("本轮回复已结束");
     expect(rendered).toContain("全部完成");
   });
 
@@ -510,7 +510,7 @@ describe("FeishuBridge streaming", () => {
 
     releaseAgent();
     await running;
-    expect(rendered).toContain("✅ **已完成**");
+    expect(rendered).toContain("本轮回复已结束");
     expect(rendered).toContain("已处理完成");
   });
 
@@ -584,7 +584,7 @@ describe("FeishuBridge streaming", () => {
     releaseAgent();
     await running;
     expect(notices).toHaveLength(0);
-    expect(contents.at(-1)).toContain("✅ **已完成**");
+    expect(contents.at(-1)).toContain("本轮回复已结束");
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -654,7 +654,7 @@ describe("FeishuBridge streaming", () => {
 
     releaseAgent();
     await running;
-    expect(rendered).toContain("✅ **已完成**");
+    expect(rendered).toContain("本轮回复已结束");
     expect(rendered).toContain("任务完成");
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -752,7 +752,7 @@ describe("FeishuBridge streaming", () => {
     releaseAgent();
     await running;
 
-    expect(rendered).toContain("✅ **已完成**");
+    expect(rendered).toContain("本轮回复已结束");
     expect(rendered).toContain("最终结果仍然送达");
     expect(logs).toContain(
       "飞书任务状态刷新失败（不影响 Agent 运行）：temporary card error",
@@ -830,7 +830,7 @@ describe("FeishuBridge streaming", () => {
     expect(runSettled).toBe(false);
     releaseStatusWrite();
     await running;
-    expect(rendered).toContain("✅ **已完成**");
+    expect(rendered).toContain("本轮回复已结束");
     expect(rendered).toContain("最终结果");
     expect(vi.getTimerCount()).toBe(0);
   });

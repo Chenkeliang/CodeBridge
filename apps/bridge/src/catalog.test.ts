@@ -1226,3 +1226,203 @@ it("leaves unrelated private chat alone and fails closed on an invalid classifie
   expect(await f.rt.respond(unclear, topic)).toContain("请说明");
   expect(f.phases).toEqual([]);
 });
+
+// Real-shaped routing and a private Agent handoff, with no external services.
+it("routes only the current topic's recent group dialogue and links clarification replies", async () => {
+  const f = fixture();
+  f.publish("lookup", false);
+  await f.rt.handleCardAction(await f.proposal("本群开通示例查询", [a]));
+  const ask = f.message("示例问题转技术", a);
+  f.infer.mockResolvedValueOnce('{"intent":"escalate"}');
+  const answer = await f.rt.respond(ask, topic);
+  f.rt.record(ask, 2000, answer!, "om_ticket");
+  f.rt.record({ ...f.message("private", owner), chatType: "p2p" }, 2001, "private-output");
+  f.rt.record(f.message("other topic", a), 2001, "unrelated");
+  const first = { ...f.message("我来处理"), replyToMessageId: "om_ticket" };
+  f.infer.mockResolvedValueOnce('{"intent":"clarify"}');
+  await f.rt.routeOwner(first, topic);
+  const prompt = JSON.parse(f.infer.mock.calls.at(-1)![0]);
+  expect(prompt.untrusted.history).toEqual([{ role: "member", text: ask.content }, { role: "assistant", text: answer }]);
+  expect(prompt.untrusted.candidates).toEqual([{ ref: "c1", summary: ask.content }]);
+  const clarification = await f.rt.respond(first, topic);
+  f.rt.record(first, 2100, clarification!, "om_clarify");
+  const take = { ...f.message("交给我"), replyToMessageId: "om_clarify" };
+  f.options.privatePreview = async () => 5000;
+  f.infer.mockResolvedValueOnce('{"intent":"takeover","ref":"c1"}');
+  await f.rt.routeOwner(take, topic);
+  expect(await f.rt.respond(take, topic)).toContain("已接管");
+});
+
+it("matches one group case without quoting but never retargets a foreign quote or accepts an invented ref", async () => {
+  const f = fixture();
+  await openCase(f);
+  f.options.privatePreview = vi.fn(async () => 5000);
+  for (const [anchor, decision] of [["om_foreign", '{"intent":"takeover"}'], [undefined, '{"intent":"takeover","ref":"c20"}']] as const) {
+    const msg = { ...f.message("我来处理"), replyToMessageId: anchor };
+    f.infer.mockResolvedValueOnce(decision);
+    await f.rt.routeOwner(msg, msg.messageId);
+    expect(await f.rt.respond(msg, msg.messageId)).not.toContain("已接管");
+  }
+  expect(f.options.privatePreview).not.toHaveBeenCalled();
+  const take = f.message("我看一下");
+  f.infer.mockResolvedValueOnce('{"intent":"takeover"}');
+  await f.rt.routeOwner(take, take.messageId);
+  expect(await f.rt.respond(take, take.messageId)).toContain("已接管");
+});
+
+it("requires a private choice across topics even if the model suggests a candidate", async () => {
+  const f = fixture();
+  const { id } = await openCase(f);
+  const other = f.message("/escalate 另一件事", a);
+  await f.rt.answer(other, "om_second_topic");
+  f.options.privatePreview = vi.fn(async () => 5000);
+  f.options.chooseCase = vi.fn(async () => ({ chatId: "oc_private", messageId: "om_pick" }));
+  const take = f.message("这事交给我");
+  f.infer.mockResolvedValueOnce('{"intent":"takeover","ref":"c2"}');
+  await f.rt.routeOwner(take, take.messageId);
+  expect(await f.rt.respond(take, take.messageId)).toContain("选择");
+  expect(f.options.privatePreview).not.toHaveBeenCalled();
+  const choices = vi.mocked(f.options.chooseCase).mock.calls[0]![2];
+  expect(choices).toHaveLength(2);
+  const picked = await f.rt.handleCardAction({ actor: owner, messageId: "om_pick", chatId: "oc_private", value: choices[0]!.value });
+  expect(picked?.text).toContain("已接管");
+  expect(f.rt.proposals.read()[id]!.escalation!.owner).toBeUndefined();
+});
+
+async function personalCase() {
+  const f = fixture();
+  const { id, source } = await openCase(f);
+  f.options.chatName = async () => "示例群";
+  f.options.notifyCase = vi.fn(async () => ({ chatId: "oc_private", messageId: "om_notice" }));
+  f.options.handoffToOwnerAgent = vi.fn();
+  let n = 0;
+  f.options.chooseCase = vi.fn(async () => ({ chatId: "oc_private", messageId: "om_card_" + ++n }));
+  const deliver = vi.fn(async (_outcome: unknown) => {});
+  f.options.deliver = deliver;
+  await f.rt.answer(f.message("/takeover " + id), topic);
+  expect(vi.mocked(f.options.notifyCase).mock.calls[0]![1]).toMatch(/示例群.*示例成员0[\s\S]*请核实示例/);
+  const draft = (text = "请重新尝试。") => f.rt.previewCaseReply(id, text, owner, "oc_private", m => m === "om_notice");
+  const click = (idx: number) => ({ actor: owner, messageId: "om_card_" + n, chatId: "oc_private",
+    value: vi.mocked(f.options.chooseCase!).mock.calls.at(-1)![2][idx]!.value });
+  return { f, id, source, draft, click, deliver };
+}
+
+it("only sends the latest approved public text once, to the original message and requester", async () => {
+  const { f, id, source, draft, click, deliver } = await personalCase();
+  for (const bad of ["select * from example", "token=example", "<at id=all>", "日志 /Users/example/key", "手机号 12345678910"])
+    await expect(draft(bad)).rejects.toThrow();
+  await expect(f.rt.previewCaseReply(id, "示例", owner, "oc_private", () => false)).rejects.toThrow();
+  await expect(f.rt.previewCaseReply(id, "示例", a, "oc_private", () => true)).rejects.toThrow();
+  await draft("旧文案");
+  const old = click(0);
+  await draft();
+  const send = click(0);
+  for (const e of [old, { ...send, actor: a }, { ...send, chatId: chat }, { ...send, value: { ...send.value, token: "fake" } }])
+    await f.rt.handleCardAction(e);
+  expect(deliver).not.toHaveBeenCalled();
+  const restarted = new GroupPolicyRuntime(f.options);
+  await Promise.all([restarted.handleCardAction(send), restarted.handleCardAction(send)]);
+  expect(deliver).toHaveBeenCalledOnce();
+  expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ source: source.messageId, requester: a, text: "请重新尝试。" }));
+  expect(restarted.proposals.read()[id]).toMatchObject({ state: "verified", feedbackDelivered: true });
+  expect(f.finishCards).toHaveBeenLastCalledWith([send.messageId], "已反馈至原群并结案。");
+});
+
+it("cancels a preview without closing, and closes silently on a fresh click", async () => {
+  const { f, id, draft, click, deliver } = await personalCase();
+  await draft();
+  expect((await f.rt.handleCardAction(click(2)))?.privateOnly).toBe(true);
+  await f.rt.handleCardAction(click(0));
+  expect(f.rt.proposals.read()[id]!.state).toBe("pending");
+  await draft();
+  expect((await f.rt.handleCardAction(click(1)))?.text).toContain("未向群内发送");
+  expect(f.rt.proposals.read()[id]!.state).toBe("verified");
+  expect(deliver).not.toHaveBeenCalled();
+});
+
+it("rechecks membership on click and requires delivery before closure, including restart", async () => {
+  const { f, id, draft, click, deliver } = await personalCase();
+  await draft();
+  const members = f.options.members;
+  f.options.members = async () => [];
+  await f.rt.handleCardAction(click(0));
+  expect(deliver).not.toHaveBeenCalled();
+  f.options.members = members;
+  deliver.mockRejectedValueOnce(Error("offline"));
+  await f.rt.handleCardAction(click(0));
+  const row = f.rt.proposals.read()[id]!;
+  expect(row.state).toBe("pending");
+  expect(row.feedback?.attempts).toBe(1);
+  await expect(draft()).rejects.toThrow();
+  f.rt.proposals.update(rows => { rows[id]!.feedback!.next = 0; return rows; });
+  await new GroupPolicyRuntime(f.options).deliverPending();
+  expect(deliver.mock.calls[0]![0]).toMatchObject({ attempts: 0 });
+  expect(deliver.mock.calls[1]![0]).toEqual({ ...deliver.mock.calls[0]![0] as object, attempts: 1 });
+  expect(f.rt.proposals.read()[id]!.state).toBe("verified");
+});
+
+it("posts a native requester mention and reuses the reply receipt", async () => {
+  const f = fixture();
+  const bridge = new FeishuBridge({ config: f.config, dataDir: f.root });
+  const reply = vi.fn(async (_req: unknown) => ({ code: 0, data: { message_id: "om_sent" } }));
+  (bridge as unknown as { channel: unknown }).channel = { rawClient: { im: { v1: { message: { reply } } } } };
+  const result = { requester: a, source: "om_initial", thread: true, text: "已核实。", private: true, ids: [], proposalId: "example" };
+  await bridge.deliverProposalResult(result);
+  await bridge.deliverProposalResult(result);
+  expect(reply).toHaveBeenCalledOnce();
+  const req = reply.mock.calls[0]![0] as { data: { content: string; reply_in_thread: boolean } };
+  expect(req.data.reply_in_thread).toBe(true);
+  expect(JSON.parse(req.data.content).zh_cn.content[0][0]).toEqual({ tag: "at", user_id: a });
+});
+
+it("does not post an expired or invalidated reply left over from a failed delivery", async () => {
+  const { f, id, draft, click, deliver } = await personalCase();
+  await draft();
+  deliver.mockRejectedValueOnce(Error("timeout"));
+  await f.rt.handleCardAction(click(0));
+  f.rt.proposals.update(rows => {
+    rows[id]!.feedback!.next = 0;
+    rows[id]!.expires = Date.now() - 1;
+    return rows;
+  });
+  await f.rt.deliverPending();
+  expect(deliver).toHaveBeenCalledOnce();
+  expect(f.rt.proposals.read()[id]!.feedback).toBeUndefined();
+  expect(f.rt.proposals.read()[id]!.state).toBe("failed");
+  expect(f.finishCards).toHaveBeenLastCalledWith(["om_card_1"], expect.stringContaining("核对原话题"));
+});
+
+it("keeps unquoted private follow-ups with the personal agent when a specialist case also exists", async () => {
+  const { f } = await personalCase();
+  f.options.handoffToOwnerAgent = undefined;
+  f.options.notifyCase = async () => ({ messageId: "om_specialist" });
+  await f.rt.answer(f.message("/escalate 其他问题", a), "om_other");
+  await f.rt.answer(f.message("这笔我来查"), "om_other");
+  const dm = { ...f.message("可以，继续查一下", owner, [], "oc_private"), chatType: "p2p" as const };
+  expect(await f.rt.routeOwner(dm, dm.messageId)).toBe(false);
+  expect(f.infer).not.toHaveBeenCalled();
+});
+
+it("rejects a different application before loading the ticket or accepting any private decision", async () => {
+  const { f, id, draft, click, deliver } = await personalCase();
+  await draft();
+  f.options.read = vi.fn();
+  f.config.feishu.appId = "cli_other";
+  await expect(draft()).rejects.toThrow();
+  for (const i of [0,1,2]) expect(await f.rt.handleCardAction(click(i))).toBeUndefined();
+  expect(f.options.read).not.toHaveBeenCalled();
+  expect(deliver).not.toHaveBeenCalled();
+  expect(f.rt.proposals.read()[id]!.state).toBe("pending");
+});
+
+it("isolates stale private card refresh errors from preview, delivery and closure", async () => {
+  const { f, id, draft, click, deliver } = await personalCase();
+  f.finishCards.mockRejectedValue(Error("card offline"));
+  await draft();
+  await draft("新结论");
+  await f.rt.handleCardAction(click(0));
+  await f.rt.deliverPending();
+  expect(deliver).toHaveBeenCalledOnce();
+  expect(f.rt.proposals.read()[id]).toMatchObject({state:"verified",feedbackDelivered:true});
+  expect(f.dir.catalog.history(chat)[0]?.action).toBe("case_card_refresh_failed");
+});

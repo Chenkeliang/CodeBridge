@@ -254,6 +254,7 @@ program
     const groups = new GroupPolicyRuntime({
       config: () => store.get(), dataDir, policy: policyEngine, owner:isHostOwner, directory,
       ownerId:()=>store.get().access?.superAdmin??store.get().access?.admins?.find(isHostOwner),
+      chatName: async chat => bridge?.caseChatName(chat),
       sendPrivateCard:async(actor,text,button)=>{
         if(!bridge)throw Error("Feishu unavailable");
         const delivery=await bridge.sendProposalCard(actor,text,button);
@@ -707,6 +708,7 @@ program
     });
     const apiApp = createBridgeApp(
         {
+          previewCaseReply: (...args) => groups.previewCaseReply(...args),
           closeOutboundAlert: (chatId, topicId, reason, context) => alertMonitor
             ? alertMonitor.closeFromRun(chatId, topicId, reason, context)
             : Promise.reject(new Error("告警监控未配置")),

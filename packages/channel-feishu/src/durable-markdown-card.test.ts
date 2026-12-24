@@ -39,7 +39,7 @@ describe("durable task cards", () => {
       const finalizing = card.finalize("succeeded");
       await vi.advanceTimersByTimeAsync(500);
       await finalizing;
-      expect(JSON.stringify(update.mock.calls.at(-1))).toContain("已完成");
+      expect(JSON.stringify(update.mock.calls.at(-1))).toContain("本轮回复已结束");
       expect(JSON.stringify(update.mock.calls.at(-1))).toContain("图片地址：/private/tmp/screenshot.png");
       expect(host.clearPendingStream).toHaveBeenCalledWith("message-1");
     } finally {
@@ -69,7 +69,7 @@ describe("durable task cards", () => {
     const finalizing = card.finalize("succeeded");
     await vi.advanceTimersByTimeAsync(500);
     await finalizing;
-    expect(JSON.stringify(update.mock.calls.at(-1))).toContain("已完成");
+    expect(JSON.stringify(update.mock.calls.at(-1))).toContain("本轮回复已结束");
     expect(JSON.stringify(update.mock.calls.at(-1))).toContain("最终答案");
     expect(update.mock.calls.every(([id]) => id === "entity-1")).toBe(true);
     expect(f.reply).toHaveBeenCalledTimes(1);

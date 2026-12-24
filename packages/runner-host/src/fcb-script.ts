@@ -74,6 +74,8 @@ async function main() {
       runId,
       markdown: rest.join(" "),
     });
+  } else if (cmd === "case" && rest[0] === "preview" && rest.length === 3) {
+    await post("/outbound/case-preview", {runId, caseId: rest[1], text: rest[2]});
   } else if (cmd === "feishu") {
     await post("/v1/feishu-cli/exec", { runId, args: rest });
   } else if (cmd === "mention" && rest[0] === "--bot") {

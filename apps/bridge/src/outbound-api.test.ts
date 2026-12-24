@@ -221,6 +221,31 @@ skillApp
 });
 
 describe("Run-bound outbound routing", () => {
+  it("accepts case previews only in the private Feishu session bound to the notice", async () => {
+    let conversationId = "oc_example_private|";
+    let sessionId = "s";
+    const store = {
+      getRun: () => ({ id: "run", status: "running", turnId: "t", sessionId: "s" }),
+      getTurn: () => ({ message: { actorRef: { channel: "feishu", id: "ou_owner" } } }),
+      listDeliveries: (channel: string, _surface?: string, source?: string) => channel !== "feishu" ? [] : [
+        { runId: "run", turnId: "t", conversationId, sessionId, replyToMessageId: source ?? "om_reply" },
+      ],
+    } as unknown as SqliteEventStore;
+    const { bridge } = makeApp({ previewCaseReply: async (_, text, actor, chat, bound) => {
+      expect([text, actor, chat]).toEqual(["请核实", "ou_owner", "oc_example_private"]);
+      if (!bound("om_notice")) throw Error("wrong session");
+    } });
+    const app = createOutboundApp(bridge, TOKEN, { workItemStore: store });
+    const request = (extra = {}) => app.request(post("/outbound/case-preview",
+      { runId: "run", caseId: "f".repeat(24), text: "请核实", ...extra }));
+    expect((await request()).status).toBe(200);
+    expect((await request({chatId:"oc_other"})).status).toBe(403);
+    sessionId = "different";
+    expect((await request()).status).toBe(403);
+    conversationId = "oc_example_group|om_topic";
+    expect((await request()).status).toBe(403);
+  });
+
   function storeFor(conversationId = "oc_source|om_topic", channel = "feishu") {
     return {
       getRun: (id: string) => id === "run_current" ? { id, turnId: "turn_current", status: "running" } : undefined,

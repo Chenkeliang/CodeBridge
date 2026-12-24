@@ -136,7 +136,7 @@ export const CapabilityPackageSchema = z
 export type CapabilityPackage = z.infer<typeof CapabilityPackageSchema>;
 
 /** A blocked preview must not result in a confirmable proposal. */
-export function enforceOutputGate(m: CapabilityPackage, value: unknown) {
+export function enforceOutputGate(m: Pick<CapabilityPackage, "outputGate">, value: unknown) {
   if (
     typeof value !== "string" ||
     !value.trim() ||

@@ -233,7 +233,7 @@ describe("FeishuSessionWatcher", () => {
       }
       expect(ingress.completeDelivery).toHaveBeenCalledTimes(2);
       const final = JSON.stringify(vi.mocked(host.updateCard).mock.calls.at(-1));
-      expect(final).toContain("已完成");
+      expect(final).toContain("本轮回复已结束");
       expect(final).toContain("图片地址：/private/tmp/screenshot.png");
     } finally {
       w.abort();
@@ -305,7 +305,7 @@ describe("FeishuSessionWatcher", () => {
     await w.reconcileDelivery(delivery("succeeded"), turn(), "connected");
 
     const final = JSON.stringify(vi.mocked(host.updateCard).mock.calls.at(-1));
-    expect(final).toContain("✅ **已完成**");
+    expect(final).toContain("本轮回复已结束");
     expect(final).toContain("persisted final answer");
     expect(final).not.toContain("本次无输出");
     expect(final).not.toContain("0 / 1");
@@ -430,7 +430,7 @@ describe("FeishuSessionWatcher", () => {
     await w.reconcileDelivery(delivery("running"), turn(), "connected");
 
     expect(JSON.stringify(vi.mocked(host.updateCard).mock.calls.at(-1))).toContain(
-      "✅ **已完成**",
+      "本轮回复已结束",
     );
     expect(vi.mocked(host.updateCard).mock.calls.length).toBe(writes);
     w.abort();
@@ -626,7 +626,7 @@ describe("FeishuSessionWatcher", () => {
         body: {
           elements: expect.arrayContaining([expect.objectContaining({
             element_id: "status",
-            content: expect.stringContaining("✅ **已完成**"),
+            content: expect.stringContaining("本轮回复已结束"),
           })]),
         },
       }),
@@ -740,7 +740,7 @@ describe("FeishuSessionWatcher", () => {
   });
 
   it.each([
-    ["RUN_SUCCEEDED", "✅ **已完成**"],
+    ["RUN_SUCCEEDED", "本轮回复已结束"],
     ["RUN_FAILED", "❌ **已失败**"],
     ["RUN_CANCELLED", "⏹ **已停止**"],
     ["RUN_INTERRUPTED", "⚠️ **已中断**"],
@@ -986,7 +986,7 @@ describe("FeishuRunCard", () => {
     });
     await card.finalize("succeeded");
 
-    expect(contents.at(-1)).toContain("✅ **已完成**");
+    expect(contents.at(-1)).toContain("本轮回复已结束");
     expect(contents.at(-1)).toContain("最终结果");
     expect(sendMarkdown).not.toHaveBeenCalled();
   });
@@ -1030,7 +1030,7 @@ describe("FeishuRunCard", () => {
     await card.finalize("succeeded");
     await vi.advanceTimersByTimeAsync(1);
 
-    expect(rendered).toContain("✅ **已完成**");
+    expect(rendered).toContain("本轮回复已结束");
     expect(sendMarkdown).not.toHaveBeenCalled();
   });
 
@@ -1124,7 +1124,7 @@ describe("FeishuRunCard", () => {
     });
     await card.finalize("succeeded");
 
-    expect(contents.at(-1)).toContain("✅ **已完成**");
+    expect(contents.at(-1)).toContain("本轮回复已结束");
     expect(contents.at(-1)).toContain("已处理完成");
   });
 

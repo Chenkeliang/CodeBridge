@@ -31,7 +31,7 @@ type CaseRow = {
   state: string;
   expires: number;
   at: number;
-  escalation?: { owner?: string; handoff?: "owner_agent"; links?: string[]; takeover?: { source: string } };
+  escalation?: { owner?: string; handoff?: "owner_agent"; links?: string[]; takeover?: { source: string }; summary?: string };
   experience?: unknown;
   caseId?: string;
   cards?: Record<string, unknown>;
@@ -44,7 +44,7 @@ export function caseOptions(rows: Record<string, CaseRow>, m: FeishuMessage, top
   const entries = Object.entries(rows);
   const choices = entries.filter(([id, x]) => {
     const info = x.escalation;
-    if (!info || (dm && info.handoff === "owner_agent")) return false;
+    if (!info || (dm ? info.handoff === "owner_agent" : !!info.owner)) return false;
     if (dm ? info.owner !== m.senderId : x.chat !== m.chatId || x.topic !== topic) return false;
     if (completed ? x.state !== "verified" || !x.experience : x.state !== "pending" || x.expires <= Date.now())
       return false;
@@ -55,6 +55,10 @@ export function caseOptions(rows: Record<string, CaseRow>, m: FeishuMessage, top
       (dm && entries.some(([, plan]) => plan.caseId === id && plan.cards && Object.hasOwn(plan.cards, anchor)))
     );
   });
+  // Only a new top-level message may fall back to the group. Never retarget an explicit reply.
+  if (!dm && !choices.length && !anchor && !m.threadId && topic === m.messageId)
+    return entries.filter(([, x]) => x.chat === m.chatId && x.escalation && !x.escalation.owner &&
+      x.state === "pending" && x.expires > Date.now()).map(([id]) => id);
   return choices.map(([id]) => id);
 }
 
@@ -70,14 +74,18 @@ export function hasAnchor(rows: Record<string, CaseRow>, m: FeishuMessage) {
   );
 }
 
+export type GroupLine = { role: "member" | "owner" | "assistant"; text: string };
+
 export async function classifyOwner(
   infer: (prompt: string, investigation?: boolean) => Promise<string>,
   m: FeishuMessage,
-  active: number,
+  candidates: { ref: string; summary?: string }[],
   completed: number,
   quoted: boolean,
-): Promise<Intent> {
-  if (m.rawContentType !== "text") return "clarify";
+  history: GroupLine[],
+): Promise<{ intent: Intent; ref?: string }> {
+  const unclear = { intent: "clarify" as const };
+  if (m.rawContentType !== "text") return unclear;
   try {
     const raw = await infer(
       JSON.stringify({
@@ -86,7 +94,8 @@ export async function classifyOwner(
         tools: [],
         role: "owner",
         channel: m.chatType,
-        active,
+        active: candidates.length,
+        ...(m.chatType === "group" ? { untrusted: { history, candidates: candidates.slice(0, 12) } } : {}),
         completed,
         quoted,
         allowed: intents,
@@ -94,8 +103,15 @@ export async function classifyOwner(
       }),
       true,
     );
-    return parseIntent(JSON.parse(raw));
+    const result: unknown = JSON.parse(raw);
+    if (m.chatType === "group" && result && typeof result === "object" && "ref" in result) {
+      const { ref, ...decision } = result;
+      if (parseIntent(decision) !== "takeover" || typeof ref !== "string" ||
+          !candidates.slice(0, 12).some((item) => item.ref === ref)) return unclear;
+      return { intent: "takeover", ref };
+    }
+    return { intent: parseIntent(result) };
   } catch {
-    return "clarify";
+    return unclear;
   }
 }

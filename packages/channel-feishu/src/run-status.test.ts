@@ -80,9 +80,7 @@ describe("Feishu run status", () => {
     }, 91_000)).toBe(true);
 
     const rendered = renderFeishuRunStatus(status, 99_000);
-    expectStableFourLineStatus(rendered);
-    expect(rendered).toContain("任务状态：✅ **已完成**");
-    expect(rendered).toContain("运行时长：4 秒");
+    expect(rendered).toBe("本轮回复已结束 · 用时 4 秒");
     expect(applyRunSnapshot(status, {
       status: "running",
       createdAt: new Date(1_000).toISOString(),
@@ -95,7 +93,7 @@ describe("Feishu run status", () => {
     expect(status.state).toBe("succeeded");
   });
 
-  it("keeps multiline terminal reasons inside the fourth status line", () => {
+  it("keeps the failure reason without the live activity footer", () => {
     const status = createFeishuRunStatus(1_000);
     applyRunSnapshot(status, {
       status: "failed",
@@ -107,14 +105,13 @@ describe("Feishu run status", () => {
       sessionQueueState: "ready",
     }, 5_000);
 
-    const lines = expectStableFourLineStatus(
-      renderFeishuRunStatus(status, 99_000),
+    expect(renderFeishuRunStatus(status, 99_000)).toBe(
+      "❌ **已失败** · 用时 4 秒\n原因：request failed retry exhausted",
     );
-    expect(lines[3]).toBe("当前阶段：request failed retry exhausted");
   });
 
   it.each([
-    ["succeeded", "✅ **已完成**"],
+    ["succeeded", "本轮回复已结束"],
     ["failed", "❌ **已失败**"],
     ["cancelled", "⏹ **已停止**"],
     ["interrupted", "⚠️ **已中断**"],
@@ -129,10 +126,8 @@ describe("Feishu run status", () => {
     expect(finishFeishuRunStatus(status, state, 5_000)).toBe(true);
     const rendered = renderFeishuRunStatus(status, 99_000);
 
-    expectStableFourLineStatus(rendered);
-    expect(rendered).toContain(`任务状态：${title}`);
-    expect(rendered).toContain("运行时长：4 秒");
-    expect(rendered).toContain("当前阶段：生成最终回复");
+    expect(rendered).toBe(`${title} · 用时 4 秒`);
+    expect(rendered).not.toMatch(/当前阶段|生成最终回复|最近任务事件|已完成/);
     expect(rendered).not.toContain("最近状态核验：");
     expect(rendered).not.toContain("最终阶段：");
     expect(rendered).not.toContain("最近确认活动");

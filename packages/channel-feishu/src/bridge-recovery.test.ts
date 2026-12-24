@@ -189,7 +189,7 @@ describe("FeishuBridge interrupted stream recovery", () => {
     expect(JSON.stringify(
       channel.rawClient.cardkit.v1.card.update.mock.calls[0]?.[0],
     )).toContain(
-      "✅ **已完成**",
+      "本轮回复已结束",
     );
     const writes = JSON.stringify(
       [channel.rawClient.cardkit.v1.card.update.mock.calls,

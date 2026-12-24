@@ -119,6 +119,11 @@ it("fcb send sends Run identity and absolute path, never a guessed chat", async 
       env: { ...process.env, FCB_API: `http://127.0.0.1:${address.port}`, FCB_TOKEN: "token", FCB_RUN_ID: "run_current", FCB_CHAT_ID: "conv_wrong", FCB_TOPIC_ID: "wrong" },
     });
     expect(received).toEqual({ runId: "run_current", path: path.join(await fs.realpath(dataDir), "report.xlsx") });
+    await executeFile(path.join(binDir, "fcb"), ["case", "preview", "a".repeat(24), "请重试"], {
+      cwd: dataDir,
+      env: { ...process.env, FCB_API: `http://127.0.0.1:${address.port}`, FCB_TOKEN: "token", FCB_RUN_ID: "run_current" },
+    });
+    expect(received).toEqual({ runId: "run_current", caseId: "a".repeat(24), text: "请重试" });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

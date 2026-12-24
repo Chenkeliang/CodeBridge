@@ -8,6 +8,7 @@ import type { RunExecutor } from "@codebridge/run-executor";
 
 /** 出站 API 依赖的最小 Bridge 能力面 */
 export interface OutboundBridge {
+  previewCaseReply?(id: string, text: string, owner: string, chat: string, bound: (notice: string) => boolean): Promise<void>;
   closeOutboundAlert?(chatId: string, topicId: string, reason: string, context: { actorId: string; sourceMessageId: string; runId: string; isCurrent: () => boolean; closure?: AlertClosureRequest; ruleId?: string }): Promise<AlertClosureResult>;
   setOutboundAlertStatus?(chatId: string, topicId: string, status: string, summary: string, notify?: string | string[], sourceMessageId?: string): Promise<void>;
   sendOutboundFile(
@@ -204,6 +205,28 @@ export function createOutboundApp(
       return c.json({ error: error instanceof Error ? error.message : String(error) }, error && typeof error === "object" && "status" in error && error.status === 403 ? 403 : 400);
     } finally {
       console.info(JSON.stringify({ event: "feishu_cli_exec", runId, command, status, ms: Math.round(performance.now() - started) }));
+    }
+  });
+
+  app.post("/outbound/case-preview", async (c) => {
+    const store = options.workItemStore;
+    const target = resolvedTargets.get(c.req.raw);
+    const body = await c.req.json().catch(() => null);
+    if (!store || !bridge.previewCaseReply || !target?.sourceMessageId || target.topicId ||
+        !body || typeof body.caseId !== "string" || !/^[a-f0-9]{24}$/.test(body.caseId) ||
+        typeof body.text !== "string" || Object.keys(body).some(k => !["runId","caseId","text"].includes(k)) ||
+        options.taskTarget?.(body.runId)) return c.json({error:"需要当前接管私聊中的任务。"},403);
+    const run = store.getRun(body.runId);
+    const actor = run?.turnId && store.getTurn(run.turnId)?.message.actorRef;
+    if (!run?.sessionId || !actor || actor.channel !== "feishu") return c.json({error:"无法核实私聊身份。"},403);
+    const bound = (notice: string) => store.getRun(run.id)?.status === "running" &&
+      store.listDeliveries("feishu", undefined, notice).some(d => d.replyToMessageId === notice &&
+        d.sessionId === run.sessionId && d.conversationId === target.chatId + "|");
+    try {
+      await bridge.previewCaseReply(body.caseId, body.text, actor.id, target.chatId, bound);
+      return c.json({ok:true, message:"已发送私聊预览，尚未回群或结案。"});
+    } catch {
+      return c.json({error:"预览未获确认，请核对当前工单、私聊会话和脱敏内容。"},403);
     }
   });
 

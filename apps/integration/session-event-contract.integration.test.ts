@@ -260,7 +260,8 @@ describe("Session event wire contract integration", () => {
       ]));
       const writes = JSON.stringify([feishu.rawClient.cardkit.v1.card.update.mock.calls, feishu.rawClient.cardkit.v1.cardElement.update.mock.calls, feishu.rawClient.cardkit.v1.card.settings.mock.calls]);
       expect(writes).toContain("真实持久化的最终答案");
-      expect(writes).toContain("✅ **已完成**");
+      expect(writes).toContain("本轮回复已结束 · 用时");
+      expect(writes).not.toContain("✅ **已完成**");
       expect(writes).not.toContain("结果恢复中");
       expect(writes).not.toContain("本次无输出");
     } finally {
@@ -314,7 +315,8 @@ describe("Session event wire contract integration", () => {
       }));
       const writes = JSON.stringify([feishu.rawClient.cardkit.v1.card.update.mock.calls, feishu.rawClient.cardkit.v1.cardElement.update.mock.calls, feishu.rawClient.cardkit.v1.card.settings.mock.calls]);
       expect(writes).toContain("实时 SSE 的最终答案");
-      expect(writes).toContain("✅ **已完成**");
+      expect(writes).toContain("本轮回复已结束 · 用时");
+      expect(writes).not.toContain("✅ **已完成**");
       expect(writes).not.toContain("本次无输出");
     } finally {
       await closeFixture(bridge, catalog, workItems);
