@@ -137,6 +137,7 @@ program
       config: current, dataDir,
       isHostOwner,
       groupCommand: m => groups.groupCommand(m),
+      routeOwner: (m,topic)=>groups.routeOwner(m,topic),
       proposalButtons: (m,reply)=>groups.buttons(m,reply),
       handleCard: event=>{
         directory.catalog.audit("card.action.trigger","",{appId:current.feishu.appId});
@@ -146,8 +147,8 @@ program
         groups.departed(chat,users);
         directory.catalog.audit("im.chat.member.user.deleted_v1",chat,{appId:current.feishu.appId});
       },
-      collaborate: (message, topicId) => groups.handles(message)
-        ? groups.respond(message, topicId ?? message.messageId) : collaboration.answer(message, topicId),
+      collaborate: (message, topicId, prior) => groups.handles(message)
+        ? groups.respond(message, topicId ?? message.messageId,prior) : collaboration.answer(message, topicId),
       onCollaborationReply: (message, sent, reply) => {
         if (groups.handles(message)) groups.record(message,sent.displayedThrough,reply,sent.messageId);
         else collaboration.recordReply(message, sent, reply);
@@ -266,6 +267,14 @@ program
       finishCards:async(ids,status)=>bridge?.updateProposalCards(ids,status),
       members: async chat => await bridge?.listManagedChatMembers(chat) ?? [],
       read: async id => bridge?.readAlertUserMessage(id),
+      chooseCase:async(actor,heading,choices)=>{
+        if(!bridge)throw Error("Feishu unavailable");
+        return bridge.sendCaseChoices(actor,heading,choices);
+      },
+      notifyCase: async (actor,text,key)=>{
+        if(!bridge)throw Error("Feishu unavailable");
+        return bridge.sendCaseNotice(actor,text,key);
+      },
       privatePreview: async (actor, text) => {
         if (!bridge) throw Error("Feishu unavailable");
         return bridge.sendPrivatePreview(actor, text);
@@ -279,10 +288,10 @@ program
           return c;
         });
       },
-      infer: async prompt => {
+      infer: async (prompt, investigation) => {
         let answer="";
         for await (const e of runnerClient.run({
-          runId:"collab_"+crypto.randomUUID(),sessionKey:{chatId:"group-policy",backendId:"feishu-collaboration",cwd:""},
+          runId:"collab_"+crypto.randomUUID(),sessionKey:{chatId:"group-policy",backendId:investigation?"owner-investigation":"feishu-collaboration",cwd:""},
           model:store.get().access?.collaborationModel,prompt,
         },{signal:AbortSignal.timeout(95_000)})) {
           if (e.type==="error") throw Error("group inference failed");

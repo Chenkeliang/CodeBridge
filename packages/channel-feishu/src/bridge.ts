@@ -89,12 +89,24 @@ export interface FeishuMention {
   isBot?: boolean;
 }
 
-type CardButtons = { kind:"group_proposal";proposalId:string;token:string };
+type CardButtons = { kind:"group_proposal";proposalId:string;token:string;canContinue?:boolean };
 function proposalCard(text:string,buttons?:CardButtons) {
+  if (buttons && !buttons.canContinue) {
+    // The plain text transport keeps its fallback. Interactive cards need only the controls.
+    text = text.replace(/\n确认人请在原话题回复 \/group-confirm ([a-f0-9]{24})（(\d+) 秒内有效）。$/u,
+      (line,id,seconds) => id===buttons.proposalId ? "\n请在 "+seconds+" 秒内核对并选择。" : line);
+    text = text.replace(/\n请核对以上完整操作。确认后在原群话题发送以下指令，有效期 (\d+) 秒。不要转发本条消息。\n\/group-confirm ([a-f0-9]{24}) [a-f0-9]{32}$/u,
+      (line,seconds,id) => id===buttons.proposalId ? "\n请核对操作并在 "+seconds+" 秒内选择。请勿转发。" : line);
+  }
   const elements:unknown[]=[{tag:"div",text:{tag:"plain_text",content:text}}];
-  if(buttons)elements.push({ tag:"action",actions:["confirm","cancel"].map((decision,i)=>({
-    tag:"button",text:{tag:"plain_text",content:i?"取消":"确认"},type:i?"default":"primary",value:{...buttons,decision}
-  })) });
+  if (buttons) {
+    const { canContinue, ...value } = buttons;
+    const choices = canContinue ? ["确认执行", "取消", "继续排查"] : ["确认", "取消"];
+    elements.push({ tag:"action",actions:choices.map((content,i)=>({
+      tag:"button",text:{tag:"plain_text",content},type:i?"default":"primary",
+      value:{...value,decision:["confirm","cancel","continue"][i]}
+    })) });
+  }
   return JSON.stringify({config:{wide_screen_mode:true,update_multi:true},elements});
 }
 export interface ProposalResult {
@@ -103,6 +115,7 @@ export interface ProposalResult {
   thread: boolean;
   ids: string[];
   private: boolean;
+  privateOnly?: boolean;
   proposalId: string;
 }
 
@@ -113,7 +126,8 @@ export interface FeishuBridgeOptions {
   isHostOwner?: (senderId: string) => boolean;
   onDeparture?: (chat: string, users: string[]) => void;
   groupCommand?: (msg: FeishuMessage) => boolean;
-  collaborate?: (msg: FeishuMessage, topicId: string | undefined) => Promise<string | null>;
+  routeOwner?: (msg:FeishuMessage,topic:string)=>Promise<boolean>;
+  collaborate?: (msg: FeishuMessage, topicId: string | undefined, prior?:string) => Promise<string | null>;
   onCollaborationReply?: (msg: FeishuMessage, result: { messageId: string; displayedThrough?: number }, reply: string) => void;
   config: AppConfig;
   dataDir: string;
@@ -569,6 +583,7 @@ export class FeishuBridge {
       }
     }
     this.options.onLog?.(
+      /^\s*\/(?:case|escalate)(?:\s|$)/iu.test(content) ? "[inbound] 专项工单指令" :
       `[inbound] ${msg.messageId} ${content.slice(0, 60).replace(/\n/g, " ")}`,
     );
 
@@ -639,12 +654,17 @@ export class FeishuBridge {
     const restricted = !hostOwner && Boolean(collaboration || this.options.isHostOwner || this.config.access?.superAdmin
       || this.config.access?.feishuGrants || this.config.access?.admins?.length);
     const action = /^\/(?:action|confirm-action|my-access)(?:\s|$)/iu.test(msg.content.trim());
-    if (restricted || ((action || this.options.groupCommand?.(msg)) && collaboration)) {
-      const scope = this.chatKey(msg.chatId, msg.messageId);
-      const saved = this.collaborationReplies.read();
-      if (saved[scope]) return;
-      const prior = [msg.replyToMessageId, msg.rootId].map(id => id && saved[this.chatKey(msg.chatId, id)]).find(Boolean);
-      if (prior) topicId = prior.topic;
+    const scope = this.chatKey(msg.chatId, msg.messageId);
+    const saved = this.collaborationReplies.read();
+    const prior = [msg.replyToMessageId, msg.rootId].map(id => id ? saved[this.chatKey(msg.chatId, id)] : undefined).find(Boolean);
+    const boundTopic=prior?prior.topic:topicId;
+    const direct=action || this.options.groupCommand?.(msg);
+    if (saved[scope]) return;
+    const natural = !restricted && !direct && collaboration && this.options.routeOwner && hostOwner &&
+      !this.options.isMaintenance?.() && (isDm || msg.mentionedBot || prior || route.replyingToBot || !resolveRequireMention(policy,msg.chatId)) &&
+      await this.options.routeOwner(msg,boundTopic??msg.messageId);
+    if (restricted || ((direct || natural) && collaboration)) {
+      topicId=boundTopic;
       const root = msg.rootId ?? topicId;
       const alert = Boolean(root && this.options.isAlertMessage?.(msg.chatId, root));
       if (!isDm && !shouldAcceptGroupMessage({
@@ -667,7 +687,7 @@ export class FeishuBridge {
       const adding = progress && setAlertReaction(progress, appId, msg.messageId, "OnIt", ["OnIt"])
         .catch(() => this.options.onLog?.("群协作处理中表情添加失败。"));
       try {
-        const reply = collaboration ? await collaboration(msg, topicId).catch(() => "协作请求未能完成，请联系管理员核对。")
+        const reply = collaboration ? await collaboration(msg, topicId,prior?.source).catch(() => "协作请求未能完成，请联系管理员核对。")
           : "协作问答暂不可用，请联系管理员。";
         if (reply === null) return; // A durable approval receipt owns this reply.
         if (!this.channel) throw new Error("飞书通道未连接");
@@ -1668,7 +1688,9 @@ export class FeishuBridge {
       });
     };
     const delivery = this.finishProposalCards(ids, text);
-    if (result.private) {
+    if (result.privateOnly) {
+      if (!await delivery) throw Error("Private card delivery pending");
+    } else if (result.private) {
       // Only the public outcome belongs in the original group, even if the private card is stale.
       await Promise.all([delivery, receipt()]);
     } else if (!await delivery) {
@@ -1731,6 +1753,17 @@ export class FeishuBridge {
   }
 
   /** Native identities from this app only; no organization-wide search or role inference. */
+  async sendCaseChoices(actor:string,heading:string,choices:{label:string;value:{kind:"case_choice";token:string}}[]){
+    if(!this.channel||!/^ou_\w+$/.test(actor)||!choices.length||choices.length>5)throw Error("Invalid case choice");
+    const content=JSON.stringify({config:{wide_screen_mode:true,update_multi:true},elements:[
+      {tag:"div",text:{tag:"plain_text",content:heading}},
+      ...choices.map(({label,value})=>({tag:"action",actions:[{tag:"button",text:{tag:"plain_text",content:label},type:"default",value}]}))
+    ]});
+    const res=await this.channel.rawClient.im.v1.message.create({params:{receive_id_type:"open_id"},data:{receive_id:actor,msg_type:"interactive",content,uuid:groupPostUuid(content)}});
+    if(res.code!==0||!res.data?.message_id||!res.data.chat_id)throw Error("Choice delivery unverified");
+    return {messageId:res.data.message_id,chatId:res.data.chat_id};
+  }
+
   async sendProposalCard(actor:string,text:string,buttons:CardButtons) {
     if (!this.channel || !/^ou_[a-zA-Z0-9_]+$/.test(actor)) throw Error("Private recipient unavailable");
     const res=await this.channel.rawClient.im.v1.message.create({
@@ -1743,16 +1776,20 @@ export class FeishuBridge {
   }
 
   async sendPrivatePreview(actor: string, text: string): Promise<number> {
+    return (await this.sendCaseNotice(actor,text)).displayedThrough;
+  }
+
+  async sendCaseNotice(actor: string,text:string,deliveryKey?:string) {
     if (!this.channel || !/^ou_[a-zA-Z0-9_]+$/.test(actor)) throw Error("Private recipient unavailable");
     const res = await this.channel.rawClient.im.v1.message.create({
       params: { receive_id_type: "open_id" },
-      data: { receive_id: actor, msg_type: "text", content: JSON.stringify({ text }), uuid: groupPostUuid(text) },
+      data: { receive_id: actor, msg_type: "text", content: JSON.stringify({ text }), uuid: groupPostUuid(deliveryKey??text) },
     });
     const created = Number(res.data?.create_time);
     if (res.code !== 0 || !res.data?.message_id || !Number.isFinite(created) || created <= 0) {
       throw Error("Private delivery unverified");
     }
-    return Math.floor(created / 1000) * 1000 + 999;
+    return {messageId:res.data.message_id,displayedThrough:Math.floor(created / 1000) * 1000 + 999};
   }
 
   async listManagedChatMembers(chatId: string): Promise<Array<{ id: string; name: string }>> {

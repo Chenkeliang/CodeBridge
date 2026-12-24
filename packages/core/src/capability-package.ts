@@ -47,6 +47,22 @@ export const CapabilityPackageSchema = z
     displayName: label,
     summary: label,
     visibility: z.enum(["group", "owner_private"]),
+    caseScope: z
+      .object({
+        appId: identifier,
+        readSecretRef: z
+          .string()
+          .regex(
+            /^(env:CODEBRIDGE_GROUP_CASE_READ_[A-Z0-9_]+|keychain:codebridge\.group\.case-read\.[a-zA-Z0-9_.-]+)$/,
+          )
+          .optional(),
+        chats: z
+          .array(z.string().regex(/^oc_\w+$/))
+          .min(1)
+          .max(100),
+      })
+      .strict()
+      .optional(),
     aliases: z.array(label).default([]),
     environments: z.array(identifier).min(1).default(["local"]),
     risk: z.enum(["read_only", "production_write"]),
@@ -86,6 +102,24 @@ export const CapabilityPackageSchema = z
   })
   .strict()
   .superRefine((m, ctx) => {
+    if (m.caseScope) {
+      const http = m.adapter.kind === "http" ? m.adapter : undefined;
+      const read = /^(env:CODEBRIDGE_GROUP_CASE_READ_|keychain:codebridge\.group\.case-read\.)/;
+      const write = /^(env:CODEBRIDGE_GROUP_CASE_WRITE_|keychain:codebridge\.group\.case-write\.)/;
+      if (
+        !http ||
+        m.visibility !== "owner_private" ||
+        (m.sideEffects
+          ? !m.requirePrivatePreview ||
+            m.defaultConfirmation !== "owner" ||
+            m.allowedConfirmations.length !== 1 ||
+            m.supportedPhases.includes("inspect") ||
+            !m.caseScope.readSecretRef ||
+            !write.test(http.authSecretRef)
+          : !!m.caseScope.readSecretRef || !read.test(http.authSecretRef))
+      )
+        ctx.addIssue({ code: "custom", message: "Invalid case scope or credentials" });
+    }
     const phases = new Set(m.supportedPhases);
     if (
       m.inputSchema.type !== "object" ||

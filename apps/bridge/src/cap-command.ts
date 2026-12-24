@@ -7,6 +7,7 @@ import { type Command } from "commander";
 import { ConfigStore, DEFAULT_DATA_DIR, type AppConfig } from "@codebridge/core";
 import { computePackageDigest, CapabilityCatalog, type CatalogItem } from "./catalog.js";
 import { GroupDirectory, allEntries, grantEntry } from "./group-grants.js";
+import { scaffoldCase, testPackage, packageDiff } from "./case-draft.js";
 import { groupReviewDigest, legacyVisible } from "./group-policy-runtime.js";
 
 function discover(config: AppConfig) {
@@ -203,6 +204,10 @@ export function registerCapCommand(program: Command) {
     });
   }
   for (const action of [
+    "scaffold",
+    "test",
+    "diff",
+    "experiences",
     "discover",
     "list",
     "inspect",
@@ -214,7 +219,8 @@ export function registerCapCommand(program: Command) {
     "migrate",
   ]) {
     const cmd = cap.command(action).option("--data-dir <dir>", "Bridge data directory", DEFAULT_DATA_DIR);
-    if (["publish", "validate"].includes(action)) cmd.argument("<dir>");
+    if (["publish", "validate", "test", "diff"].includes(action)) cmd.argument("<dir>");
+    if (action === "scaffold") cmd.requiredOption("--experience <signature>");
     if (["inspect", "disable"].includes(action)) cmd.argument("<id>");
     if (["publish", "migrate"].includes(action)) cmd.option("--approve <digest>", "Confirm this exact review");
     if (["revoke", "migrate"].includes(action)) cmd.requiredOption("--chat <chat>");
@@ -225,6 +231,10 @@ export function registerCapCommand(program: Command) {
         root = opts.dataDir as string,
         arg = String(args[0]);
       const print = (v: unknown) => console.log(JSON.stringify(v, null, 2));
+      if (action === "test") {
+        print(testPackage(arg));
+        return;
+      }
       if (action === "validate" || action === "publish") {
         const x = computePackageDigest(arg);
         print({ manifest: x.manifest, digest: x.digest });
@@ -248,6 +258,15 @@ export function registerCapCommand(program: Command) {
       const dir = new GroupDirectory(root, config.feishu.appId);
       try {
         switch (action) {
+          case "scaffold":
+            print(scaffoldCase(dir, root, opts.experience));
+            break;
+          case "diff":
+            print(packageDiff(dir, arg));
+            break;
+          case "experiences":
+            print(dir.grants.experiences());
+            break;
           case "list":
             print(dir.catalog.list().map(({ item: _item, ...row }) => row));
             break;

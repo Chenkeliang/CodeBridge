@@ -17,6 +17,8 @@ Control local **Cursor**, **Claude Code**, **Codex**, and optionally **Pi** from
 
 [Feishu group policies](docs/zh-CN/feishu-collaboration.md) (source only) support scoped HTTPS tools and pinned local executables, approval previews and verified results without a separate MCP server.
 
+[Owner investigations](docs/zh-CN/feishu-collaboration.md#专项接管) support conversational handoffs, quoted replies and private case selection. Explicitly scoped HTTPS services supply read-only checks and owner-approved one-time actions. Local drafts require separate review.
+
 ## Release status
 
 As of 2026-10-15, the latest npm release is **`@graychennpm/codebridge@0.1.0`**, published on 2026-10-10. This README also describes current source. Source changes after that release still carry version `0.1.0`; `--version` alone cannot identify their presence.

@@ -905,9 +905,18 @@ export class RunnerHost {
   }
 
   async *executeRun(request: RunRequest): AsyncGenerator<AgentEvent> {
-    if (request.sessionKey.backendId === "feishu-collaboration") {
+    const investigation = request.sessionKey.backendId === "owner-investigation";
+    if (investigation || request.sessionKey.backendId === "feishu-collaboration") {
       // A reserved backend also fails closed on older Runners without this profile.
       try {
+        // No ACP process, shell, session resources, browser or host tools, regardless of ACP permissions.
+        if (investigation) {
+          const input = JSON.parse(request.prompt);
+          if (request.sessionKey.cwd || input?.caseProtocol !== 1 || !Array.isArray(input.tools)
+            || input.tools.some((tool: { phase?: string }) => tool?.phase !== "inspect")) {
+            throw Error("Invalid investigation request");
+          }
+        }
         const answer = await answerCollaborationQuestion(request.prompt, request.model);
         yield { type: "text_delta", phase: "final_answer", text: answer };
         yield { type: "done", exitCode: 0 };

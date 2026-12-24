@@ -90,6 +90,29 @@ export class GroupGrantStore {
     };
   }
 
+  experiences() {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposal_journal'").get())
+      return [];
+    const records = this.db
+      .prepare(
+        `SELECT json_extract(value,'$.experience.signature') as signature,
+      json_extract(value,'$.experience.capability') as capability,
+      json_extract(value,'$.experience.version') as version,
+      count(*) as occurrences, max(json_extract(value,'$.experience.verifiedAt')) as lastVerified
+      FROM proposal_journal, json_each(proposal_journal.body) WHERE app=?
+        AND json_extract(value,'$.state')='verified' AND json_type(value,'$.experience')='object'
+      GROUP BY signature,capability,version ORDER BY occurrences DESC`,
+      )
+      .all(this.appId);
+    return records.map((x) => ({
+      signature: String(x.signature),
+      capability: String(x.capability),
+      version: String(x.version),
+      occurrences: Number(x.occurrences),
+      lastVerified: Number(x.lastVerified),
+    }));
+  }
+
   hasDecision(chat: string, id: string) {
     return !!this.db
       .prepare("SELECT 1 FROM decisions WHERE app=? AND chat=? AND proposal=?")

@@ -76,7 +76,7 @@ codebridge cap audit --limit 50 --data-dir "$DATA_DIR"
 
 写能力用 `risk: production_write`、`sideEffects: true` 和 `supportedPhases: [inspect, preview, execute, verify]`，按需指定 `allowedConfirmations` 和 `defaultConfirmation`。可选发起人 requester、所有者 owner 或指定审批人 designated_approver。后者需明确“全群开通示例修复，由 @示例甲 审批”。写入默认关闭，首次授予写能力须在授权预览确认开启。已暂停的写入需另行确认恢复。模型只提议 inspect 和 preview，执行与回查由 Bridge 控制。
 
-沿用下方接口合同，**能力包响应使用 publicSummary 替代旧 summary**，只填适合在群里公开的纯文本。超长或命中禁用规则时替换成通用提示并停止生成提案。可选的 auditDetail 只入本地审计，不得含凭据。开启 `requirePrivatePreview: true` 后预览必须返回 privatePreview，完整预览只发给确认人。按钮绑定消息、确认人和一次性令牌。客户端无法点击时，按卡片要求在原话题发送完整的 `/group-confirm` 指令。以卡片更新和回执为准，SDK 的 cardAction 不转发即时弹窗。超时或结果不明使用 `/group-check` 核实，不能重放写入。
+沿用下方接口合同，**能力包响应使用 publicSummary 替代旧 summary**，只填适合在群里公开的纯文本。超长或命中禁用规则时替换成通用提示并停止生成提案。可选的 auditDetail 只入本地审计，不得含凭据。开启 `requirePrivatePreview: true` 后预览必须返回 privatePreview，完整预览只发给确认人。按钮绑定消息、确认人和一次性令牌。普通交互卡片直接点选。只有明确提供备用文字指令的兼容消息才按提示使用 `/group-confirm`。以卡片更新和回执为准，SDK 的 cardAction 不转发即时弹窗。超时或结果不明使用 `/group-check` 核实，不能重放写入。
 
 - `codebridge cap revoke --chat <chat> [--user <id>]` 撤销整群或指定成员，`codebridge cap disable <id>` 全局停用。工作台渠道页可查看版本、审计、停写或撤权。独立的 catalog.sqlite 与 group-grants.sqlite 需与数据目录一起保护。停用、撤权使待确认提案失效，已提交的业务请求不会被撤回。
 - 旧 groupPolicies 继续按原配置执行。先为各项旧能力准备对应版本的包，核对原技能和业务校验，再执行 `codebridge cap migrate --chat <chat>`。确认后该群以独立授权库为准，默认停写。不会删除旧配置，回退旧版前须检查旧配置是否会恢复已撤销权限。与旧 feishuGrants 冲突时拒绝开通。更换应用身份后需重新加载 Bridge，并按新应用重新授权。
@@ -84,7 +84,7 @@ codebridge cap audit --limit 50 --data-dir "$DATA_DIR"
 
 ### 以所有者身份验证群协作
 
-在已授权群里原生 @ 机器人，输入 `/group-run 查询示例记录`。只接受所有者本人发送的群内纯文字。使用本人在该群获得的能力和审批要求，不代入其他成员。若只给其他成员授权，所有者也无法调用。暂停写入期间只提供仍获准的只读能力。该入口不能嵌套其他命令。所有者不加前缀的普通请求仍走原有个人 Agent 路径。
+在已授权群里原生 @ 机器人，说“按群里的流程查一下示例记录”，也可输入 `/group-run 查询示例记录`。只接受所有者本人发送的群内纯文字。使用本人在该群获得的能力和审批要求，不代入其他成员。若只给其他成员授权，所有者也无法调用。暂停写入期间只提供仍获准的只读能力。该入口不能嵌套其他命令。未关联专项工单的普通对话仍可使用个人 Agent。意图不清时会要求补充说明。
 
 普通真人群协作在开始处理时异步添加 OnIt，完成或失败后只清理本应用的表情。表情接口故障不阻塞回复。告警话题保留原有状态表情，私聊不添加群表情。
 
@@ -106,6 +106,83 @@ codebridge cap enable-write --data-dir "$DATA_DIR" --chat oc_example --environme
 首次启用时在 `group-grants.sqlite` 新建 `proposal_journal` 并一次性导入原 `group-proposals.json`。部署前单独审核已有库的结构变更，确保旧实例已停止接收审批，保护原 JSON、授权库及关联 WAL 文件。原文件保留，仅用于核对。新旧版本不可并发写入，回退前须核对迁移后的决策、在途请求和未送达回执，避免使用旧快照继续审批。
 
 目录授权变更在同一事务中记录确认、提案状态和授权。业务工具在事务外执行，已知终态与公开回执一起保存。启动时恢复未送达结果，执行中断标为结果不明，使用原话题的 `/group-check <提案编号>` 只读核实。重启不自动重试业务写入。飞书消息发送结果不明且超过去重窗口时须人工核实。旧配置文件写入和独立审计库不在该事务内。
+
+## 专项接管
+
+仅限已迁入 Catalog 的飞书群。每张单绑定应用、群、话题、原消息正文和提及对象、发起人及群权限版本。Owner 须在原群内。升级不授予成员新的权限，也不启动私人宿主会话。
+
+### 直接说出你的要求
+
+| 场景 | 可以这样说 | 系统行为 |
+|---|---|---|
+| 成员求助 | “这个问题转技术看看” | 可直接描述问题，或引用机器人刚才的回复。模型可建议升级，已审核查询返回 `escalate` 也会登记。不会自动启动宿主 Agent |
+| 所有者接管 | 在原话题说“这笔我来处理” | 核实身份与原消息后私聊通知。接管不批准写入 |
+| 私聊续查 | “再核对一下之前的记录” | 引用相应私聊消息或审批卡，或在只有一笔活跃单时直接提问 |
+| 拟定方案 | “给我出个修复方案” | 如果群已开写且有已审核的专项执行服务，会在本人私聊展示完整预览。只点确认执行才会写入，取消和继续排查均作废旧卡 |
+| 沉淀经验 | “把这次处理整理成标准流程” | 对本人已完成并通过回查的事项，在私聊中点按钮后才生成本机草稿，不自动上架或授权 |
+
+单据有效期为 30 分钟。多项可选时，私聊选择卡按登记时间列出事项，单张卡最多四项，可翻页。无法确认是哪笔时，请引用对应消息。明确引用已失效的消息不会改用其他单。选择仅绑定本轮请求，选择一笔待处理单不等于批准修复。请勿在群里粘贴私聊预览。
+
+专项路由只接受枚举意图，不接受模型给出的单号、审批决定或授权参数。引用的原提问仅作待核实线索，只关联同一成员在本群的协作消息。保留本人原生文字、群成员、话题与消息复核。模型会收到该轮请求、必要的上下文和已审核查询描述，请提前确认数据使用范围。没有专项查询工具时只能分析线索，不能查询真实业务系统。
+
+相同群和相同审核版本的专项操作第二次回查通过后，私聊提示所有者评估是否沉淀。重复操作不能证明根因相同。结果不明时先核实执行服务和本地审计，禁止重新发起写操作。
+
+<details>
+<summary>高级用户可用的原有入口</summary>
+
+保留 `/escalate 问题描述`、`/takeover 编号`、`/case 编号 排查要求`、`/case 编号 提案 目标及范围` 和 `/case 编号 生成草稿`。原有纯文字确认机制仅用于适用的标准能力和兼容消息，专项执行必须使用 Owner 私聊卡片。
+
+</details>
+
+### 专项工具接入
+
+Bridge 与 Runner 须同时升级。专项运行时使用独立的无工具推理分支，不启动 ACP，也不把终端、浏览器、个人凭据交给模型。只有明确标记 `owner_private`、声明 `caseScope` 且在接管时已审核的 HTTPS 包可用。凭据由部署方提供，必须在业务服务端实际区分查询、预览、回查和执行权限。服务须独立校验身份、数据对象和幂等性。未实现这些约束时不要接入。这里只提供通用协议，不内置业务接口、数据库账号或任意 SQL 执行器。
+
+只读查询示例使用虚构地址，凭据只允许 inspect。接入时核对实际应用、群和环境，禁止复用写凭据。
+
+```yaml
+id: example.case.lookup
+version: v1
+displayName: 示例专项查询
+summary: 只读查询指定记录的当前状态
+visibility: owner_private
+caseScope:
+  appId: cli_example
+  chats: [oc_example]
+environments: [test]
+risk: read_only
+sideEffects: false
+supportedPhases: [inspect]
+allowedConfirmations: [none]
+defaultConfirmation: none
+inputSchema:
+  type: object
+  additionalProperties: false
+  required: [ref]
+  properties:
+    ref: {type: string, maxLength: 40}
+adapter:
+  kind: http
+  url: https://example.invalid/inspect
+  authSecretRef: env:CODEBRIDGE_GROUP_CASE_READ_LOOKUP
+outputGate:
+  maxPublicSummaryChars: 500
+```
+
+专项执行包单独声明 `production_write`、`sideEffects: true`、`supportedPhases: [preview, execute, verify]`、`allowedConfirmations: [owner]`、`defaultConfirmation: owner`、`requirePrivatePreview: true`。为 `caseScope.readSecretRef` 配置独立的预览和回查身份，如 `env:CODEBRIDGE_GROUP_CASE_READ_PLAN`。执行专用身份放在 `adapter.authSecretRef`，如 `env:CODEBRIDGE_GROUP_CASE_WRITE_ACTION`。也可分别用 `keychain:codebridge.group.case-read.` 和 `keychain:codebridge.group.case-write.` 前缀。
+
+沿用四阶段协议。信封额外包含 escalationId 和 requesterId。预览须提供完整 privatePreview、targetRef、freezeHash、expiresInSec、正整数 expectedCount、全部通过的 checks、verifyPlan 和 rollbackPlan。执行前服务须重算并核验目标及参数快照。执行回执的 affectedCount 必须等于预期值，回查须核实相同操作及其业务不变量。只允许通过 Owner 的私聊卡片批准专项操作。群成员看不到专项查询和私密预览，标准能力的审批策略保持不变。
+
+### 脱敏经验与草稿
+
+```sh
+codebridge cap experiences --data-dir "$DATA_DIR"
+codebridge cap scaffold --experience "$SIGNATURE" --data-dir "$DATA_DIR"
+codebridge cap test "$DATA_DIR/case-drafts/$SIGNATURE"
+codebridge cap diff "$CANDIDATE_DIR" --data-dir "$DATA_DIR"
+```
+
+从本机经验列表取得 SIGNATURE。生成目录包含 `capability.yaml.draft`、`SKILL.md` 和 `cases.json`。草稿是待补全的测试模板，只引用经验编号与次数，不复制真实参数或执行服务。重复生成不会覆盖。离线测试只验证输入样例和输出规则，不请求真实端点。准备独立的候选目录 CANDIDATE_DIR，补齐业务条件、输入约束、授权和独立回归用例后运行 validate 和 diff。旧审核包不可读时 diff 仅列可核对的元数据。上架与群授权仍须分别审核。
 
 ## 群策略与 HTTPS 或本地 CLI 工具
 
