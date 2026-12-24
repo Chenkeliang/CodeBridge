@@ -13,7 +13,7 @@ import {
   type ManagedChannel,
   type AppConfig,
 } from "@codebridge/core";
-import type { FeishuMessage } from "@codebridge/channel-feishu";
+import type { FeishuBridge, FeishuMessage } from "@codebridge/channel-feishu";
 import {
   CapabilityRuntime,
   groupSourceDigest,
@@ -55,6 +55,7 @@ type Pending = {
   };
   escalation?: {
     facts: string[];
+    handoff?: "owner_agent";
     links?: string[];
     prior?: { source: string; hash: string };
     pins?: Record<string, string>;
@@ -125,7 +126,8 @@ type Context = {
     heading: string,
     choices: ChoiceButton[],
   ) => Promise<{ messageId: string; chatId: string }>;
-  notifyCase?: (actor: string, text: string, key: string) => Promise<{ messageId: string }>;
+  notifyCase?: (actor: string, text: string, key: string) => Promise<{ messageId: string; chatId?: string }>;
+  handoffToOwnerAgent?: FeishuBridge["startOwnerCaseHandoff"];
   privatePreview?: (actor: string, text: string) => Promise<number>;
   read: (id: string) => Promise<FeishuMessage | undefined>;
   save: (p: GroupPolicy) => void;
@@ -352,6 +354,11 @@ export class GroupPolicyRuntime {
     const dm = m.chatType === "p2p";
     if (!dm && !this.entries(m.chatId)) return false;
     const rows = this.proposals.read();
+    const anchor = m.replyToMessageId || m.rootId;
+    // A different active specialist case must not capture a reply to the personal Agent's notice.
+    if (dm && anchor && Object.values(rows).some(({ escalation: e }) =>
+      e?.owner === m.senderId && e.handoff === "owner_agent" && e.links?.includes(anchor)
+    )) return false;
     const quoted = hasAnchor(rows, m);
     const active = caseOptions(rows, m, topic).length;
     const completed = dm ? caseOptions(rows, m, topic, true).length : 0;
@@ -360,7 +367,9 @@ export class GroupPolicyRuntime {
       !active &&
       !quoted &&
       !completed &&
-      !Object.values(rows).some((r) => r.escalation?.owner === m.senderId && r.state === "pending")
+      !Object.values(rows).some((r) =>
+        r.escalation?.owner === m.senderId && r.escalation.handoff !== "owner_agent" && r.state === "pending"
+      )
     )
       return false;
     const intent = await classifyOwner(this.ctx.infer, m, active, completed, quoted);
@@ -381,6 +390,7 @@ export class GroupPolicyRuntime {
     if (this.ctx.notifyCase) {
       const sent = await this.ctx.notifyCase(owner, text, hash([id, purpose, text]));
       this.link(id, sent.messageId);
+      return sent;
     } else if (this.ctx.privatePreview) await this.ctx.privatePreview(owner, text);
     else throw Error("Private notification unavailable");
   }
@@ -1854,7 +1864,8 @@ export class GroupPolicyRuntime {
       return message ? "请引用需要接管的那条排查消息。" : "请核对原话题和唯一的升级单编号。";
     const [id, row] = matches[0]!;
     if (row.escalation!.owner) return "该升级单已被接管。";
-    if (!(await this.checkCase(row, r.actor))) return "原消息、成员或群权限已变化，未接管。";
+    const untrusted = await this.checkCase(row, r.actor);
+    if (!untrusted) return "原消息、成员或群权限已变化，未接管。";
     const policy = this.current(r);
     const pins = Object.fromEntries(
       this.dir!.catalog.list().flatMap(({ item }) => {
@@ -1871,6 +1882,7 @@ export class GroupPolicyRuntime {
         return [[m.id, hash([item.epoch, item.digest])]];
       }),
     );
+    const handoff = Object.keys(pins).length === 0 ? this.ctx.handoffToOwnerAgent : undefined;
     this.proposals.update((all) => {
       const live = all[id]!;
       if (live.state !== "pending" || live.escalation?.owner || live.expires <= Date.now())
@@ -1879,16 +1891,20 @@ export class GroupPolicyRuntime {
         ...live.escalation!,
         owner: r.actor,
         pins,
+        ...(handoff ? { handoff: "owner_agent" as const } : {}),
         takeover: { source: r.source, hash: r.sourceHash },
       };
       return all;
     });
     this.dir!.catalog.audit("takeover_requested", r.chat, { id, actor: r.actor });
+    let sent;
     try {
-      await this.notifyCase(
+      sent = await this.notifyCase(
         id,
         r.actor,
-        "已接管本次排查，尚未执行修改。可以直接回复排查要求，或说“给我出个修复方案”。",
+        handoff
+          ? "已接管，正在转交本私聊的个人 Agent 只读排查。生产写入或对外发送前需你在这里明确确认具体方案。"
+          : "已接管本次排查，尚未执行修改。可以直接回复排查要求，或说“给我出个修复方案”。",
         "takeover",
       );
       if (message) this.linked.set(message, id);
@@ -1907,7 +1923,26 @@ export class GroupPolicyRuntime {
       return "私聊通知未送达，请稍后重新接管。";
     }
     this.dir!.catalog.audit("takeover", r.chat, { id, actor: r.actor });
-    if (Object.keys(pins).length) {
+    if (handoff) {
+      try {
+        const live = this.proposals.read()[id];
+        if (!sent?.chatId || !sent.messageId || live?.escalation?.handoff !== "owner_agent" ||
+            live.escalation.takeover?.source !== r.source || (await this.checkCase(live, r.actor)) !== untrusted)
+          throw Error("Unverified case handoff");
+        await handoff({
+          owner: r.actor,
+          privateChatId: sent.chatId,
+          replyToMessageId: sent.messageId,
+          caseId: id,
+          groupChatId: row.chat,
+          untrustedContext: untrusted,
+          facts: live.escalation.facts,
+        });
+      } catch {
+        this.dir!.catalog.audit("takeover_handoff_failed", r.chat, { id, actor: r.actor });
+        return "所有者已接管，未能确认自动排查已启动。请所有者在私聊中核对并继续排查。";
+      }
+    } else if (Object.keys(pins).length) {
       try {
         const answer = await this.investigate(id, r.actor, "核查当前升级单并说明已知证据与未核实项");
         await this.notifyCase(id, r.actor, answer, "read");

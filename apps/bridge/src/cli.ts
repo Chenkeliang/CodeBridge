@@ -275,6 +275,10 @@ program
         if(!bridge)throw Error("Feishu unavailable");
         return bridge.sendCaseNotice(actor,text,key);
       },
+      handoffToOwnerAgent: async handoff => {
+        if (!bridge?.isConnected || connections?.isApplying("feishu")) throw Error("Feishu unavailable");
+        await bridge.startOwnerCaseHandoff(handoff);
+      },
       privatePreview: async (actor, text) => {
         if (!bridge) throw Error("Feishu unavailable");
         return bridge.sendPrivatePreview(actor, text);

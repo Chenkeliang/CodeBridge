@@ -17,7 +17,7 @@ Control local **Cursor**, **Claude Code**, **Codex**, and optionally **Pi** from
 
 [Feishu group policies](docs/zh-CN/feishu-collaboration.md) (source only) support scoped HTTPS tools and pinned local executables, approval previews and verified results without a separate MCP server.
 
-[Owner investigations](docs/zh-CN/feishu-collaboration.md#专项接管) support conversational handoffs, quoted replies and private case selection. Explicitly scoped HTTPS services supply read-only checks and owner-approved one-time actions. Local drafts require separate review.
+[Owner investigations](docs/zh-CN/feishu-collaboration.md#专项接管) default to the owner's personal Feishu DM agent with its existing tool permissions after the owner takes over. A matching approved HTTPS package keeps the case on the scoped path with read-only checks and private approval cards for one-time actions. Local drafts require separate review.
 
 ## Release status
 

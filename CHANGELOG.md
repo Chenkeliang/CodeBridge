@@ -5,6 +5,7 @@
 Not published to npm. Source metadata still reports 0.1.0; record the Git commit as well. See [release availability](docs/release-status.md).
 
 - Add conversational handoffs, private case selection, scoped Feishu escalations, owner-only investigation and single-use private proposals with independent read and execute credentials. Add local experience summaries, draft generation, offline contract tests and package diffs.
+- Route owner-accepted Feishu cases without a matching specialist package to the owner's personal DM agent. It receives untrusted clues and instructions to investigate read-only and seek private confirmation before writes or external messages.
 - Persist group approval decisions and pending public receipts in SQLite. Add local grant inspection and write controls, Feishu OnIt feedback and an explicit owner `/group-run` entry. Review the group grants database migration before rollout.
 - Add a local capability catalog, versioned Feishu group grants, private approval cards, access diagnostics and Workbench status. Existing policies stay active until explicitly migrated.
 - Add opt-in Feishu group policies, scoped skills, reviewed HTTPS and local CLI operations and local revocation controls. Existing per-project grants remain separate.

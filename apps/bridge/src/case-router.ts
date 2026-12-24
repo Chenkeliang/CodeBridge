@@ -31,7 +31,7 @@ type CaseRow = {
   state: string;
   expires: number;
   at: number;
-  escalation?: { owner?: string; links?: string[]; takeover?: { source: string } };
+  escalation?: { owner?: string; handoff?: "owner_agent"; links?: string[]; takeover?: { source: string } };
   experience?: unknown;
   caseId?: string;
   cards?: Record<string, unknown>;
@@ -44,7 +44,7 @@ export function caseOptions(rows: Record<string, CaseRow>, m: FeishuMessage, top
   const entries = Object.entries(rows);
   const choices = entries.filter(([id, x]) => {
     const info = x.escalation;
-    if (!info) return false;
+    if (!info || (dm && info.handoff === "owner_agent")) return false;
     if (dm ? info.owner !== m.senderId : x.chat !== m.chatId || x.topic !== topic) return false;
     if (completed ? x.state !== "verified" || !x.experience : x.state !== "pending" || x.expires <= Date.now())
       return false;
@@ -63,9 +63,10 @@ export function hasAnchor(rows: Record<string, CaseRow>, m: FeishuMessage) {
   if (!anchor) return false;
   return Object.values(rows).some(
     (x) =>
-      x.escalation?.links?.includes(anchor) ||
-      (x.escalation && x.source === anchor) ||
-      (x.caseId && x.cards && Object.hasOwn(x.cards, anchor)),
+      (m.chatType !== "p2p" || x.escalation?.handoff !== "owner_agent") &&
+      (x.escalation?.links?.includes(anchor) ||
+        (x.escalation && x.source === anchor) ||
+        (x.caseId && x.cards && Object.hasOwn(x.cards, anchor))),
   );
 }
 
