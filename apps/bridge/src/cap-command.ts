@@ -2,9 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { createInterface } from "node:readline/promises";
+import { groupSourceDigest } from "@codebridge/policy";
 import { type Command } from "commander";
 import { ConfigStore, DEFAULT_DATA_DIR, type AppConfig } from "@codebridge/core";
-import { computePackageDigest, CapabilityCatalog } from "./catalog.js";
+import { computePackageDigest, CapabilityCatalog, type CatalogItem } from "./catalog.js";
 import { GroupDirectory, allEntries, grantEntry } from "./group-grants.js";
 import { groupReviewDigest, legacyVisible } from "./group-policy-runtime.js";
 
@@ -90,8 +91,117 @@ export function migrationPlan(config: AppConfig, root: string, directory: GroupD
   return grant;
 }
 
+function allowedChat(cfg: AppConfig, chat: string) {
+  return (
+    !cfg.access?.feishuGrants?.some((g) => g.chatId === chat) &&
+    [cfg.access?.allowedChats, cfg.feishu.policy?.groupAllowlist].every((xs) => !xs?.length || xs.includes(chat))
+  );
+}
+
+function writePlan(dir: GroupDirectory, cfg: AppConfig, chat: string, environment: string, enable: boolean) {
+  const grant = dir.grants.read(chat);
+  if (!grant || grant.appId !== cfg.feishu.appId || grant.environment !== environment)
+    throw Error("群、应用或环境不匹配。");
+  if (grant.writeEnabled === enable) throw Error("写入开关已经处于目标状态。");
+  const entries = allEntries(grant);
+  if (enable) {
+    if (!allowedChat(cfg, chat)) throw Error("当前配置不允许该群使用目录授权。");
+    if (!entries.some((x) => !x.readOnly)) throw Error("该群没有受控写入能力。");
+    if (entries.some((x) => !dir.find(grant, x) || (x.confirm === "designated_approver" && !x.approvers?.length)))
+      throw Error("存在已停用、失效或未通过审核的能力，请重新核对授权。");
+  }
+  const target = { ...grant, writeEnabled: enable };
+  const plan = {
+    action: enable ? "enable-write" : "disable-write",
+    appId: grant.appId,
+    chat,
+    environment,
+    grantVersion: grant.grantVersion,
+    from: grant.writeEnabled,
+    to: enable,
+    defaults: grant.defaultCapabilities,
+    users: grant.userAllows,
+    denies: grant.userDenies,
+    impact: "仅调整本群写入，群默认包含未来成员。旧待确认提案将失效，已提交的操作不会撤销。",
+  };
+  return { target, plan, digest: groupSourceDigest([plan, dir.version(grant)]) };
+}
+
 export function registerCapCommand(program: Command) {
   const cap = program.command("cap").description("Manage reviewed capabilities on the host");
+  for (const action of ["grants", "explain", "enable-write", "disable-write"]) {
+    const cmd = cap.command(action).option("--data-dir <dir>", "Bridge data directory", DEFAULT_DATA_DIR);
+    if (action === "grants") cmd.option("--chat <chat>");
+    else cmd.requiredOption("--chat <chat>");
+    if (action === "explain") cmd.requiredOption("--user <open-id>").requiredOption("--capability <id>");
+    if (action.endsWith("-write"))
+      cmd.requiredOption("--environment <name>").option("--dry-run").option("--approve <digest>");
+    cmd.action(async () => {
+      const opts = cmd.opts(),
+        chat = opts.chat as string;
+      const load = () => new ConfigStore({ dataDir: opts.dataDir, resolve: [] }).get();
+      const cfg = load();
+      const dir = new GroupDirectory(opts.dataDir, cfg.feishu.appId);
+      const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
+      try {
+        if (action === "grants") {
+          const rows = dir.grants.list().filter((g) => !chat || g.chatId === chat);
+          print(rows.map((g) => ({ ...g, allowedByConfig: allowedChat(cfg, g.chatId) })));
+          return;
+        }
+        if (action === "explain") {
+          const grant = dir.grants.read(chat);
+          const user = String(opts.user),
+            id = String(opts.capability);
+          if (!grant || !/^ou_\w+$/.test(user)) throw Error("群没有目录授权或用户 ID 无效。");
+          const denied = grant.userDenies[user] ?? [];
+          const entries = [...grant.defaultCapabilities, ...(grant.userAllows[user] ?? [])].filter(
+            (x) => x.capabilityId === id,
+          );
+          const valid = allowedChat(cfg, chat);
+          const snapshot = new Map<string, CatalogItem | undefined>();
+          const binding = valid ? dir.effective(grant, user, snapshot).get(id) : undefined;
+          const active = entries.reverse().find((x) => dir.find(grant, x, snapshot));
+          let reason = "需按审批策略确认";
+          if (!valid) reason = "配置限制";
+          else if (denied.includes("*") || denied.includes(id)) reason = "个人明确拒绝";
+          else if (!entries.length) reason = "未授予此能力";
+          else if (!active) reason = "能力停用、版本变化或绑定失效";
+          else if (!grant.writeEnabled && !active.readOnly) reason = "本群暂停写入";
+          else if (binding?.readOnly) reason = "只读授权";
+          print({
+            chat,
+            environment: grant.environment,
+            grantVersion: grant.grantVersion,
+            user,
+            id,
+            scope: "仅核对本地策略，实际请求仍需验证真人、在群状态与业务数据范围。",
+            reason,
+            effective: binding ? (binding.readOnly ? "read_only" : "controlled_write") : "none",
+            confirmation: binding?.confirm,
+          });
+          return;
+        }
+        const preview = () => writePlan(dir, load(), chat, opts.environment, action === "enable-write");
+        const { plan, digest } = preview();
+        print({ plan, digest });
+        if (opts.dryRun) return;
+        await consent(digest, opts.approve);
+        const current = preview();
+        if (current.digest !== digest) throw Error("授权已变化，请重新预览。");
+        const saved = dir.grants.save(current.target, "local");
+        dir.catalog.audit(action, chat, {
+          actor: "local",
+          environment: saved.environment,
+          version: saved.grantVersion,
+          digest,
+        });
+        print({ grantVersion: saved.grantVersion, writeEnabled: saved.writeEnabled });
+      } finally {
+        dir.close();
+      }
+    });
+  }
   for (const action of [
     "discover",
     "list",

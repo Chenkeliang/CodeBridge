@@ -13,7 +13,7 @@ Control local **Cursor**, **Claude Code**, **Codex**, and optionally **Pi** from
 
 [简体中文](README.zh-CN.md)
 
-[Reviewed capability packages](docs/zh-CN/feishu-collaboration.md#能力包和群授权) add a local catalog, versioned grants and Feishu approval cards in source builds.
+[Reviewed capability packages](docs/zh-CN/feishu-collaboration.md#能力包和群授权) include versioned grants and recoverable Feishu approval receipts in source builds. Use `/group-run <request>` as the owner to exercise only your effective group permissions. Use `codebridge cap explain` locally to inspect a grant.
 
 [Feishu group policies](docs/zh-CN/feishu-collaboration.md) (source only) support scoped HTTPS tools and pinned local executables, approval previews and verified results without a separate MCP server.
 

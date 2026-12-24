@@ -97,16 +97,23 @@ function proposalCard(text:string,buttons?:CardButtons) {
   })) });
   return JSON.stringify({config:{wide_screen_mode:true,update_multi:true},elements});
 }
+export interface ProposalResult {
+  text: string;
+  source: string;
+  thread: boolean;
+  ids: string[];
+  private: boolean;
+  proposalId: string;
+}
+
 export interface FeishuBridgeOptions {
   proposalButtons?:(msg:FeishuMessage,reply:string)=>CardButtons|undefined;
-  handleCard?:(event:{actor:string;messageId:string;chatId:string;value:unknown})=>Promise<{
-    text:string;source:string;thread:boolean;ids:string[];private:boolean;proposalId:string
-  }|undefined>;
+  handleCard?:(event:{actor:string;messageId:string;chatId:string;value:unknown})=>Promise<ProposalResult | undefined>;
   /** The host supplies the trusted owner binding, independent of the chat administrator list. */
   isHostOwner?: (senderId: string) => boolean;
   onDeparture?: (chat: string, users: string[]) => void;
   groupCommand?: (msg: FeishuMessage) => boolean;
-  collaborate?: (msg: FeishuMessage, topicId: string | undefined) => Promise<string>;
+  collaborate?: (msg: FeishuMessage, topicId: string | undefined) => Promise<string | null>;
   onCollaborationReply?: (msg: FeishuMessage, result: { messageId: string; displayedThrough?: number }, reply: string) => void;
   config: AppConfig;
   dataDir: string;
@@ -388,34 +395,7 @@ export class FeishuBridge {
       }).then(async result => {
         if (!result) return;
         if (this.channel !== approvalChannel || this.disconnecting) throw new Error("Feishu disconnected");
-        const { ids, text, source, thread, proposalId } = result;
-        const receipt = async () => {
-          const key = groupPostUuid("approval:" + proposalId);
-          await this.withGroupPostWrite(key, async () => {
-            if (this.groupPostReceipts.read()[key]) return;
-            const { content } = groupPostReply(text, () => undefined, {});
-            for (const delay of [0, 1000]) {
-              if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-              if (this.channel !== approvalChannel || this.disconnecting) throw new Error("Feishu disconnected");
-              try {
-                const sent = await this.sendGroupPost(source, thread, key, content);
-                this.groupPostReceipts.update(all => ({ ...all, [key]: sent }));
-                this.clearGroupPostAttempt(key);
-                return;
-              } catch (error) {
-                if (delay) throw error;
-                this.options.onLog?.("确认结果投递未获回执，将使用相同消息编号重试。");
-              }
-            }
-          });
-        };
-        const delivery = this.finishProposalCards(ids, text);
-        if (result.private) {
-          // Only the public outcome belongs in the original group, even if the private card is stale.
-          await Promise.all([delivery, receipt()]);
-        } else if (!await delivery) {
-          await receipt();
-        }
+        await this.deliverProposalResult(result);
       }).catch(() => this.options.onLog?.("群操作结果未能确认送达，请核对提案和原话题，勿重复执行。"));
     });
 
@@ -680,26 +660,41 @@ export class FeishuBridge {
         if (decision?.handled) return;
       }
       if (msg.threadId) this.botParticipatedTopics.add(msg.threadId);
-      const reply = collaboration ? await collaboration(msg, topicId).catch(() => "协作请求未能完成，请联系管理员核对。")
-        : "协作问答暂不可用，请联系管理员。";
-      if (!this.channel) throw new Error("飞书通道未连接");
-      const post = groupPostReply(reply, () => undefined, {
-        requester: !isDm && msg.senderKind === "user" ? msg.senderId : undefined,
-      });
-      const key = groupPostUuid(`collaboration:${msg.chatId}:${msg.messageId}`);
-      const buttons=this.options.proposalButtons?.(msg,reply);
-      const sent = await this.sendGroupPost(msg.messageId, Boolean(alert || msg.threadId), key,
-        buttons?proposalCard(reply,buttons):post.content,buttons?"interactive":"post");
-      if (post.overflow) {
-        await this.getCardKitWriter().deliverOverflow(key, msg.messageId, post.overflow, { replyInThread: Boolean(alert || msg.threadId) });
+      const progress = !isDm && !alert && msg.senderKind === "user" && collaboration
+        ? this.channel?.rawClient : undefined;
+      const appId = this.config.feishu.appId;
+      const started = Date.now();
+      const adding = progress && setAlertReaction(progress, appId, msg.messageId, "OnIt", ["OnIt"])
+        .catch(() => this.options.onLog?.("群协作处理中表情添加失败。"));
+      try {
+        const reply = collaboration ? await collaboration(msg, topicId).catch(() => "协作请求未能完成，请联系管理员核对。")
+          : "协作问答暂不可用，请联系管理员。";
+        if (reply === null) return; // A durable approval receipt owns this reply.
+        if (!this.channel) throw new Error("飞书通道未连接");
+        const post = groupPostReply(reply, () => undefined, {
+          requester: !isDm && msg.senderKind === "user" ? msg.senderId : undefined,
+        });
+        const key = groupPostUuid(`collaboration:${msg.chatId}:${msg.messageId}`);
+        const buttons=this.options.proposalButtons?.(msg,reply);
+        const sent = await this.sendGroupPost(msg.messageId, Boolean(alert || msg.threadId), key,
+          buttons?proposalCard(reply,buttons):post.content,buttons?"interactive":"post");
+        if (post.overflow) {
+          await this.getCardKitWriter().deliverOverflow(key, msg.messageId, post.overflow, { replyInThread: Boolean(alert || msg.threadId) });
+        }
+        this.options.onCollaborationReply?.(msg, sent, reply);
+        const entry = { topic: topicId ?? msg.messageId, source: msg.messageId, reply: sent.messageId, at: Date.now() };
+        this.collaborationReplies.update(all => {
+          for (const [id, item] of Object.entries(all)) if (entry.at - item.at > 7 * 86_400_000) delete all[id];
+          return { ...all, [scope]: entry, [this.chatKey(msg.chatId, sent.messageId)]: entry };
+        });
+        this.clearGroupPostAttempt(key);
+      } finally {
+        if (progress && adding) {
+          void adding.then(() => clearOwnedReaction(progress, appId, msg.messageId, "OnIt"))
+            .catch(() => this.options.onLog?.("群协作处理中表情清理失败。"));
+          this.options.onLog?.("群协作处理耗时 " + (Date.now() - started) + "ms");
+        }
       }
-      this.options.onCollaborationReply?.(msg, sent, reply);
-      const entry = { topic: topicId ?? msg.messageId, source: msg.messageId, reply: sent.messageId, at: Date.now() };
-      this.collaborationReplies.update(all => {
-        for (const [id, item] of Object.entries(all)) if (entry.at - item.at > 7 * 86_400_000) delete all[id];
-        return { ...all, [scope]: entry, [this.chatKey(msg.chatId, sent.messageId)]: entry };
-      });
-      this.clearGroupPostAttempt(key);
       return;
     }
     const alertReply = await this.options.prepareAlertReply?.(msg, topicId);
@@ -1646,6 +1641,40 @@ export class FeishuBridge {
     }
     if (result.data.has_more && (!result.data.page_token || result.data.page_token === pageToken)) throw new Error("读取告警来源的分页标识无效，请刷新后重试");
     return { sources: [...sources.values()], ...(result.data.has_more ? { nextPageToken: result.data.page_token } : {}) };
+  }
+
+  async deliverProposalResult(result: ProposalResult) {
+    const approvalChannel = this.channel;
+    if (!approvalChannel || this.disconnecting) throw new Error("Feishu disconnected");
+    const { ids, text, source, thread, proposalId } = result;
+    const receipt = async () => {
+      const key = groupPostUuid("approval:" + proposalId);
+      await this.withGroupPostWrite(key, async () => {
+        if (this.groupPostReceipts.read()[key]) return;
+        const { content } = groupPostReply(text, () => undefined, {});
+        for (const delay of [0, 1000]) {
+          if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+          if (this.channel !== approvalChannel || this.disconnecting) throw new Error("Feishu disconnected");
+          try {
+            const sent = await this.sendGroupPost(source, thread, key, content);
+            this.groupPostReceipts.update(all => ({ ...all, [key]: sent }));
+            this.clearGroupPostAttempt(key);
+            return;
+          } catch (error) {
+            if (delay) throw error;
+            this.options.onLog?.("确认结果投递未获回执，将使用相同消息编号重试。");
+          }
+        }
+      });
+    };
+    const delivery = this.finishProposalCards(ids, text);
+    if (result.private) {
+      // Only the public outcome belongs in the original group, even if the private card is stale.
+      await Promise.all([delivery, receipt()]);
+    } else if (!await delivery) {
+      await receipt();
+    }
+    if (this.disconnecting || this.channel !== approvalChannel) throw new Error("Feishu disconnected");
   }
 
   async updateProposalCards(ids: string[], text: string) {

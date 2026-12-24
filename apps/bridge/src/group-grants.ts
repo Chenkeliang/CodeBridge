@@ -44,6 +44,58 @@ export class GroupGrantStore {
       "CREATE TABLE IF NOT EXISTS grants(app TEXT, chat TEXT, version INTEGER, body TEXT, PRIMARY KEY(app,chat)); CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY, app TEXT,chat TEXT,actor TEXT,at INTEGER,version INTEGER,body TEXT)",
     );
   }
+  // Keep local decisions, grants and their pending receipts in the same SQLite transaction.
+  private writing = false;
+  transaction<T>(fn: () => T): T {
+    if (this.writing) return fn();
+    this.db.exec("BEGIN IMMEDIATE");
+    this.writing = true;
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    } finally {
+      this.writing = false;
+    }
+  }
+
+  proposals<T>(legacy: () => Record<string, T>) {
+    this.db.exec("CREATE TABLE IF NOT EXISTS proposal_journal(app TEXT PRIMARY KEY, body TEXT NOT NULL)");
+    const read = (): Record<string, T> => {
+      const row = this.db.prepare("SELECT body FROM proposal_journal WHERE app=?").get(this.appId);
+      if (!row) throw Error("Missing proposal journal");
+      return JSON.parse(String(row.body));
+    };
+    const write = (rows: Record<string, T>) => {
+      this.db.prepare("INSERT OR REPLACE INTO proposal_journal VALUES(?,?)").run(this.appId, JSON.stringify(rows));
+    };
+    this.transaction(() => {
+      if (!this.db.prepare("SELECT 1 FROM proposal_journal WHERE app=?").get(this.appId)) {
+        // The pre-migration JSON file had no application namespace. Never import it twice.
+        write(this.db.prepare("SELECT 1 FROM proposal_journal LIMIT 1").get() ? {} : legacy());
+      }
+    });
+    return {
+      read,
+      write,
+      update: (mutate: (rows: Record<string, T>) => Record<string, T>) =>
+        this.transaction(() => {
+          const next = mutate(read());
+          write(next);
+          return next;
+        }),
+    };
+  }
+
+  hasDecision(chat: string, id: string) {
+    return !!this.db
+      .prepare("SELECT 1 FROM decisions WHERE app=? AND chat=? AND proposal=?")
+      .get(this.appId, chat, id);
+  }
+
   close() {
     this.db.close();
   }
@@ -67,8 +119,7 @@ export class GroupGrantStore {
   save(grant: GroupGrantRecord, actor: string) {
     if (!actor || grant.appId !== this.appId || grant.platform !== "feishu" || !/^oc_[\w]+$/.test(grant.chatId))
       throw Error("Invalid grant scope");
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return this.transaction(() => {
       if ((this.read(grant.chatId)?.grantVersion ?? 0) !== grant.grantVersion)
         throw Error("Grant version conflict");
       const next = { ...grant, grantVersion: grant.grantVersion + 1, updatedBy: actor, updatedAt: Date.now() };
@@ -78,12 +129,8 @@ export class GroupGrantStore {
       this.db
         .prepare("INSERT INTO changes(app,chat,actor,at,version,body) VALUES(?,?,?,?,?,?)")
         .run(this.appId, next.chatId, actor, next.updatedAt, next.grantVersion, JSON.stringify(next));
-      this.db.exec("COMMIT");
       return next;
-    } catch (e) {
-      this.db.exec("ROLLBACK");
-      throw e;
-    }
+    });
   }
   revoke(chat: string, user?: string, actor = "local", pause = false) {
     const row = this.read(chat);

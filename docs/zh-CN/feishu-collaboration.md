@@ -82,6 +82,31 @@ codebridge cap audit --limit 50 --data-dir "$DATA_DIR"
 - 旧 groupPolicies 继续按原配置执行。先为各项旧能力准备对应版本的包，核对原技能和业务校验，再执行 `codebridge cap migrate --chat <chat>`。确认后该群以独立授权库为准，默认停写。不会删除旧配置，回退旧版前须检查旧配置是否会恢复已撤销权限。与旧 feishuGrants 冲突时拒绝开通。更换应用身份后需重新加载 Bridge，并按新应用重新授权。
 - `codebridge doctor` 包含本地检查。仅在获准测试群使用 `codebridge doctor --group-access --probe-chat <chat> --probe-message <message>` 读取机器人、成员及原消息。自检不发送消息。PASS 表示实测可用，FAIL 表示确认失败，WARN 表示存在限制，UNKNOWN 表示未核实。近一天的私聊送达和事件记录不能证明所有成员可达或后台仍已订阅。
 
+### 以所有者身份验证群协作
+
+在已授权群里原生 @ 机器人，输入 `/group-run 查询示例记录`。只接受所有者本人发送的群内纯文字。使用本人在该群获得的能力和审批要求，不代入其他成员。若只给其他成员授权，所有者也无法调用。暂停写入期间只提供仍获准的只读能力。该入口不能嵌套其他命令。所有者不加前缀的普通请求仍走原有个人 Agent 路径。
+
+普通真人群协作在开始处理时异步添加 OnIt，完成或失败后只清理本应用的表情。表情接口故障不阻塞回复。告警话题保留原有状态表情，私聊不添加群表情。
+
+### 本机检查与开停写
+
+以本机服务所属账号运行，先指定本实例的数据目录、已登记的群、环境和用户。以下命令使用虚构的测试环境。只处理 Catalog 群授权，不操作旧项目授权。
+
+```sh
+codebridge cap grants --data-dir "$DATA_DIR" --chat oc_example
+codebridge cap explain --data-dir "$DATA_DIR" --chat oc_example --user ou_example --capability example.lookup
+codebridge cap disable-write --data-dir "$DATA_DIR" --chat oc_example --environment test --dry-run
+codebridge cap enable-write --data-dir "$DATA_DIR" --chat oc_example --environment test --dry-run
+```
+
+根据当前状态选择一个开关命令。去掉 `--dry-run` 后需在终端核对并确认，非交互模式传入独立审核的 `--approve <digest>`。摘要绑定应用、群、环境、当前版本和变更范围。开写前检查所有绑定和审批方式，遇到失效或停用的包时仍允许停写。操作记录在本地，群内不发送开关通知。生效后版本递增，旧待确认请求作废。查询结果只说明本地策略，实际调用还需重新核对成员和数据权限。
+
+### 审批恢复与升级
+
+首次启用时在 `group-grants.sqlite` 新建 `proposal_journal` 并一次性导入原 `group-proposals.json`。部署前单独审核已有库的结构变更，确保旧实例已停止接收审批，保护原 JSON、授权库及关联 WAL 文件。原文件保留，仅用于核对。新旧版本不可并发写入，回退前须核对迁移后的决策、在途请求和未送达回执，避免使用旧快照继续审批。
+
+目录授权变更在同一事务中记录确认、提案状态和授权。业务工具在事务外执行，已知终态与公开回执一起保存。启动时恢复未送达结果，执行中断标为结果不明，使用原话题的 `/group-check <提案编号>` 只读核实。重启不自动重试业务写入。飞书消息发送结果不明且超过去重窗口时须人工核实。旧配置文件写入和独立审计库不在该事务内。
+
 ## 群策略与 HTTPS 或本地 CLI 工具
 
 仅在源码版本中提供。默认关闭，不继承个人 Agent、浏览器或终端权限。部署方先登记经过审核的工具，准备群技能和确认人，核对配置后再启用。群内消息不能注册工具、修改地址或替换身份。请先用独立测试群验证。

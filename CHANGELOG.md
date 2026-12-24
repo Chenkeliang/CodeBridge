@@ -4,6 +4,7 @@
 
 Not published to npm. Source metadata still reports 0.1.0; record the Git commit as well. See [release availability](docs/release-status.md).
 
+- Persist group approval decisions and pending public receipts in SQLite. Add local grant inspection and write controls, Feishu OnIt feedback and an explicit owner `/group-run` entry. Review the group grants database migration before rollout.
 - Add a local capability catalog, versioned Feishu group grants, private approval cards, access diagnostics and Workbench status. Existing policies stay active until explicitly migrated.
 - Add opt-in Feishu group policies, scoped skills, reviewed HTTPS and local CLI operations and local revocation controls. Existing per-project grants remain separate.
 - Feishu group requests use independent conversations; quoting a bot reply resumes its conversation and group replies mention the current requester (`fb5fb49`).

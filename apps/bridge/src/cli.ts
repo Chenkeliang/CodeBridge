@@ -21,7 +21,7 @@ import { FeishuAlertMonitor } from "./feishu-alert-monitor.js";
 import { catalogCheck } from "./cap-command.js";
 import { registerCapCommand } from "./cap-command.js";
 import { GroupDirectory } from "./group-grants.js";
-import { GroupPolicyRuntime, catalogQuestion, policyIntent } from "./group-policy-runtime.js";
+import { GroupPolicyRuntime } from "./group-policy-runtime.js";
 import { FeishuCollaboration, feishuRole } from "./feishu-collaboration.js";
 import { initDefaults, runInitWizard, terminalIo } from "./init-wizard.js";
 import {
@@ -136,7 +136,7 @@ program
     const createFeishu = (current: typeof config) => new FeishuBridge({
       config: current, dataDir,
       isHostOwner,
-      groupCommand: m => (policyIntent(m.content)||catalogQuestion(m.content)) && groups.handles(m),
+      groupCommand: m => groups.groupCommand(m),
       proposalButtons: (m,reply)=>groups.buttons(m,reply),
       handleCard: event=>{
         directory.catalog.audit("card.action.trigger","",{appId:current.feishu.appId});
@@ -147,7 +147,7 @@ program
         directory.catalog.audit("im.chat.member.user.deleted_v1",chat,{appId:current.feishu.appId});
       },
       collaborate: (message, topicId) => groups.handles(message)
-        ? groups.answer(message, topicId ?? message.messageId) : collaboration.answer(message, topicId),
+        ? groups.respond(message, topicId ?? message.messageId) : collaboration.answer(message, topicId),
       onCollaborationReply: (message, sent, reply) => {
         if (groups.handles(message)) groups.record(message,sent.displayedThrough,reply,sent.messageId);
         else collaboration.recordReply(message, sent, reply);
@@ -259,6 +259,10 @@ program
         directory.catalog.audit("privateDelivery","",{appId:store.get().feishu.appId});
         return delivery;
       },
+      deliver:async result=>{
+        if(!bridge?.isConnected||deployment.isMaintenance()||connections?.isApplying("feishu"))throw Error("Feishu not ready");
+        await bridge.deliverProposalResult(result);
+      },
       finishCards:async(ids,status)=>bridge?.updateProposalCards(ids,status),
       members: async chat => await bridge?.listManagedChatMembers(chat) ?? [],
       read: async id => bridge?.readAlertUserMessage(id),
@@ -288,7 +292,10 @@ program
       },
     });
     const reconcileGrants=setInterval(()=>{
-      try{groups.reconcilePending();}catch{console.warn("群授权提案校验失败，请检查本地存储。");}
+      try {
+        groups.reconcilePending();
+        if (bridge?.isConnected) void groups.deliverPending().catch(() => console.warn("群审批回执恢复失败。"));
+      } catch { console.warn("群授权提案校验失败，请检查本地存储。"); }
     },2000).unref();
     const skillApp = createSkillApp(runnerClient, config.runner.token);
     const sessionCoordinator = new SessionCoordinator(workItemStore, {

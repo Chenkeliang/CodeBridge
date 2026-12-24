@@ -8,7 +8,8 @@ import { FeishuBridge, probeGroupAccess, type FeishuMessage } from "@codebridge/
 import { GroupDirectory } from "./group-grants.js";
 import { computePackageDigest } from "./catalog.js";
 import { GroupPolicyRuntime, groupReviewDigest } from "./group-policy-runtime.js";
-import { migrationPlan, catalogCheck } from "./cap-command.js";
+import { Command } from "commander";
+import { registerCapCommand, migrationPlan, catalogCheck } from "./cap-command.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -101,7 +102,7 @@ function fixture() {
     displayedThrough: 1500,
   }));
   const finishCards = vi.fn(async () => {});
-  const rt = new GroupPolicyRuntime({
+  const options: ConstructorParameters<typeof GroupPolicyRuntime>[0] = {
     directory: dir,
     config: () => config,
     owner: (id) => id === owner,
@@ -116,7 +117,8 @@ function fixture() {
     infer,
     sendPrivateCard,
     finishCards,
-  });
+  };
+  const rt = new GroupPolicyRuntime(options);
   const phases: string[] = [];
   vi.stubEnv("CODEBRIDGE_GROUP_EXAMPLE", "fixture");
   vi.stubGlobal("fetch", async (_url: string, opts: RequestInit) => {
@@ -171,6 +173,7 @@ function fixture() {
   }
   return {
     root,
+    options,
     config,
     dir,
     publish,
@@ -452,4 +455,214 @@ it("distinguishes malformed, changed, missing and non-text authorization sources
   f.messages.delete(msg.messageId);
   expect(await f.rt.answer(msg, topic)).toContain("无法核实");
   expect(f.rt.proposals.read()).toEqual({});
+});
+
+it("atomically rolls back a decision and grant if persisting the result fails", async () => {
+  const f = fixture();
+  f.publish();
+  const event = await f.proposal();
+  const spy = vi.spyOn(f.rt.proposals, "update").mockImplementationOnce(() => {
+    throw Error("disk failure");
+  });
+  await expect(f.rt.handleCardAction(event)).rejects.toThrow("disk failure");
+  spy.mockRestore();
+  expect(f.dir.grants.hasDecision(chat, event.value.proposalId)).toBe(false);
+  expect(f.dir.grants.read(chat)).toBeUndefined();
+  await f.rt.handleCardAction(event);
+  expect(f.dir.grants.read(chat)?.grantVersion).toBe(1);
+});
+it("recovers undelivered public outcomes without replaying approvals or business writes", async () => {
+  const f = fixture();
+  f.publish();
+  await f.rt.handleCardAction(await f.proposal());
+  const event = await f.preview();
+  const deliver = vi.fn(async () => {
+    throw Error("disconnected");
+  });
+  const options = { ...f.options, deliver };
+  await new GroupPolicyRuntime(options).handleCardAction(event);
+  expect(deliver).toHaveBeenCalledOnce();
+  const id = event.value as unknown as { proposalId: string };
+  const stored = f.rt.proposals.read()[id.proposalId]!;
+  expect(stored.state).toBe("verified");
+  expect(JSON.stringify(stored.feedback)).not.toMatch(/private-only|audit-only|tokenHash/);
+  const second = new GroupDirectory(f.root, f.config.feishu.appId);
+  cleanups.unshift(() => second.close());
+  const send = vi.fn(async () => {});
+  const runtime = new GroupPolicyRuntime({ ...options, directory: second, deliver: send });
+  runtime.proposals.update((rows) => {
+    rows[id.proposalId]!.feedback!.next = 0;
+    return rows;
+  });
+  await Promise.all([runtime.deliverPending(), runtime.deliverPending()]);
+  expect(send).toHaveBeenCalledOnce();
+  await new GroupPolicyRuntime({ ...options, deliver: send }).deliverPending();
+  expect(send).toHaveBeenCalledOnce();
+  expect(f.phases).toEqual(["inspect", "preview", "execute", "verify"]);
+});
+it("imports old proposals once, reports interrupted writes and never dispatches them again", async () => {
+  const f = fixture();
+  const root = path.join(f.root, "legacy");
+  const directory = new GroupDirectory(root, f.config.feishu.appId);
+  cleanups.unshift(() => directory.close());
+  const file = path.join(root, "group-proposals.json");
+  const proposal = { state: "executing", chat, actor: a, source: "om_example", binding: { id: "repair" } };
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      a: proposal,
+      b: { ...proposal, state: "pending" },
+      c: { ...proposal, state: "verify_pending" },
+    }),
+  );
+  directory.grants.claim(chat, "b", a, "confirm");
+  const deliver = vi.fn(async () => {});
+  const options = { ...f.options, dataDir: root, directory, deliver };
+  const r = new GroupPolicyRuntime(options);
+  expect(r.proposals.read().a?.state).toBe("unknown");
+  expect(r.proposals.read().b?.state).toBe("unknown");
+  await r.deliverPending();
+  expect(deliver).toHaveBeenCalledTimes(3);
+  await new GroupPolicyRuntime(options).deliverPending();
+  expect(deliver).toHaveBeenCalledTimes(3);
+  expect(f.phases).toEqual([]);
+});
+
+it("checks a competing business key inside the transaction using a fresh SQLite snapshot", async () => {
+  const f = fixture();
+  f.publish();
+  await f.rt.handleCardAction(await f.proposal());
+  const event = await f.preview();
+  const id = (event.value as unknown as { proposalId: string }).proposalId;
+  const second = new GroupDirectory(f.root, f.config.feishu.appId);
+  cleanups.unshift(() => second.close());
+  const other = second.grants.proposals<ReturnType<typeof f.rt.proposals.read>[string]>(() => ({}));
+  const tx = f.dir.grants.transaction.bind(f.dir.grants);
+  // Another connection commits the same business key after preflight, just before BEGIN.
+  vi.spyOn(f.dir.grants, "transaction").mockImplementationOnce((fn) => {
+    other.update((rows) => ({ ...rows, other: { ...rows[id]!, source: "om_other", state: "executing" } }));
+    return tx(fn);
+  });
+  const result = await f.rt.handleCardAction(event);
+  expect(result?.text).toContain("同一业务操作");
+  expect(f.phases).toEqual(["inspect", "preview"]);
+  expect(f.dir.grants.hasDecision(chat, id)).toBe(false);
+  expect(f.rt.proposals.read()[id]!.state).toBe("failed");
+});
+
+it("previews local switches, pins changes and explains permissions without contacting Feishu", async () => {
+  const f = fixture();
+  f.publish();
+  fs.writeFileSync(path.join(f.root, "config.yaml"), JSON.stringify(f.config));
+  await f.rt.handleCardAction(await f.proposal());
+  const click = await f.preview();
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  async function call(...args: string[]) {
+    log.mockClear();
+    const cli = new Command().exitOverride();
+    registerCapCommand(cli);
+    await cli.parseAsync(["cap", ...args, "--chat", chat, "--data-dir", f.root], { from: "user" });
+    return JSON.parse(log.mock.calls.at(-1)![0]);
+  }
+  const explain = (user: string) => call("explain", "--user", user, "--capability", "repair");
+  const off = ["disable-write", "--environment", "local"];
+  const on = ["enable-write", "--environment", "local"];
+  try {
+    expect((await call("grants"))[0].grantVersion).toBe(1);
+    expect((await explain(a)).effective).toBe("controlled_write");
+    expect((await explain(c)).effective).toBe("read_only");
+    const preview = await call(...off, "--dry-run");
+    expect(f.dir.grants.read(chat)?.writeEnabled).toBe(true);
+    await expect(call(...off, "--approve", "wrong")).rejects.toThrow("digest");
+    expect((await call(...off, "--approve", preview.digest)).grantVersion).toBe(2);
+    expect((await explain(a)).reason).toContain("暂停");
+    await f.rt.handleCardAction(click);
+    expect(f.phases).not.toContain("execute");
+    await expect(call("enable-write", "--environment", "other", "--dry-run")).rejects.toThrow("环境");
+    const stale = await call(...on, "--dry-run");
+    f.dir.grants.revoke(chat, b);
+    expect((await explain(b)).reason).toContain("拒绝");
+    await expect(call(...on, "--approve", stale.digest)).rejects.toThrow("digest");
+    const next = await call(...on, "--dry-run");
+    expect((await call(...on, "--approve", next.digest)).writeEnabled).toBe(true);
+    expect(f.dir.catalog.history(chat).some((r) => r.action === "enable-write")).toBe(true);
+    const mixed = f.dir.grants.read(chat)!;
+    mixed.userAllows[a]![0]!.approvedEpoch--;
+    f.dir.grants.save(mixed, "local");
+    expect(await explain(a)).toMatchObject({ effective: "read_only", reason: "只读授权" });
+    f.dir.catalog.disable("repair");
+    const disable = await call(...off, "--dry-run");
+    await call(...off, "--approve", disable.digest);
+    await expect(call(...on, "--dry-run")).rejects.toThrow("停用");
+  } finally {
+    log.mockRestore();
+  }
+});
+
+it("routes an explicit owner request through group permissions and never the host", async () => {
+  const f = fixture();
+  f.publish();
+  await f.rt.handleCardAction(await f.proposal("全群开通示例查询修复", []));
+  expect(f.rt.groupCommand(f.message("日常排查"))).toBe(false);
+  const submit = vi.fn();
+  const reply = vi.fn(async (_request: unknown) => ({
+    code: 0,
+    data: { message_id: "om_example_reply", create_time: "1000" },
+  }));
+  const bridge = new FeishuBridge({
+    config: f.config,
+    dataDir: f.root,
+    isHostOwner: f.options.owner,
+    groupCommand: (m) => f.rt.groupCommand(m),
+    collaborate: (m, t) => f.rt.respond(m, t ?? m.messageId),
+    onCollaborationReply: (m, s, text) => f.rt.record(m, s.displayedThrough, text, s.messageId),
+    sessionIngress: { submit, listDeliveries: async () => [] } as never,
+  });
+  const entry = bridge as unknown as { channel: unknown; dispatchInboundMessage(m: FeishuMessage): Promise<void> };
+  entry.channel = { rawClient: { im: { v1: { message: { reply } } } } };
+  const msg = f.message("/group-run 查授权记录并修复示例");
+  msg.raw = { ...(msg.raw as object), sender: { sender_type: "user", sender_id: { open_id: owner } } };
+  for (const phase of ["inspect", "preview"])
+    f.infer.mockResolvedValueOnce(JSON.stringify({ id: "repair", input: {}, phase }));
+  await entry.dispatchInboundMessage(msg);
+  expect(submit).not.toHaveBeenCalled();
+  expect(f.phases).toEqual(["inspect", "preview"]);
+  expect(JSON.parse(f.infer.mock.calls[0]![0]).question).toBe("查授权记录并修复示例");
+  expect(f.sendPrivateCard.mock.calls[0]![0]).toBe(owner);
+  const button = f.sendPrivateCard.mock.calls[0]![2] as object;
+  await f.rt.handleCardAction({
+    actor: owner,
+    messageId: "om_private_" + owner,
+    chatId: "oc_private",
+    value: { ...button, decision: "confirm" },
+  });
+  expect(f.phases).toEqual(["inspect", "preview", "execute", "verify"]);
+  expect(f.dir.grants.read(chat)?.grantVersion).toBe(1);
+});
+it("rejects untrusted or ungranted group-run commands and hides preview when writes are paused", async () => {
+  const f = fixture();
+  f.publish();
+  const request = () => f.message("/group-run 示例排查");
+  expect(f.rt.groupCommand(request())).toBe(true);
+  expect(await f.rt.answer(request(), topic)).toContain("未启用");
+  await f.rt.handleCardAction(await f.proposal("本群开通示例查询修复", [a]));
+  for (const msg of [
+    request(),
+    f.message("/group-run"),
+    f.message("/group-run /group-confirm abc"),
+    f.message("/group-run 示例排查", a),
+    { ...request(), chatType: "p2p" as const },
+    { ...request(), senderKind: "bot" as const },
+    { ...request(), rawContentType: "merge_forward" },
+  ]) {
+    expect(f.rt.groupCommand(msg)).toBe(true);
+    await f.rt.answer(msg, topic);
+  }
+  expect(f.infer).not.toHaveBeenCalled();
+  await f.rt.handleCardAction(await f.proposal("全群开通示例查询修复", []));
+  f.rt.restrict(chat, "*");
+  f.infer.mockResolvedValueOnce(JSON.stringify({ id: "repair", input: {}, phase: "preview" }));
+  expect(await f.rt.answer(request(), topic)).toContain("未授权");
+  expect(JSON.parse(f.infer.mock.calls[0]![0]).tools.map((x: { phase: string }) => x.phase)).toEqual(["inspect"]);
+  expect(f.phases).toEqual([]);
 });
