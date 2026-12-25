@@ -4,7 +4,18 @@ import type { AgentSession, ConfigOption } from "@/lib/types";
 
 export type Theme = "paper" | "carbon";
 export type Density = "compact" | "comfortable";
-export type PanelArea = "agents" | "skills" | "settings" | "channels" | "tasks" | "inbox";
+export type PanelArea = "overview" | "agents" | "skills" | "settings" | "channels" | "tasks" | "inbox" | "system";
+export const areaLabels: Record<PanelArea, string> = {
+  overview: "运行总览", agents: "会话", tasks: "自动化任务", inbox: "待处理",
+  settings: "Agent 与模型", channels: "消息渠道", skills: "Skills", system: "配置中心",
+};
+export type WorkbenchTarget = {
+  config?: "session" | "runner" | "alerts" | "channels" | "models" | "host";
+  channel?: "feishu" | "telegram";
+  section?: "connect" | "members" | "replies" | "grants";
+  taskTab?: "agent" | "local" | "publisher" | "alert";
+  archived?: boolean;
+};
 export type MenuView = "actions" | "rename" | "delete";
 
 export const DEFAULT_SELECT_VALUE = "__default__";
@@ -49,10 +60,11 @@ export function workspaceLabel(session: AgentSession | null): string {
 
 export function relativeTime(value: string): string {
   const elapsed = Math.max(0, Date.now() - new Date(value).getTime());
-  if (elapsed < 60_000) return "now";
-  if (elapsed < 3_600_000) return `${Math.floor(elapsed / 60_000)}m`;
-  if (elapsed < 86_400_000) return `${Math.floor(elapsed / 3_600_000)}h`;
-  return `${Math.floor(elapsed / 86_400_000)}d`;
+  if (!Number.isFinite(elapsed)) return "—";
+  if (elapsed < 60_000) return "刚刚";
+  if (elapsed < 3_600_000) return `${Math.floor(elapsed / 60_000)} 分钟前`;
+  if (elapsed < 86_400_000) return `${Math.floor(elapsed / 3_600_000)} 小时前`;
+  return `${Math.floor(elapsed / 86_400_000)} 天前`;
 }
 
 export function formatValue(value: unknown): string {

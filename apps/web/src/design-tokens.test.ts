@@ -54,6 +54,8 @@ describe("design tokens", () => {
 
   it("keeps accent text legible on the accent color in both themes", () => {
     for (const [name, vars] of [["paper", paper], ["carbon", carbon]] as const) {
+      expect(contrast(vars["--agnet-ink"]!, vars["--agnet-accent-soft"]!), name).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(vars["--agnet-control-accent"]!, vars["--agnet-canvas"]!), name).toBeGreaterThanOrEqual(4.5);
       expect(contrast(vars["--agnet-accent-ink"]!, vars["--agnet-accent"]!), name).toBeGreaterThanOrEqual(4.5);
     }
   });
@@ -80,8 +82,8 @@ describe("design tokens", () => {
 
   it("matches the hex values documented in DESIGN.md", () => {
     const doc = readFileSync(new URL("../../../docs/orchestration/DESIGN.md", import.meta.url), "utf8");
-    const paperSection = doc.split("### 3.2 Paper Lime")[1]?.split("### 3.3")[0] ?? "";
-    const carbonSection = doc.split("### 3.3 Carbon Vermilion")[1]?.split("### 3.4")[0] ?? "";
+    const paperSection = doc.split("### 3.2 Paper Jade")[1]?.split("### 3.3")[0] ?? "";
+    const carbonSection = doc.split("### 3.3 Carbon Jade")[1]?.split("### 3.4")[0] ?? "";
     const toKebab = (name: string) => `--agnet-${name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
     for (const [label, section, vars] of [["paper", paperSection, paper], ["carbon", carbonSection, carbon]] as const) {
       const docTokens = [...section.matchAll(/\| `agnet\.(\w+)` \| `(#[0-9A-Fa-f]{6})` \|/g)];

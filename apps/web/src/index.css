@@ -1,14 +1,6 @@
 @import "tailwindcss";
 
 @font-face {
-  font-family: "Departure Mono";
-  src: url("/workbench/fonts/DepartureMono-Regular.woff2") format("woff2");
-  font-display: swap;
-  font-style: normal;
-  font-weight: 400;
-}
-
-@font-face {
   font-family: "Commit Mono";
   src: url("/workbench/fonts/CommitMono-400-Regular.otf") format("opentype");
   font-display: swap;
@@ -29,29 +21,29 @@
    semantic utilities generated from the @theme inline block below. */
 :root, [data-theme="paper"] {
   color-scheme: light;
-  --agnet-canvas: #F6F7F4;
-  --agnet-sidebar: #FBFCFA;
+  --agnet-canvas: #F5F8F7;
+  --agnet-sidebar: #FBFDFC;
   --agnet-surface: #FFFFFF;
-  --agnet-surface-soft: #EEF1EB;
-  --agnet-surface-tint: #F2F4EF;
+  --agnet-surface-soft: #EBF1EE;
+  --agnet-surface-tint: #F1F5F3;
   --agnet-overlay: #FFFFFF;
   --agnet-overlay-strength: 94%;
-  --agnet-ink: #191C16;
-  --agnet-ink-soft: #373C32;
-  --agnet-muted: #5C6255;
-  --agnet-faint: #656D5C;
-  --agnet-line: #E0E4DC;
-  --agnet-line-strong: #CDD3C8;
-  --agnet-accent: #CCFF00;
-  --agnet-accent-ink: #171A11;
-  --agnet-accent-soft: #E9F6AD;
-  --agnet-success: #2F7149;
+  --agnet-ink: #182721;
+  --agnet-ink-soft: #2C4038;
+  --agnet-muted: #52635D;
+  --agnet-faint: #5A6C64;
+  --agnet-line: #DCE5E0;
+  --agnet-line-strong: #C8D5CF;
+  --agnet-accent: #155941;
+  --agnet-accent-ink: #FFFFFF;
+  --agnet-accent-soft: #DDEEE6;
+  --agnet-success: #226D54;
   --agnet-warning: #93600F;
   --agnet-danger: #AF452B;
   --agnet-danger-soft: #FCEBE6;
   --agnet-warning-soft: #F7EDD9;
   --agnet-success-soft: #E2EEE7;
-  --agnet-control-accent: #3B8659;
+  --agnet-control-accent: #166047;
   --agnet-shadow-panel: 0 20px 48px rgba(25, 28, 22, 0.08);
   --agnet-shadow-card: 0 4px 16px rgba(25, 28, 22, 0.07);
   --agnet-agent-codex: #10A37F;
@@ -63,29 +55,29 @@
 
 [data-theme="carbon"] {
   color-scheme: dark;
-  --agnet-canvas: #121212;
-  --agnet-sidebar: #171717;
-  --agnet-surface: #1D1D1D;
-  --agnet-surface-soft: #292929;
-  --agnet-surface-tint: #232323;
+  --agnet-canvas: #101111;
+  --agnet-sidebar: #141515;
+  --agnet-surface: #1A1B1B;
+  --agnet-surface-soft: #242525;
+  --agnet-surface-tint: #1F2020;
   --agnet-overlay: #1D1D1D;
   --agnet-overlay-strength: 84%;
-  --agnet-ink: #F1F1ED;
-  --agnet-ink-soft: #D4D3CE;
-  --agnet-muted: #AAA9A3;
-  --agnet-faint: #92918B;
-  --agnet-line: #343434;
-  --agnet-line-strong: #4A4A48;
-  --agnet-accent: #FF683D;
-  --agnet-accent-ink: #211610;
-  --agnet-accent-soft: #4B281F;
-  --agnet-success: #74BF8F;
-  --agnet-warning: #E7AA4E;
-  --agnet-danger: #FF8063;
+  --agnet-ink: #F0F5F3;
+  --agnet-ink-soft: #D5DEDA;
+  --agnet-muted: #A5B1AC;
+  --agnet-faint: #96A49F;
+  --agnet-line: #303131;
+  --agnet-line-strong: #3A4240;
+  --agnet-accent: #9BDBBC;
+  --agnet-accent-ink: #0C2B21;
+  --agnet-accent-soft: #1E342F;
+  --agnet-success: #62C7AB;
+  --agnet-warning: #EBC17F;
+  --agnet-danger: #F78B84;
   --agnet-danger-soft: #41231D;
   --agnet-warning-soft: #382C1D;
-  --agnet-success-soft: #223128;
-  --agnet-control-accent: #FF683D;
+  --agnet-success-soft: #1C342E;
+  --agnet-control-accent: #8DD3B5;
   --agnet-shadow-panel: 0 20px 56px rgba(0, 0, 0, 0.28);
   --agnet-shadow-card: 0 5px 18px rgba(0, 0, 0, 0.22);
   --agnet-agent-codex: #2FC79E;
@@ -107,10 +99,8 @@
 }
 
 @theme inline {
-  /* Brand/display font: Latin glyphs come from Departure Mono; CJK glyphs
-     fall straight through to the system sans (not a monospace fallback) so
-     Chinese titles stay visually consistent with the hierarchy. */
-  --font-brand: "Departure Mono", -apple-system, "PingFang SC", "Microsoft YaHei", ui-monospace, monospace;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-brand: "Avenir Next", "Inter", "Helvetica Neue", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   --animate-march: march 1.2s linear infinite;
   --animate-breathe: breathe 2.2s ease-in-out infinite;
   --animate-chip-pop: chip-pop 0.3s cubic-bezier(0.2, 1.6, 0.4, 1) backwards;

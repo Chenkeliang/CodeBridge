@@ -1,5 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
-import { Check, ChevronLeft, LoaderCircle, Pencil, Plug, Plus, Trash2, X, Zap } from "lucide-react";
+import { useDecision } from "./decision-dialog";
+import "./resource-pages.css";
+import "./agent-distribution.css";
+import { BrandAgentIcon } from "@/components/brand-agent-icon";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { BookOpen, Boxes, Check, ChevronDown, CircleAlert, RefreshCw, LoaderCircle, Pencil, Plug, Plus, Trash2, X, Zap } from "lucide-react";
 import { api } from "@/lib/api";
 import type { AgentProfile, AgentSetupManifest, PiProvider, PiProviderModel, PiProviderPreset } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -34,6 +38,18 @@ interface ProviderDraft {
   passthrough: Record<string, unknown>;
 }
 
+async function checkConnection(provider: PiProvider | ProviderDraft) {
+  const start = performance.now();
+  const result = await api.testProvider({
+    baseUrl: provider.baseUrl,
+    apiKey: provider.apiKey,
+    authHeader: provider.authHeader ?? true,
+    api: provider.api,
+    model: provider.models?.find(model => model.id.trim())?.id.trim(),
+  });
+  return { ...result, duration: Math.round(performance.now() - start) };
+}
+
 export function SettingsPage({ density, reading, onDensity, onReading, onNotify, agents, defaultAgentId, effectiveDefaultAgentId, onAgentsChanged, onProvidersChanged }: {
   density: Density;
   reading: boolean;
@@ -46,12 +62,16 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
   onAgentsChanged: () => Promise<void>;
   onProvidersChanged: () => void;
 }) {
+  const [ask, decision] = useDecision();
+  const [section, setSection] = useState<"agents" | "providers" | "display">("agents");
   const [providers, setProviders] = useState<Record<string, PiProvider> | null>(null);
   const [presets, setPresets] = useState<PiProviderPreset[]>([]);
   const [editing, setEditing] = useState<ProviderDraft | null>(null);
   const [editingOriginalId, setEditingOriginalId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
+  const [probe, setProbe] = useState<{ id:string; ok?:boolean; detail?:string; duration?:number } | null>(null);
+  const [testResult, setTestResult] = useState<{ ok: boolean; detail: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -121,7 +141,11 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
       return;
     }
     const command = [strategy.command, ...strategy.args].join(" ");
-    if (!window.confirm(`将执行以下安装命令：\n\n${command}\n\n继续吗？`)) return;
+    if (await ask({
+      title: "安装 " + manifest.display_name + "？",
+      detail: "将在本机运行以下安装命令。请先核对命令与目标。\n\n" + command,
+      confirmLabel: "确认安装", danger:true,
+    }) === null) return;
     setAgentAction({ id: agent.agent_id, kind: "install" });
     setAgentError(agent.agent_id, null);
     try {
@@ -155,6 +179,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
   }
 
   function startAdd(preset: PiProviderPreset | null) {
+    setProbe(null);
     setEditingOriginalId(null);
     setEditing(preset ? {
       id: preset.id,
@@ -170,6 +195,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
   }
 
   function startEdit(id: string, provider: PiProvider) {
+    setProbe(null);
     const { baseUrl, api: protocol, apiKey, authHeader, models, ...rest } = provider;
     setEditingOriginalId(id);
     setEditing({
@@ -185,6 +211,10 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
 
   async function save() {
     if (!editing || !providers) return;
+    if (!editingOriginalId && Object.hasOwn(providers, editing.id)) {
+      setSaveError("供应商 ID 已存在。请换一个 ID，或返回列表编辑现有供应商。");
+      return;
+    }
     setSaving(true);
     setSaveError(null);
     try {
@@ -202,7 +232,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
       setProviders(next.providers);
       setEditing(null);
       onProvidersChanged();
-      onNotify("Provider 已保存");
+      onNotify("模型供应商已保存");
     } catch (caught) {
       setSaveError(caught instanceof Error ? caught.message : String(caught));
     } finally {
@@ -224,18 +254,21 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
     }
   }
 
-  async function test() {
-    if (!editing) return;
+  async function test(saved?: { id: string; provider: PiProvider }) {
+    const target = saved ? saved.provider : editing;
+    if (!target || testing) return;
+    if (saved) setProbe({ id:saved.id });
+    setTestResult(null);
+    setSaveError(null);
     setTesting(true);
     try {
-      const result = await api.testProvider({
-        baseUrl: editing.baseUrl,
-        apiKey: editing.apiKey,
-        authHeader: editing.authHeader,
-        api: editing.api,
-        model: editing.models.find((m) => m.id.trim())?.id.trim(),
-      });
-      if (result.compatSuggestion) {
+      const result = await checkConnection(target);
+      if (saved) {
+        setProbe({
+          id:saved.id, ok:result.ok, duration:result.duration,
+          detail:result.compatSuggestion ? result.detail+"。请在编辑页测试并确认兼容设置。" : result.detail,
+        });
+      } else if (editing && result.compatSuggestion) {
         setEditing({
           ...editing,
           models: editing.models.map((m) => ({
@@ -243,36 +276,61 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
             compat: { ...(m.compat as Record<string, unknown> | undefined), ...result.compatSuggestion },
           })),
         });
-        onNotify(`${result.detail}，点击保存生效`, "info");
+        setTestResult({ ok: result.ok, detail: `${result.detail}，点击保存生效` });
       } else {
-        onNotify(result.detail, result.ok ? "info" : "error");
+        setTestResult({ ok: result.ok, detail: result.detail });
       }
     } catch (caught) {
-      onNotify(caught instanceof Error ? caught.message : String(caught), "error");
+      const detail = caught instanceof Error ? caught.message : String(caught);
+      if (saved) setProbe({id:saved.id, ok:false, detail});
+      else setTestResult({ok:false, detail});
     } finally {
       setTesting(false);
     }
   }
 
-  return <><header className="border-b border-line bg-sidebar px-5 py-5 md:px-8"><h1 className="font-brand text-xl font-normal tracking-tight text-ink">设置</h1><p className="mt-1 text-sm leading-6 text-muted">管理 Agent、模型供应商和阅读偏好。</p></header><div className="mx-auto w-full max-w-5xl px-5 py-6 md:px-8 md:py-8">
+  return <div className="resource-page agent-preferences">
+    {decision}
+    <header className="resource-heading">
+      <div><h1 className="font-brand text-xl font-normal tracking-tight text-ink">Agent 与模型</h1>
+        <p className="mt-1 text-sm leading-6 text-muted">选择新会话默认使用的 Agent，管理 Pi 模型和阅读偏好。</p></div>
+      {section === "agents" && <button className="inline-flex min-h-9 items-center gap-2 rounded-lg border border-line-strong px-3 text-sm text-ink hover:bg-surface-soft" disabled={agentAction !== null} onClick={() => void detectAllAgents()} type="button">
+        <RefreshCw className={cn("size-3.5", agentAction?.id === "*" && "motion-safe:animate-spin")} />
+        {agentAction?.id === "*" ? "检测中…" : "检测全部"}
+      </button>}
+    </header>
+    <div className="resource-content grid gap-4">
+    <nav className="resource-tabs" aria-label="设置分类">
+      <button type="button" aria-pressed={section === "agents"} onClick={() => setSection("agents")}><Boxes size={16}/>Agent 列表<span>{agentCards.length}</span></button>
+      <button type="button" aria-pressed={section === "providers"} onClick={() => setSection("providers")}><Plug size={16}/>模型供应商{providers && <span>{Object.keys(providers).length}</span>}</button>
+      <button type="button" aria-pressed={section === "display"} onClick={() => setSection("display")}><BookOpen size={16}/>阅读偏好</button>
+    </nav>
 
     {error && <div className={cn("mt-4 flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs", "bg-danger-soft", "text-danger", "border-line-strong")} role="alert"><X className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 flex-1">{error}</span></div>}
 
-    <section className="mt-8 first:mt-0">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className={cn("text-sm font-semibold", "text-faint")}>Agent</h2>
-        <div className="flex items-center gap-2">
+    <section className="resource-pane" hidden={section !== "agents"}>
+      <div className="agent-overview">
+        <div className="flex flex-wrap items-center gap-3">
+          {effectiveDefaultAgent && <span className="resource-icon"><BrandAgentIcon agentId={effectiveDefaultAgent.agent_id} className="size-5"/></span>}
+          <div>
+            <h2 className="text-xs text-muted">新会话默认 Agent</h2>
+            <strong key={effectiveDefaultAgentId}>{effectiveDefaultAgent?.display_name ?? "尚未选择"}</strong>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-sm text-muted">
           {savedDefaultUnavailable && (
             <span className={cn("min-h-9 rounded-md border px-3 py-1.5 text-xs", "bg-warning-soft", "text-warning", "border-warning/30")}>
               默认 Agent 当前不可用{effectiveDefaultAgent ? ` · 正在使用 ${effectiveDefaultAgent.display_name}` : ""}
             </span>
           )}
-          <button className={cn("min-h-9 rounded-md border px-3 py-1.5 text-xs", "border-line-strong", "text-ink-soft", agentAction?.id === "*" && "opacity-50")} disabled={agentAction !== null} onClick={() => void detectAllAgents()} type="button">
-            {agentAction?.id === "*" ? "检测中…" : "检测全部"}
-          </button>
+          <span>{agentCards.filter(agent => agent.setup?.runtime === "healthy").length} / {agentCards.length} 运行正常</span>
+          <span className="agent-readiness" aria-hidden="true">
+            {agentCards.map(agent=><i key={agent.agent_id} data-ready={agent.setup?.runtime === "healthy"}/>)}
+          </span>
         </div>
       </div>
-      <div className="mt-4 grid gap-2">
+      <div className="resource-list divide-y divide-line">
+        {!agentCards.length && <p className="p-8 text-center text-sm text-muted">还没有可管理的 Agent。请检查 Runner 连接并重新检测。</p>}
         {agentCards.map((agent) => {
           const setup = agent.setup;
           const manifest = agent.setup_manifest as AgentSetupManifest;
@@ -281,39 +339,42 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
           const busy = agentAction?.id === agent.agent_id;
           const diagnostic = setup?.diagnostic;
           const primaryStrategy = manifest.install_strategies.find((strategy) => strategy.available) ?? manifest.install_strategies[0] ?? null;
-          return <div className="grid gap-4 border-b border-line py-5" key={agent.agent_id}>
-            <div className="flex flex-wrap items-start justify-between gap-3">
+          return <article className="resource-agent" key={agent.agent_id} data-default={isEffectiveDefault}>
+            <div className="resource-agent-row">
+              <div className="resource-icon" data-brand={agent.agent_id}><BrandAgentIcon agentId={agent.agent_id} /></div>
               <div className="min-w-0">
                 <div className={cn("flex flex-wrap items-center gap-2", "text-ink")}>
                   <span className="text-base font-semibold tracking-tight">{manifest.display_name}</span>
-                  {isSavedDefault && <Badge>已保存默认</Badge>}
-                  {!isSavedDefault && isEffectiveDefault && <Badge>当前生效默认</Badge>}
+                  {isSavedDefault && !isEffectiveDefault && <Badge>默认不可用</Badge>}
+                  {!isSavedDefault && isEffectiveDefault && <Badge>当前生效</Badge>}
                 </div>
-
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+                  <span>{agent.adapter.toUpperCase()}</span>
+                  {setup?.version && <span className="break-all font-mono">{setup.version}</span>}
+                </div>
               </div>
-              <div className="flex shrink-0 flex-wrap items-center gap-2">
-                <button className={cn("min-h-9 rounded-md border px-3 py-1.5 text-xs", "border-line-strong", "text-muted", busy && "opacity-50")} disabled={busy} onClick={() => void detectAgent(agent)} type="button">
-                  {agentAction?.id === agent.agent_id && agentAction.kind === "detect" ? "检测中…" : "重新检测"}
+              <div className="agent-readout" aria-label={manifest.display_name+" 状态"}>
+                <span data-state={setup?.installation} title={setupInstallationLabel(setup)}>{setup?.installation==="installed"?"已安装":setupInstallationLabel(setup)}</span>
+                <span data-state={setup?.configuration}>{setupConfigurationLabel(setup)}</span>
+                <span data-state={setup?.runtime}>{setupRuntimeLabel(setup)}</span>
+              </div>
+              <div className="resource-agent-actions">
+                <button className="agent-detect" disabled={agentAction !== null} onClick={() => void detectAgent(agent)}
+                  aria-label={"重新检测 "+agent.display_name} title={"重新检测 "+agent.display_name} type="button">
+                  <RefreshCw size={14} className={cn(agentAction?.kind==="detect" && (busy||agentAction.id==="*") && "motion-safe:animate-spin")}/>
+                  <span>重新检测</span>
                 </button>
-                <button className={cn("min-h-9 rounded-md border px-3 py-1.5 text-xs", "border-line-strong", "text-muted", !setup?.can_select_default && "opacity-40", busy && "opacity-50")} disabled={!setup?.can_select_default || busy} onClick={() => void setDefault(agent)} type="button">
-                  {isSavedDefault ? "当前默认" : "设为默认"}
+                <button className="agent-default" aria-pressed={isSavedDefault} aria-label={agent.display_name+(isSavedDefault?" 已设为默认":" 设为默认")}
+                  disabled={!setup?.can_select_default || !!agentAction || isSavedDefault} onClick={() => void setDefault(agent)} type="button">
+                  {busy&&agentAction.kind==="default"?<LoaderCircle size={14} className="motion-safe:animate-spin"/>:isSavedDefault&&<Check size={14}/>}
+                  {isSavedDefault ? (isEffectiveDefault?"当前默认":"已保存") : "设为默认"}
                 </button>
               </div>
             </div>
 
-            <div className="grid gap-3">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className={cn("rounded-full border px-2 py-0.5", setup?.installation === "installed" ? "border-line bg-surface text-success" : setup?.installation === "missing" ? "border-danger/25 bg-danger-soft text-danger" : "border-line bg-surface text-muted")}>
-                  {setupInstallationLabel(setup)}
-                </span>
-                <span className={cn("rounded-full border px-2 py-0.5", setup?.configuration === "configured" ? "border-line bg-surface text-success" : setup?.configuration === "needs_configuration" ? "border-warning/25 bg-warning/10 text-warning" : "border-line bg-surface text-muted")}>
-                  {setupConfigurationLabel(setup)}
-                </span>
-                <span className={cn("rounded-full border px-2 py-0.5", setup?.runtime === "healthy" ? "border-line bg-surface text-success" : setup?.runtime === "unavailable" ? "border-danger/25 bg-danger-soft text-danger" : "border-line bg-surface text-muted")}>
-                  {setupRuntimeLabel(setup)}
-                </span>
-                {setup?.version && <span className="text-muted">版本 {setup.version}</span>}
-              </div>
+            <details className="resource-disclosure" open={!!diagnostic || !!agentErrors[agent.agent_id] || setup?.installation === "missing"}>
+              <summary>安装与配置<ChevronDown className="size-3.5" /></summary>
+              <div className="grid gap-3">
               <div className="text-xs leading-5 text-muted">
                 <div>{manifest.configuration_owner === "codebridge" ? "CodeBridge 管理该 Agent 的配置入口。" : manifest.documentation_url ? "打开官方文档完成配置。" : "该 Agent 由自身配置入口管理。"}</div>
                 {manifest.configuration_path && <div className="break-all font-mono">{manifest.configuration_path}</div>}
@@ -325,13 +386,13 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
               </div>
               <div className="flex flex-wrap gap-2">
                 {setup?.installation === "missing" && primaryStrategy ? (
-                  <button className={cn("rounded-md border px-3 py-1.5 text-xs", "bg-accent", "text-accent-ink", "border-line-strong", busy && "opacity-50")} disabled={busy} onClick={() => void installAgent(agent, manifest)} type="button">
+                  <button className={cn("rounded-md border px-3 py-1.5 text-xs", "bg-accent", "text-accent-ink", "border-line-strong", busy && "opacity-50")} disabled={agentAction !== null} onClick={() => void installAgent(agent, manifest)} type="button">
                     {agentAction?.id === agent.agent_id && agentAction.kind === "install" ? "安装中…" : `安装 ${manifest.display_name}`}
                   </button>
                 ) : null}
                 {manifest.configuration_owner === "codebridge" ? (
                   <button className={cn("rounded-md border px-3 py-1.5 text-xs", "bg-surface", "text-ink", "border-line-strong")} onClick={() => {
-                    document.getElementById("providers-pi")?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    setSection("providers");
                   }} type="button">
                     管理 Pi 模型供应商
                   </button>
@@ -341,8 +402,6 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
                   </button>
                 ) : null}
               </div>
-            </div>
-
             {(diagnostic || agentErrors[agent.agent_id]) && (
               <div className={cn("rounded-lg border px-3 py-2 text-xs", "bg-danger-soft", "text-danger", "border-danger/30")}>
                 {diagnostic && <>
@@ -354,30 +413,33 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
                 {agentErrors[agent.agent_id] && <div className={diagnostic ? "mt-1" : ""}>{agentErrors[agent.agent_id]}</div>}
               </div>
             )}
-          </div>;
+              </div>
+            </details>
+          </article>;
         })}
       </div>
     </section>
 
-    <section className="mt-8 first:mt-0">
-      <div className="flex items-center justify-between">
-        <h2 className={cn("text-sm font-semibold", "text-faint")} id="providers-pi">模型供应商 · Pi</h2>
+    <section className="resource-panel resource-panel-body resource-pane" hidden={section !== "providers"}>
+      <div className="resource-section-title">
+        <h2 id="providers-pi">Pi 模型供应商</h2>
+        {providers && <span>{Object.values(providers).reduce((count, item) => count + (item.models?.length ?? 0), 0)} 个模型</span>}
       </div>
-      <p className={cn("mt-1.5 text-xs leading-5", "text-muted")}>管理 Pi 的模型供应商,写入本机 ~/.pi/agent/models.json。密钥仅保存在本机。</p>
+      <p className="text-sm leading-6 text-muted">密钥保存在本机 models.json。测试连接会向供应商发送请求，使用首个模型时可能产生费用。</p>
 
-      {providers === null ? (
+      {providers === null && error ? <button type="button" className="w-fit rounded-lg border border-line-strong px-3 py-2 text-sm" onClick={() => { setError(null); void load(); }}>重新读取供应商</button> : providers === null ? (
         <div className={cn("mt-4 grid gap-2")}><div className={cn("skeleton-pixel h-14 animate-pulse rounded-lg", "bg-surface-soft")} /><div className={cn("skeleton-pixel h-14 animate-pulse rounded-lg", "bg-surface-soft")} /></div>
       ) : (
         <div className="mt-4 grid gap-2">
           {Object.entries(providers).map(([id, provider]) => (
-            <div className={cn("flex items-center gap-3 rounded-lg border px-3.5 py-3", "bg-surface", "border-line")} key={id}>
-              <Plug className={cn("size-4 shrink-0", "text-muted")} />
+            <div className="resource-provider" key={id}>
+              <span className="resource-icon"><Plug/></span>
               <div className="min-w-0 flex-1">
                 <div className={cn("flex items-center gap-2 text-sm font-medium", "text-ink")}>
-                  <span className="font-mono">{id}</span>
-                  <span className={cn("text-xs font-normal", provider.apiKey ? "text-success" : "text-warning")}>{provider.apiKey ? "已配置 key" : "缺 key"}</span>
+                  <span className="truncate font-mono">{id}</span>
+                  <span className="resource-state" data-state={provider.apiKey ? "connected" : "pending"}>{provider.apiKey ? "已配置密钥" : "缺少密钥"}</span>
                 </div>
-                <div className={cn("mt-0.5 truncate text-xs", "text-muted")}>{provider.baseUrl} · {provider.models?.length ?? 0} 个模型</div>
+                <div className={cn("mt-0.5 truncate text-xs", "text-muted")}>{providerAddress(provider.baseUrl)} · {provider.models?.length ?? 0} 个模型</div>
               </div>
               {deleting === id ? (
                 <span className="flex items-center gap-1.5">
@@ -386,41 +448,61 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
                   <button className={cn("rounded-md px-2 py-1 text-xs", "text-muted")} onClick={() => setDeleting(null)} type="button">取消</button>
                 </span>
               ) : (
-                <span className="flex items-center gap-1">
-                  <button aria-label={`编辑 ${id}`} className={cn("grid size-8 place-items-center rounded-md", "text-muted", "hover:bg-surface-soft")} onClick={() => startEdit(id, provider)} type="button"><Pencil className="size-3.5" /></button>
-                  <button aria-label={`删除 ${id}`} className={cn("grid size-8 place-items-center rounded-md", "text-muted", "hover:bg-surface-soft")} onClick={() => setDeleting(id)} type="button"><Trash2 className="size-3.5" /></button>
+                <span className="probe-actions">
+                  <button className="agent-probe" type="button" disabled={testing || !/^https?:\/\//.test(provider.baseUrl)}
+                    aria-label={"测试连接 "+id} title={"向 "+providerAddress(provider.baseUrl)+" 发送测试请求"}
+                    onClick={()=>void test({id,provider})}>
+                    {testing&&probe?.id===id?<LoaderCircle size={14} className="motion-safe:animate-spin"/>:<Zap size={14}/>}
+                    {testing&&probe?.id===id?"测试中…":"测试连接"}
+                  </button>
+                  <button disabled={testing} aria-label={`编辑 ${id}`} className={cn("grid size-8 place-items-center rounded-md", "text-muted", "hover:bg-surface-soft")} onClick={() => startEdit(id, provider)} type="button"><Pencil className="size-3.5" /></button>
+                  <button disabled={testing} aria-label={`删除 ${id}`} className={cn("grid size-8 place-items-center rounded-md", "text-muted", "hover:bg-surface-soft")} onClick={() => setDeleting(id)} type="button"><Trash2 className="size-3.5" /></button>
                 </span>
               )}
+              {probe?.id===id&&probe.ok!==undefined&&<div className="probe-response" data-ok={probe.ok} role={probe.ok?"status":"alert"}>
+                {probe.ok?<Check size={15}/>:<CircleAlert size={15}/>}
+                <span><strong>{probe.ok?"连接正常":"连接失败"}</strong> {probe.detail}</span>
+                {probe.duration!==undefined&&<small>{probe.duration} ms</small>}
+              </div>}
             </div>
           ))}
-          {Object.keys(providers).length === 0 && <div className={cn("rounded-lg border border-dashed px-4 py-8 text-center text-xs", "border-line-strong", "text-muted")}>尚未配置 Provider,从下方预设开始</div>}
+          {Object.keys(providers).length === 0 && <div className="resource-empty"><Plug/><strong>尚未配置模型供应商</strong><span className="text-sm text-muted">选择预设或自定义接口，添加你的第一个模型。</span></div>}
 
-          <div className={cn("mt-2 flex flex-wrap gap-2")}>
+          <fieldset className="resource-provider-presets" disabled={testing}>
             {presets.map((preset) => (
               <button className={cn("flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition-colors", "bg-surface", "text-ink-soft", "border-line", "hover:bg-surface-soft")} key={preset.id} onClick={() => startAdd(preset)} type="button">
                 <Plus className="size-3" />{preset.name}
               </button>
             ))}
             <button className={cn("flex items-center gap-1.5 rounded-md border border-dashed px-2.5 py-1.5 text-xs", "text-muted", "border-line-strong", "hover:bg-surface-soft")} onClick={() => startAdd(null)} type="button"><Plus className="size-3" />自定义</button>
-          </div>
+          </fieldset>
         </div>
       )}
     </section>
 
-    <section className="mt-10">
-      <h2 className={cn("text-sm font-semibold", "text-faint")}>显示</h2>
-      <div className={cn("mt-3 grid gap-3 rounded-lg border px-4 py-4", "bg-surface", "border-line")}>
+    <section className="resource-panel resource-panel-body resource-pane" hidden={section !== "display"}>
+      <div className="resource-section-title"><h2>阅读偏好</h2><span>仅保存在此浏览器</span></div>
+      <div className="resource-preferences">
+        <div className="resource-demo" data-density={density} data-reading={reading ? "serif" : "sans"}>
+          <span className="text-xs text-muted">对话预览</span>
+          <div className="conversation-body" key={density + String(reading)}>
+            <strong>今天的任务安排</strong>
+            <p>上午核对服务状态，下午整理变更记录。所有待确认的操作都会单独列出。</p>
+          </div>
+        </div>
+        <div className="grid content-center gap-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <span className={cn("text-xs", "text-ink-soft")}>对话密度</span>
-          <div className={cn("flex rounded-md border p-0.5", "border-line")}>
+          <span className="text-sm">对话密度</span>
+          <div className="resource-switcher">
             {(["compact", "comfortable"] as const).map((value) => (
-              <button aria-pressed={density === value} className={cn("h-6 rounded px-2 text-xs transition-colors", density === value ? cn("bg-surface-soft", "text-ink") : "text-muted")} key={value} onClick={() => onDensity(value)} type="button">{value === "compact" ? "紧凑" : "舒展"}</button>
+              <button aria-pressed={density === value}  key={value} onClick={() => onDensity(value)} type="button">{value === "compact" ? "紧凑" : "舒展"}</button>
             ))}
           </div>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <span className={cn("text-xs", "text-ink-soft")}>衬线阅读模式</span>
-          <button aria-pressed={reading} className={cn("h-6 rounded-md border px-2 text-xs transition-colors", "border-line", reading ? cn("bg-surface-soft", "text-ink") : "text-muted")} onClick={() => onReading(!reading)} type="button">{reading ? "已开启" : "已关闭"}</button>
+          <span className="text-sm">衬线阅读模式</span>
+          <button aria-pressed={reading} className="resource-reading" aria-label="衬线阅读模式" onClick={() => onReading(!reading)} type="button">{reading ? "已开启" : "已关闭"}</button>
+        </div>
         </div>
       </div>
     </section>
@@ -431,22 +513,29 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
       saveError={saveError}
       saving={saving}
       testing={testing}
-      onChange={(next) => { setEditing(next); setSaveError(null); }}
-      onClose={() => setEditing(null)}
-      onSave={() => void save()}
+      testResult={testResult}
+      onChange={(next) => { setEditing(next); setSaveError(null); setTestResult(null); }}
+      onClose={() => { setEditing(null); setSaveError(null); setTestResult(null); }}
+      onSave={() => { setTestResult(null); void save(); }}
       onTest={() => void test()}
     />}
-  </div></>;
+  </div></div>;
 }
 
 const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
 
-function ProviderEditor({ draft, originalId, saveError, saving, testing, onChange, onClose, onSave, onTest }: {
+function providerAddress(value: string) {
+  try { return new URL(value).host; }
+  catch { return "地址无效"; }
+}
+
+function ProviderEditor({ draft, originalId, saveError, saving, testing, testResult, onChange, onClose, onSave, onTest }: {
   draft: ProviderDraft;
   originalId: string | null;
   saveError: string | null;
   saving: boolean;
   testing: boolean;
+  testResult: { ok: boolean; detail: string } | null;
   onChange: (draft: ProviderDraft) => void;
   onClose: () => void;
   onSave: () => void;
@@ -462,16 +551,23 @@ function ProviderEditor({ draft, originalId, saveError, saving, testing, onChang
     const models = draft.models.map((model, i) => i === index ? { ...model, ...update } : model);
     patch({ models });
   }
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
   const canSave = draft.id.trim() && !idIssue && /^https?:\/\//.test(draft.baseUrl) && draft.apiKey.trim();
 
-  return <div className="fixed inset-0 z-50 bg-canvas/80" onClick={onClose} role="dialog" aria-modal="true">
-    <div className={cn("mx-auto mt-[6vh] max-h-[86vh] w-full max-w-[560px] overflow-y-auto rounded-xl border p-5", "bg-surface", "border-line-strong", "shadow-panel")} onClick={(event) => event.stopPropagation()}>
+  return <dialog ref={dialog} className="resource-provider-dialog" aria-label={originalId ? "编辑模型供应商" : "添加模型供应商"}
+    onCancel={event => { event.preventDefault(); if (!saving && !testing) onClose(); }}>
+    <div className="p-5">
       <div className="flex items-center justify-between">
-        <h3 className={cn("text-sm font-semibold", "text-ink")}>{originalId ? `编辑 Provider · ${originalId}` : "添加 Provider"}</h3>
-        <button aria-label="关闭" className={cn("grid size-8 place-items-center rounded-md", "text-muted", "hover:bg-surface-soft")} onClick={onClose} type="button"><ChevronLeft className="size-4 rotate-90" /></button>
+        <h3 className="break-all text-base font-semibold text-ink">{originalId ? `编辑模型供应商 · ${originalId}` : "添加模型供应商"}</h3>
+        <button aria-label="关闭" className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:bg-surface-soft" disabled={saving || testing} onClick={onClose} type="button"><X className="size-4" /></button>
       </div>
 
-      <div className="mt-4 grid gap-3">
+      <fieldset className="mt-4 grid min-w-0 gap-4" disabled={saving || testing}>
         <Field label="ID(小写字母/数字/连字符/下划线)">
           <input aria-invalid={Boolean(idIssue)} className={cn(inputCls(), idIssue && "border-danger")} disabled={Boolean(originalId)} onChange={(e) => patch({ id: e.target.value.trim() })} placeholder="deepseek" value={draft.id} />
           {idIssue && <span className={cn("text-[11px]", "text-danger")}>{idIssue}</span>}
@@ -485,7 +581,7 @@ function ProviderEditor({ draft, originalId, saveError, saving, testing, onChang
           </select>
         </Field>
         <Field label="API Key(明文保存在本机 models.json)">
-          <input className={inputCls()} onChange={(e) => patch({ apiKey: e.target.value })} placeholder="sk-…" value={draft.apiKey} />
+          <input type="password" autoComplete="off" spellCheck={false} className={inputCls()} onChange={(e) => patch({ apiKey: e.target.value })} placeholder="sk-…" value={draft.apiKey} />
         </Field>
         <label className={cn("flex items-center gap-2 text-xs", "text-ink-soft")}>
           <input checked={draft.authHeader} onChange={(e) => patch({ authHeader: e.target.checked })} type="checkbox" />
@@ -503,7 +599,7 @@ function ProviderEditor({ draft, originalId, saveError, saving, testing, onChang
               <button aria-label="移除模型" className={cn("grid size-8 shrink-0 place-items-center rounded-md", "text-muted", "hover:bg-surface-soft")} onClick={() => patch({ models: draft.models.filter((_, i) => i !== index) })} type="button"><Trash2 className="size-3.5" /></button>
             </div>
             <input aria-label="显示名" className={inputCls()} onChange={(e) => patchModel(index, { name: e.target.value })} placeholder="显示名(可选)" value={model.name ?? ""} />
-            <div className="flex items-center gap-4 text-xs">
+            <div className="flex flex-wrap items-center gap-4 text-xs">
               <label className={cn("flex items-center gap-1.5", "text-ink-soft")}>
                 <input checked={model.reasoning ?? false} onChange={(e) => patchModel(index, e.target.checked ? { reasoning: true, thinkingLevelMap: model.thinkingLevelMap ?? { ...DEFAULT_LEVEL_MAP } } : { reasoning: false, thinkingLevelMap: undefined })} type="checkbox" />
                 支持推理(思考等级)
@@ -518,22 +614,23 @@ function ProviderEditor({ draft, originalId, saveError, saving, testing, onChang
             </div>
           </div>
         ))}
-      </div>
+      </fieldset>
 
+      {testResult && <p className={cn("mt-4 break-words text-sm", testResult.ok ? "text-success" : "text-danger")} role={testResult.ok ? "status" : "alert"}>{testResult.detail}</p>}
       {saveError && <div className={cn("mt-4 flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs", "bg-danger-soft", "text-danger", "border-line-strong")} role="alert"><X className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 flex-1 break-words">{saveError}</span></div>}
 
-      <div className="mt-5 flex items-center gap-2">
-        <button className={cn("flex h-8 items-center gap-1.5 rounded-md border px-3 text-xs", "bg-accent", "text-accent-ink", "border-line-strong", (!canSave || saving) && "opacity-40")} disabled={!canSave || saving} onClick={onSave} type="button">
+      <div className="mt-5 flex flex-wrap items-center gap-2">
+        <button className={cn("flex h-8 items-center gap-1.5 rounded-md border px-3 text-xs", "bg-accent", "text-accent-ink", "border-line-strong", (!canSave || saving) && "opacity-40")} disabled={!canSave || saving || testing} onClick={onSave} type="button">
           {saving ? <LoaderCircle className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}保存
         </button>
-        <button className={cn("flex h-8 items-center gap-1.5 rounded-md border px-3 text-xs", "bg-surface", "text-ink", "border-line-strong")} disabled={!/^https?:\/\//.test(draft.baseUrl) || testing} onClick={onTest} type="button">
+        <button className={cn("flex h-8 items-center gap-1.5 rounded-md border px-3 text-xs", "bg-surface", "text-ink", "border-line-strong")} disabled={!/^https?:\/\//.test(draft.baseUrl) || saving || testing} onClick={onTest} type="button">
           {testing ? <LoaderCircle className="size-3.5 animate-spin" /> : <Zap className="size-3.5" />}测试连接
         </button>
         <span className="flex-1" />
-        <button className={cn("h-8 rounded-md px-3 text-xs", "text-muted")} onClick={onClose} type="button">取消</button>
+        <button className={cn("h-8 rounded-md px-3 text-xs", "text-muted")} disabled={saving || testing} onClick={onClose} type="button">取消</button>
       </div>
     </div>
-  </div>;
+  </dialog>;
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {

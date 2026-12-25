@@ -1174,3 +1174,83 @@ it("keeps the candidate path when macOS denies directory access", async () => {
     });
     host.shutdown();
   });
+
+it("checks only named executables and selected Skill declarations without running or exposing paths", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "runner-dependencies-"));
+  tmpDirs.push(dataDir);
+  const binary = path.join(dataDir, "fixture-cli");
+  const marker = path.join(dataDir, "executed");
+  fs.writeFileSync(binary, `#!/bin/sh\necho unsafe > "${marker}"\n`, { mode: 0o700 });
+  const entry = path.join(dataDir, "SKILL.md");
+  fs.writeFileSync(entry, "---\nname: fixture\ndependencies: {cli: [fixture-cli], mcp: [catalog]}\nmetadata: {openclaw: {requires: {bins: [fixture-other]}}}\n---\n");
+  const scan = vi.fn(() => ({ skills: [{ id: "fixture", global_state: "enabled", source_path: dataDir,
+    targets: [{ agent_id: "codex", state: "linked" }] }] }));
+  const host = new RunnerHost({ token: "token", config: defaultConfig(), dataDir,
+    deploymentMcpServerPath: binary, skillControlPlane: { scan } as never });
+  const app = createRunnerApp(host, "token");
+  const client = new RunnerClient({ baseUrl: "http://runner", token: "token" });
+  const input = { agentId: "codex", skills: ["fixture"], cli: ["fixture-missing"] };
+  vi.stubGlobal("fetch", (url: string, init: RequestInit) => app.request(url, init));
+  vi.stubEnv("PATH", dataDir);
+  try {
+    expect((await app.request("/tasks/dependencies", { method: "POST" })).status).toBe(401);
+    for (const invalid of [binary, "fixture-cli -v", "../fixture", "env;x"]) {
+      await expect(client.checkTaskDependencies({ ...input, cli: [invalid] })).rejects.toMatchObject({ status: 400 });
+    }
+    expect(scan).not.toHaveBeenCalled();
+    await expect(client.checkTaskDependencies(input)).resolves.toEqual({
+      cli: [{ name: "fixture-missing", available: false }, { name: "fixture-cli", available: true }, { name: "fixture-other", available: false }],
+      mcp: ["catalog"], internalMcp: true,
+    });
+    expect(scan).toHaveBeenCalledWith(false);
+    fs.chmodSync(binary, 0o600);
+    await expect(client.checkTaskDependencies({ agentId: "pi", skills: [], cli: ["fixture-cli"] })).resolves.toEqual({
+      cli: [{ name: "fixture-cli", available: false }], mcp: [], internalMcp: false,
+    });
+    await expect(client.checkTaskDependencies({ ...input, skills: ["missing"] })).rejects.toMatchObject({ status: 422 });
+    fs.writeFileSync(entry, "\uFEFF---\r\nrequires:\r\n  bins: [fixture-other]\r\n---\r\n");
+    await expect(client.checkTaskDependencies({ ...input, cli: [] })).resolves.toMatchObject({
+      cli: [{ name: "fixture-other", available: false }],
+    });
+    for (const metadata of ["[fixture]", "{packages: [fixture], cli: [fixture-cli]}"]) {
+      fs.writeFileSync(entry, `---\ndependencies: ${metadata}\n---\n`);
+      await expect(client.checkTaskDependencies(input)).resolves.toMatchObject({internalMcp:true});
+    }
+    fs.writeFileSync(entry, "---\ndependencies: {cli: ['fixture-cli --help']}\n---\n");
+    await expect(client.checkTaskDependencies(input)).rejects.toMatchObject({ status: 422 });
+    expect(fs.existsSync(marker)).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+it("uses the restricted ACP policy and scoped internal MCP for background observations", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "followup-run-"));
+  tmpDirs.push(dataDir);
+  const host = new RunnerHost({token:"fixture",config:defaultConfig(),dataDir});
+  const execute = vi.spyOn(host as unknown as {
+    executeAcpRun(runId:string, ctx:RunContext, lost?:unknown, restricted?:boolean):AsyncGenerator<AgentEvent>;
+  }, "executeAcpRun").mockImplementation(async function* () { yield {type:"done",exitCode:0}; });
+  try {
+    await collect(host.executeRun({...request(dataDir),backgroundReadOnly:true,mode:"bypassPermissions",acpConfig:{mode:"auto_allow"}}));
+    const [,ctx,,restricted] = execute.mock.calls[0]!;
+    expect(restricted).toBe(true);
+    expect(ctx.mode).toBeUndefined();
+    expect(ctx.acpConfig).toBeUndefined();
+    expect(ctx.mcpServers).toMatchObject([{name:"codebridge-internal",env:{FCB_FOLLOWUP:"1"}}]);
+  } finally { host.shutdown(); }
+});
+
+it("rejects background observations before entering an unrestricted Pi session", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "followup-pi-"));
+  tmpDirs.push(dataDir);
+  const host = new RunnerHost({token:"fixture",config:defaultConfig(),dataDir});
+  try {
+    const run = request(dataDir);
+    run.sessionKey.backendId = "pi";
+    expect(await collect(host.executeRun({...run,backgroundReadOnly:true}))).toContainEqual({
+      type:"error",message:expect.stringContaining("Pi SDK"),fatal:true,
+    });
+  } finally { host.shutdown(); }
+});

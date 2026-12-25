@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="apps/web/public/brand/agent-logo-carbon.svg" />
-    <img alt="AGENT · CodeBridge" src="apps/web/public/brand/agent-logo.svg" width="320" />
+    <img alt="CodeBridge" src="apps/web/public/brand/agent-logo.svg" width="320" />
   </picture>
 </p>
 
@@ -29,6 +29,7 @@
 
 - **npm 已发布**：初始化向导、主配置密钥引用、Web 可选入口、会话自动轮换，以及每个 Session 默认最多100条排队消息。
 - **源码已有，尚未发布到 npm**：飞书普通群消息独立会话、引用机器人回复续聊及 @ 当前提问者；群聊回复保留闲置会话、Codex 归档恢复、启动超时和回复投递等后续修复。
+- Agent 定时任务可预检 Skill、CLI 与 MCP 依赖。飞书后台跟进可续用检查点，在工作台核对观察缺口和中断结果。
 - **本地候选，尚未发布或部署**：工作台新增“渠道”“任务”两个入口，管理渠道访问、Agent定时任务、已有本地计划、推送目标和飞书告警规则，并提供任务详情与恢复、待处理和案件查看。实际支持范围与后续工作见[渠道自动化规划](https://github.com/Chenkeliang/CodeBridge/blob/main/docs/zh-CN/channel-automation-roadmap.md)。
 
 逐项状态及本地安全、管理候选见[交付状态](https://github.com/Chenkeliang/CodeBridge/blob/main/docs/release-status.md)。正式支持的宿主机为 macOS；Linux 服务管理不在当前支持范围。
@@ -138,6 +139,8 @@ telegram:
 主要配置项及可选片段见 [examples/config.full.yaml](https://github.com/Chenkeliang/CodeBridge/blob/main/examples/config.full.yaml)。示例 ID、路径与密钥引用需要替换，不能直接作为有效凭据使用。
 
 ### Web Workbench
+
+新版默认打开运行总览。顶部导航可切换页面。点 **会话** 进入对话，打开 **会话列表** 切换 Agent 或查看历史，或按 **⌘K / Ctrl+K** 搜索会话和功能。**自动化任务** 分为定时任务、本地计划、推送和告警。点首页具体待办可直接核对详情，步骤审批仍在原会话操作。手机端的管理入口在「更多」。[配置中心](docs/zh-CN/system-settings.md) 分组展示常用设置，保存前预览变更及重启提示。主机身份、启动命令和监听地址仍由宿主机维护。
 
 Web 默认关闭。npm 安装用 `codebridge start --web`，源码安装用 `node apps/bridge/dist/cli.js start --web` 临时开启；或在配置里保存 `web.enabled: true` 后按原方式启动。默认地址为 `http://127.0.0.1:19790/workbench/`，修改 `bridge.apiPort` 后使用对应端口。它和飞书、Telegram 共用 WorkItem、Run 和事件流：像普通 Agent 工作台一样直接输入目标，输入框周边的 Agent、模式和工作空间用于配置当前会话，任务由选定 Agent 处理。页面连接本地 Bridge；Agent 和工具的网络请求仍按各自配置执行。Web 没有独立用户登录，不能直接开放到公网。
 

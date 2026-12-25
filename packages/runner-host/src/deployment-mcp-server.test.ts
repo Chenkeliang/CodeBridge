@@ -200,3 +200,17 @@ it("returns a readable timeout before the MCP deadline for both Feishu tools", a
     fetchMock.mockRestore();
   }
 });
+
+it("offers only topic reads and observation reporting to followups", async () => {
+  const context = {api:"http://127.0.0.1:1",token:"fixture",runId:"run_example",backgroundReadOnly:true};
+  expect(createDeploymentMcpServerConfig("/fixture/server.js", context).env).toMatchObject({FCB_FOLLOWUP:"1"});
+  const server = createDeploymentMcpServer(context);
+  const client = new Client({name:"test",version:"1"});
+  const [a,b] = InMemoryTransport.createLinkedPair();
+  try {
+    await server.connect(b); await client.connect(a);
+    const tools = (await client.listTools()).tools;
+    expect(tools.map(tool => tool.name).sort()).toEqual(["codebridge_feishu","codebridge_followup"]);
+    expect((await client.callTool({name:"codebridge_followup",arguments:{action:"stop"}})).isError).toBe(true);
+  } finally { await client.close(); await server.close(); }
+});

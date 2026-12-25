@@ -23,6 +23,7 @@ export interface OutboundBridge {
     topicId?: string,
     sourceMessageId?: string,
   ): Promise<void>;
+  readFollowupThread?(args: string[], target: { chatId: string; topicId: string; sourceMessageId: string; creatorId: string }, isCurrent: () => boolean): Promise<unknown>;
   readFeishuCli?(args: string[], context: { chatId?: string; topicId?: string; isCurrent: () => boolean }): Promise<unknown>;
   mentionGroupBot?(chatId: string, topicId: string, sourceMessageId: string, actorId: string, name: string, text: string, isCurrent: () => boolean): Promise<void>;
   sendOutboundMention(
@@ -38,6 +39,7 @@ interface OutboundAppOptions {
   publicPathPrefixes?: string[];
   workItemStore?: SqliteEventStore;
   publishers?: () => OutboundPublisher[];
+  followupSource?: (runId: string) => { chatId: string; topicId: string; sourceMessageId: string; creatorId: string } | undefined;
   taskTarget?: (runId: string) => AgentTaskTarget | undefined;
   taskFile?: (runId: string, filePath: string) => string | undefined;
 }
@@ -55,7 +57,7 @@ export function createBridgeApp(
   mcpApp?: Hono,
   skillApp?: Hono,
   publishers?: () => OutboundPublisher[],
-  taskOptions?: Pick<OutboundAppOptions, "taskTarget" | "taskFile">,
+  taskOptions?: Pick<OutboundAppOptions, "taskTarget" | "taskFile" | "followupSource">,
 ) {
   const app = createOutboundApp(bridge, token, {
     workItemStore,
@@ -192,6 +194,19 @@ export function createOutboundApp(
       else if (body.args[0] === "skills" && ["read", "list"].includes(body.args[1] ?? "")) command = `skills ${body.args[1]}`;
       else if (body.args.at(-1) === "--help") command = "help";
       const discovery = ["schema", "skills"].includes(body.args[0] ?? "") || body.args.at(-1) === "--help";
+      const source = !discovery && command === "im +chat-messages-list" ? options.followupSource?.(run.id) : undefined;
+      if (source) {
+        if (!bridge.readFollowupThread) return c.json({ error: "未接通原话题读取" }, 403);
+        const isCurrent = () => {
+          const latest = options.followupSource?.(run.id);
+          return store.getRun(run.id)?.status === "running" && latest?.chatId === source.chatId &&
+            latest.topicId === source.topicId && latest.creatorId === source.creatorId && latest.sourceMessageId === source.sourceMessageId;
+        };
+        const output = await bridge.readFollowupThread(body.args, source, isCurrent);
+        if (!isCurrent()) return c.json({ error: "跟进已结束或来源权限已变化" }, 403);
+        status = "ok";
+        return c.json(output);
+      }
       let target: ReturnType<typeof resolveOutboundTarget> | undefined;
       if (!discovery) {
         target = resolveOutboundTarget(store, body.runId);

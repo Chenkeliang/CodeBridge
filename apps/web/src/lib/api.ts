@@ -1,4 +1,4 @@
-import type { AgentTaskDraft, AgentTaskDefinition, AgentTaskAttempt, AgentTaskAttemptDetail, AgentTaskOptions, TaskPreflight, TaskAttentionItem, AlertIncidentView } from "@codebridge/core";
+import type { AgentTaskDraft, AgentTaskDefinition, AgentTaskAttempt, AgentTaskAttemptDetail, AgentTaskOptions, TaskCoverage, TaskPreflight, TaskAttentionItem, AlertIncidentView } from "@codebridge/core";
 import type { ManagementSnapshot, ManagedRule, ManagedChat, ManagedAlertSourcePage, ManagedChannel, ChannelVerification } from "@codebridge/core";
 import type { SessionCompactionResult, SessionObservationKind } from "@codebridge/core";
 import type { NativeSessionCommand } from "@codebridge/core/native-session-command";
@@ -83,7 +83,7 @@ function mergeHeaders(init: RequestInit): Headers {
   return headers;
 }
 
-async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
+export async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(url, {
     ...init,
     headers: mergeHeaders(init),
@@ -223,7 +223,7 @@ async function submission(id: string, key: string): Promise<SessionMessageReceip
 export const api = {
   agentTasks: () => request<{ revision: string; tasks: AgentTaskDefinition[]; scheduler: { running: boolean; lastCheckAt: string | null; lastError: string | null; maintenance: boolean } }>("/v1/management/agent-tasks"),
   agentTaskOptions: () => request<AgentTaskOptions>("/v1/management/agent-tasks/options"),
-  agentTask: (id: string, offset = 0) => request<{ revision: string; task: AgentTaskDefinition; runs: AgentTaskAttempt[]; total: number; nextOffset: number | null }>(`/v1/management/agent-tasks/${encodeURIComponent(id)}?offset=${offset}`),
+  agentTask: (id: string, offset = 0) => request<{ revision: string; task: AgentTaskDefinition; coverage?: TaskCoverage; runs: AgentTaskAttempt[]; total: number; nextOffset: number | null }>(`/v1/management/agent-tasks/${encodeURIComponent(id)}?offset=${offset}`),
   preflightAgentTask: (draft: AgentTaskDraft, revision: string, taskId?: string) => request<TaskPreflight>(`/v1/management/agent-tasks/preflight${taskId ? `?taskId=${encodeURIComponent(taskId)}` : ""}`, { method: "POST", headers: { "if-match": revision }, body: JSON.stringify(draft) }),
   saveAgentTask: (draft: AgentTaskDraft, revision: string, key: string, task?: AgentTaskDefinition) => request<{ revision: string; task: AgentTaskDefinition; preflight: TaskPreflight }>(`/v1/management/agent-tasks${task ? `/${encodeURIComponent(task.id)}` : ""}`, {
     method: task ? "PUT" : "POST", headers: { "if-match": revision, "idempotency-key": key }, body: JSON.stringify(task ? { version: task.version, task: draft } : draft),

@@ -64,6 +64,15 @@ export class TaskAttentionService {
           agentId: session.agentId, runId: latest.id, ...(scheduled ? { taskId: scheduled.taskId, attemptId: scheduled.id } : {}), updatedAt: latest.updatedAt });
       }
     }
+    for (const task of this.options.tasks.list()) {
+      if (task.pendingReviewAttemptId === undefined) continue;
+      const attempt = task.pendingReviewAttemptId ? this.options.tasks.getAttempt(task.pendingReviewAttemptId) : undefined;
+      if (attempt && items.some(item => item.kind === "failed_run" && item.attemptId === attempt.id)) continue;
+      items.push({ id: `review:${task.id}`, kind: "failed_run", title: task.name,
+        summary: task.pausedReason ?? "调度暂停，需核对上轮实际结果", sessionId: attempt?.sessionId ?? null,
+        agentId: task.agentId, runId: attempt?.runId ?? null, taskId:task.id, attemptId:attempt?.id,
+        updatedAt: attempt?.finishedAt ?? task.updatedAt });
+    }
     for (const attempt of this.options.tasks.deliveryIssues()) items.push({ id: `delivery:${attempt.id}`, kind: "task_delivery", title: attempt.definition.name,
       summary: attempt.deliveryState === "unknown" ? "结果发送未确认；请核对是否已收到，再决定是否补发" : "结果未发出，可查看原结果并仅补发", sessionId: attempt.sessionId,
       agentId: attempt.definition.agentId, runId: attempt.runId, taskId: attempt.taskId, attemptId: attempt.id, updatedAt: attempt.finishedAt ?? attempt.startedAt });

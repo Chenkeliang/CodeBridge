@@ -1,0 +1,180 @@
+.attention-count {
+  margin-inline-start: 10px;
+  color: var(--agnet-muted);
+  font-size: 17px;
+  font-weight: 500;
+}
+.attention-row {
+  display: grid;
+  grid-template-columns: 148px minmax(0,1fr) minmax(0,150px) auto;
+  align-items: center;
+  width: 100%;
+  gap: 16px;
+  padding-block: 16px;
+  text-align: left;
+}
+.attention-row:is([data-returned], [aria-expanded=true]) { background: var(--res-hint); }
+.cb-shell .resource-list > .attention-row:focus-visible { outline-offset: -2px; }
+.attention-row, .attention-details { --tone: var(--agnet-warning); --wash: var(--agnet-warning-soft); }
+:is(.attention-row,.attention-details)[data-kind=agent_permission] { --tone: var(--res-accent); --wash: var(--res-hint); }
+:is(.attention-row,.attention-details):is([data-kind=failed_run],[data-kind=task_delivery],[data-state=error]) {
+  --tone: var(--agnet-danger);
+  --wash: var(--agnet-danger-soft);
+}
+.attention-details[data-state=done] { --tone: var(--agnet-success); --wash: var(--agnet-success-soft); }
+.attention-label {
+  display: inline-flex;
+  width: fit-content;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--tone);
+  background: var(--wash);
+}
+.attention-copy, .attention-meta {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: 4px;
+  min-width: 0;
+  color: var(--agnet-muted);
+  font-size: 13px;
+}
+.attention-copy > *, .attention-meta > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attention-copy strong { font-size: 15px; font-weight: 550; color: var(--agnet-ink); }
+.attention-meta { font-size: 12px; text-align: right; }
+.resource-overlay.attention-dialog {
+  --gutter: 28px;
+  --start: translateY(18px) scale(.95);
+  width: min(548px, 92vw);
+  height: fit-content;
+  max-height: 90dvh;
+  border-radius: 24px;
+  border-color: var(--agnet-line);
+  box-shadow: var(--agnet-shadow-panel), 0 5px 18px #0001;
+  scrollbar-width: thin;
+}
+.attention-details > header {
+  padding: 22px var(--gutter) 16px;
+  gap: 14px;
+  background: radial-gradient(ellipse 73% 120% at 8% -20%, var(--wash), transparent), var(--agnet-surface);
+}
+.attention-details > header::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(var(--agnet-line-strong) .8px, transparent 1px) 0 0 / 9px 9px;
+  mask-image: radial-gradient(ellipse 44% 98% at 78% 0, black, transparent);
+}
+.attention-stamp {
+  display: grid;
+  place-items: center;
+  position: relative;
+  isolation: isolate;
+  width: 44px;
+  height: 44px;
+  margin-left: 3px;
+  color: var(--tone);
+}
+.attention-stamp::before, .attention-stamp::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border: 1px solid color-mix(in srgb, var(--tone) 26%, transparent);
+  border-radius: 12px;
+  background: var(--wash);
+  transform: translate(-4px, -2px) rotate(-13deg);
+}
+.attention-stamp::after {
+  transform: rotate(5deg);
+  background: var(--agnet-surface);
+  box-shadow: 0 3px 8px color-mix(in srgb,var(--tone) 12%, transparent);
+}
+.attention-details .attention-label { border-radius: 50px; padding: 5px 11px; }
+.attention-details > header button {
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--agnet-surface-tint);
+}
+.attention-details > footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 18px var(--gutter) max(18px, env(safe-area-inset-bottom));
+  border-top: 1px dashed var(--agnet-line-strong);
+  background: var(--agnet-surface-tint);
+}
+.attention-details > footer:empty { display: none; }
+.attention-details > footer button { min-height: 40px; border-radius: 12px; }
+.attention-details > footer [data-action=ghost] { margin-right: auto; }
+.attention-body {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: 16px;
+  padding: 2px var(--gutter) 24px;
+  line-height: 1.7;
+}
+.attention-body > h2 { font-size: 24px; line-height: 1.35; letter-spacing: -.03em; }
+.attention-body dl { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 13px; }
+.attention-body dl > div { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.attention-body dt { color: var(--agnet-muted); flex-shrink: 0; }
+.attention-body dd { font-weight: 500; }
+.attention-summary {
+  white-space: pre-wrap;
+  padding: 16px 18px;
+  border-radius: 14px;
+  font-size: 15px;
+  line-height: 1.8;
+  background: var(--agnet-surface-tint);
+  box-shadow: inset 0 0 0 1px var(--agnet-line);
+}
+.attention-confirmed { display: flex; align-items: center; gap: 8px; font-weight: 550; color: var(--tone); }
+.attention-confirmed svg { padding: 3px; width: 23px; height: 23px; border-radius: 50%; background: var(--wash); }
+@container resource (max-width: 720px) {
+  .attention-row { grid-template-columns: auto minmax(0,1fr); gap: 11px; }
+  .attention-copy { grid-column: 1/-1; grid-row: 2; }
+  .attention-meta { gap: 1px; font-size: 11px; }
+  .attention-row > svg { display: none; }
+}
+@media (max-width: 600px) {
+  .resource-overlay.attention-dialog {
+    --gutter: 18px;
+    --start: translateY(42px);
+    width: 100vw;
+    margin: auto 0 0;
+    border-radius: 24px 24px 0 0;
+  }
+  .attention-body > h2 { font-size: 21px; }
+  .attention-body dl { gap: 4px 16px; font-size: 12px; }
+  .attention-details > footer button { min-height: 44px; flex: 1 0 auto; }
+  .attention-details > footer [data-action=ghost] { width: 100%; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .cb-shell dialog.resource-overlay.attention-dialog[open] { animation: attention-open .36s var(--cb-spring); }
+  .cb-shell dialog.resource-overlay.attention-dialog[open][inert] { animation: attention-dismiss .16s ease-in forwards; }
+  .attention-dialog[open]::backdrop { animation: attention-dim .22s ease-out; }
+  .attention-dialog[open][inert]::backdrop { animation: attention-undim .16s ease-in forwards; }
+  .attention-stamp::before { animation: attention-fan .48s var(--cb-spring) .07s backwards; }
+  .attention-stamp svg { animation: attention-press .38s var(--cb-spring) .11s backwards; }
+  .attention-confirmed svg path { stroke-dasharray: 30; animation: attention-check .45s ease-out both; }
+  .attention-details footer button { animation: attention-rise .32s var(--cb-spring) .09s backwards; }
+  .attention-row { transition: background-color .24s; }
+  .attention-row > svg, .attention-label svg { transition: transform .32s var(--cb-spring); }
+  .attention-row:is(:hover,:focus-visible) > svg { transform: translateX(4px); }
+  .attention-row:is(:hover,:focus-visible) .attention-label svg { transform: scale(1.12) rotate(-8deg); }
+  .attention-row[data-returned] { animation: attention-return .8s ease-out; }
+  @keyframes attention-open { from { opacity: 0; transform: var(--start); } }
+  @keyframes attention-dismiss { to { opacity: 0; transform: var(--start); } }
+  @keyframes attention-dim { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes attention-undim { to { opacity: 0; } }
+  @keyframes attention-fan { from { transform: rotate(5deg); } }
+  @keyframes attention-press { from { transform: scale(1.55) rotate(-20deg); opacity: 0; } 62% { transform: scale(.88); } }
+  @keyframes attention-check { from { stroke-dashoffset: 30; } to { stroke-dashoffset: 0; } }
+  @keyframes attention-rise { from { transform: translateY(6px); opacity: 0; } }
+  @keyframes attention-return { from { box-shadow: inset 4px 0 var(--tone); background: var(--wash); } }
+}

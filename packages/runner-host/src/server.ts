@@ -71,6 +71,7 @@ import { inspectForeignCodexSessionOwners } from "./codex-session-ownership.js";
 import { restoreArchivedCodexSession } from "./codex-session-archive.js";
 import { createDeploymentMcpServerConfig } from "./deployment-mcp-server.js";
 import { writeFcbScript } from "./fcb-script.js";
+import { dependencyRequest, inspectTaskDependencies } from "./task-dependencies.js";
 import { cleanupAttachments, materializeAttachments } from "./materialize-attachments.js";
 import { SessionLeaseStore, type SessionLease } from "./session-lease.js";
 import { compactionDigest, compactionReceiptFile, finishCompactionReceipt, readCompactionReceipt, reserveCompactionReceipt } from "./compaction-receipts.js";
@@ -863,6 +864,13 @@ export class RunnerHost {
     }
   }
 
+  async checkTaskDependencies(input: ReturnType<typeof dependencyRequest.parse>) {
+    const profile = this.options.config.backends[input.agentId];
+    if (!profile || !Object.hasOwn(this.options.config.backends, input.agentId)) throw new Error("Unknown backend");
+    return inspectTaskDependencies(input, () => this.scanSkills(false), await this.fcbBinDir,
+      profile.type === "pi-sdk" ? undefined : this.deploymentMcpServerPath);
+  }
+
   scanSkills(withRevision = true): SkillCatalogSnapshot {
     return this.skillControlPlane.scan(withRevision);
   }
@@ -974,6 +982,11 @@ export class RunnerHost {
 
     const backendId = request.sessionKey.backendId;
     const profile = this.options.config.backends[backendId];
+    if (request.backgroundReadOnly && profile?.type === "pi-sdk") {
+      yield { type: "error", message: "Pi SDK 暂不支持后台只读跟进", fatal: true };
+      yield { type: "done", exitCode: 1 };
+      return;
+    }
     if (!profile) {
       yield {
         type: "error",
@@ -1079,15 +1092,15 @@ export class RunnerHost {
         backendConfig: profile,
         model: request.model,
         effort: request.effort,
-        mode: request.delegated ? undefined : request.mode,
-        claudePermissionMode: request.delegated ? undefined : request.claudePermissionMode,
-        acpConfig: request.delegated ? undefined : request.acpConfig,
+        mode: request.delegated || request.backgroundReadOnly ? undefined : request.mode,
+        claudePermissionMode: request.delegated || request.backgroundReadOnly ? undefined : request.claudePermissionMode,
+        acpConfig: request.delegated || request.backgroundReadOnly ? undefined : request.acpConfig,
         mcpServers: request.delegated ? [] : [createDeploymentMcpServerConfig(
           this.deploymentMcpServerPath,
           {
             api: `http://127.0.0.1:${this.options.config.bridge?.apiPort ?? 19790}`,
             token: this.options.token,
-            runId: request.runId,
+            runId: request.runId, backgroundReadOnly: request.backgroundReadOnly,
           },
         )],
         extraEnv: request.delegated
@@ -1099,7 +1112,7 @@ export class RunnerHost {
       if (profile.type === "pi-sdk") {
         yield* this.executePiRun(request.runId, ctx);
       } else {
-        yield* this.executeAcpRun(request.runId, ctx, sessionLease?.lost, request.delegated);
+        yield* this.executeAcpRun(request.runId, ctx, sessionLease?.lost, request.delegated || request.backgroundReadOnly);
       }
     } finally {
       if (localAttachments.length > 0) {
@@ -1385,6 +1398,16 @@ export function createRunnerApp(host: RunnerHost, token: string) {
       })) });
     } catch (error) {
       return skillControlPlaneErrorResponse(c, error);
+    }
+  });
+
+  app.post("/tasks/dependencies", async (c) => {
+    const input = dependencyRequest.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return c.json({ error: "invalid_dependencies" }, 400);
+    try {
+      return c.json(await host.checkTaskDependencies(input.data));
+    } catch {
+      return c.json({ error: "dependency_check_failed" }, 422);
     }
   });
 

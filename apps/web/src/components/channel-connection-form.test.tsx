@@ -17,7 +17,7 @@ async function show(next = value, accessDirty = false) { await act(async () => r
 async function click(text: string) { await act(async () => [...container.querySelectorAll("button")].find((element) => element.textContent?.includes(text))!.click()); }
 async function input(label: string, text: string) { await act(async () => { const field = container.querySelector(`[aria-label="${label}"]`) as HTMLInputElement; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, text); field.dispatchEvent(new Event("input", { bubbles: true })); }); }
 it("renders no stored secret and verifies without saving or applying", async () => {
-  await show(); const secret = container.querySelector('[aria-label="飞书 App Secret"]') as HTMLInputElement;
+  await show(); await click("更新凭据"); const secret = container.querySelector('[aria-label="飞书 App Secret"]') as HTMLInputElement;
   expect(secret.type).toBe("password"); expect(secret.value).toBe("");
   expect((container.querySelector('[aria-label="飞书 App ID"]') as HTMLInputElement).readOnly).toBe(true);
   await input("飞书 App Secret", "fixture-new-secret"); await click("仅验证凭据");
@@ -25,13 +25,13 @@ it("renders no stored secret and verifies without saving or applying", async () 
   expect(change).not.toHaveBeenCalled(); expect(container.textContent).toContain("没有保存配置或发送消息");
 });
 it("saves credential fields only and clears the password after success", async () => {
-  await show(); await input("飞书 App Secret", "fixture-new-secret"); await click("验证并保存凭据");
+  await show(); await click("更新凭据"); await input("飞书 App Secret", "fixture-new-secret"); await click("验证并保存凭据");
   expect(change).toHaveBeenCalledWith("/connections/feishu", "PUT", { appId: "cli_fixture", appSecret: "fixture-new-secret" });
   expect((container.querySelector('[aria-label="飞书 App Secret"]') as HTMLInputElement).value).toBe(""); expect(dirty).toHaveBeenLastCalledWith(false);
 });
 it("keeps the input after a failed save and blocks conflicting access edits", async () => {
   change.mockRejectedValueOnce(new Error("revision conflict"));
-  await show(); await input("飞书 App Secret", "fixture-new-secret"); await click("验证并保存凭据");
+  await show(); await click("更新凭据"); await input("飞书 App Secret", "fixture-new-secret"); await click("验证并保存凭据");
   expect((container.querySelector('[aria-label="飞书 App Secret"]') as HTMLInputElement).value).toBe("fixture-new-secret");
   await show(value, true); expect([...container.querySelectorAll("button")].find((el) => el.textContent?.includes("验证并保存"))!.disabled).toBe(true);
   expect(container.textContent).toContain("访问设置有未保存");
@@ -50,8 +50,42 @@ it("tests the current environment-managed connection without sending editable va
 });
 it("keeps Telegram token entry private and displays verification failures", async () => {
   await show({ ...value, channel: "telegram", connection: { ...value.connection!, state: "pending" } });
-  await input("Telegram Bot Token", "12345:fixture_new_token");
+  await click("更新凭据"); await input("Telegram Bot Token", "12345:fixture_new_token");
   vi.mocked(api.testChannelConnection).mockRejectedValueOnce(new Error("Telegram凭据无效")); await click("仅验证凭据");
   expect(container.querySelector('[role="alert"]')?.textContent).toContain("Telegram凭据无效");
   expect(container.textContent).not.toContain("12345:fixture_new_token"); expect(change).not.toHaveBeenCalled();
+});
+
+it.each(["feishu", "telegram"] as const)("starts connected %s in summary mode and never submits just by expanding the credentials", async channel => {
+  await show({ ...value, channel });
+  const inputLabel = channel === "feishu" ? "飞书 App Secret" : "Telegram Bot Token";
+  const field = container.querySelector<HTMLInputElement>(`input[aria-label="${inputLabel}"]`)!;
+  expect(container.textContent).toContain("连接概览");
+  expect(field.closest("[hidden]")).not.toBeNull();
+  await click("更新凭据");
+  expect(field.closest("[hidden]")).toBeNull();
+  expect(change).not.toHaveBeenCalled();
+  expect(api.testChannelConnection).not.toHaveBeenCalled();
+  await input(inputLabel, "example-only");
+  expect(dirty).toHaveBeenLastCalledWith(true);
+  await click("取消输入");
+  expect(field.value).toBe("");
+  expect(field.closest("[hidden]")).not.toBeNull();
+  expect(dirty).toHaveBeenLastCalledWith(false);
+});
+
+it("opens first-time setup directly without requiring a second step", async () => {
+  await show({ ...value, configured: false, connected: null, connection: undefined });
+  expect(container.querySelector('input[aria-label="飞书 App Secret"]')?.closest("[hidden]")).toBeNull();
+  expect(container.textContent).not.toContain("更新凭据");
+});
+
+it("focuses the credential field when opened and restores keyboard focus on collapse", async () => {
+  await show();
+  await click("更新凭据");
+  expect(document.activeElement?.getAttribute("aria-label")).toBe("飞书 App Secret");
+  await click("收起");
+  expect(document.activeElement?.textContent).toContain("更新凭据");
+  expect(document.activeElement?.getAttribute("aria-expanded")).toBe("false");
+  expect(change).not.toHaveBeenCalled();
 });

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentTaskAttemptDetail, AgentTaskDefinition, AgentTaskDraft, AgentTaskOptions } from "@codebridge/core";
 import { AgentTaskEditor, AgentTasksPage } from "./agent-tasks-page";
 import { TaskAttentionPage } from "./task-attention-page";
@@ -70,6 +70,121 @@ it("previews without saving and clears stale preview when its inputs change", as
   await click("检查并预览"); expect(host.textContent).toContain("接下来3次计划时间"); expect(api.saveAgentTask).not.toHaveBeenCalled();
   await fill("执行时间", "每天10:00"); expect(host.textContent).not.toContain("运行前检查通过");
 });
+it("preflights configured dependencies and clears the preview after removing a dependency", async () => {
+  const configured = { ...task, dependencies: { cli: ["git"], mcp: ["fixture"] } };
+  vi.mocked(api.preflightAgentTask).mockResolvedValueOnce({ valid: false, schedule: task.parsedSchedule, checks: [{ name: "MCP · fixture", ok: false, message: "未注册" }], nextRuns: [] });
+  await act(async () => root.render(<AgentTaskEditor onCancel={vi.fn()} onSaved={vi.fn()} options={options} revision="fixture-revision" task={configured} />));
+  await fill("CLI 命令", "git， node");
+  await click("检查并预览");
+  expect(api.preflightAgentTask).toHaveBeenCalledWith(expect.objectContaining({ dependencies: { cli: ["git", "node"], mcp: ["fixture"] } }), "fixture-revision", task.id);
+  expect(host.textContent).toContain("MCP · fixture：未注册");
+  await fill("MCP 服务", "");
+  expect(host.textContent).not.toContain("未注册");
+  await submit();
+  expect(vi.mocked(api.saveAgentTask).mock.calls[0]![0].dependencies).toEqual({ cli: ["git", "node"] });
+});
+const followup: NonNullable<AgentTaskDefinition["followup"]> = {
+  status: "waiting", deadlineAt: "2099-01-01T00:00:00Z", recipients: [], defaultRecipientIds: [],
+  origin: { runId: "run_example", sourceMessageId: "om_example", creatorId: "ou_example", managerIds: [], isGroup: true },
+  condition: "收到回执", checkpoint: "cursor-2",
+};
+it("keeps observation counts separate from evidence gaps and binds resumption to the reviewed attempt", async () => {
+  const value = { ...task, followup, pendingReviewAttemptId: detail.attempt.id };
+  const response = { task: value, revision: "fixture-revision", runs: [detail.attempt], total: 1, nextOffset: null,
+    coverage: { planned: 2, skipped: 0, failed: 0, observed: 2, gaps: [{ from: task.createdAt, through: "2026-10-15T00:15:00Z" }] } };
+  vi.mocked(api.agentTask).mockResolvedValue(response);
+  vi.mocked(api.agentTaskAction).mockResolvedValue({ task: value, revision: response.revision });
+  await act(async () => root.render(<AgentTasksPage initial={{ taskId: task.id }} onNotify={vi.fn()} onOpenSession={vi.fn()} />));
+  expect(host.textContent).toContain("需要核对结果");
+  expect(host.textContent).not.toContain("后台跟进中");
+  expect(host.textContent).toContain("有效观察 2 次");
+  expect(host.textContent).toContain("有 1 段时间缺少覆盖证据");
+  expect(host.textContent).toContain("cursor-2");
+  expect(button("恢复跟进").disabled).toBe(true);
+  expect(button("停止跟进").disabled).toBe(false);
+  const confirm = async () => act(async () => host.querySelector<HTMLInputElement>('[aria-label="已核对上次执行结果"]')!.click());
+  await confirm();
+  expect(button("恢复跟进").disabled).toBe(false);
+  await confirm();
+  expect(button("恢复跟进").disabled).toBe(true);
+  await confirm();
+  vi.mocked(api.agentTask).mockResolvedValue({ ...response, task: { ...value, pendingReviewAttemptId: "taskrun_next", version: 2 } });
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="刷新任务详情"]')!.click());
+  expect(button("恢复跟进").disabled).toBe(true);
+  await confirm();
+  await click("恢复跟进");
+  expect(api.agentTaskAction).toHaveBeenCalledOnce();
+  expect(api.agentTaskAction).toHaveBeenCalledWith(task.id, "resume", response.revision, { version: 2, acknowledgedAttemptId: "taskrun_next" }, expect.any(String));
+});
+it("does not acknowledge an uncertain attempt when stopping a reviewed followup", async () => {
+  const value = { ...task, followup, pendingReviewAttemptId: detail.attempt.id };
+  vi.mocked(api.agentTask).mockResolvedValue({ task: value, revision: detail.revision, runs: [], total: 0, nextOffset: null });
+  vi.mocked(api.agentTaskAction).mockResolvedValue({ task: value, revision: detail.revision });
+  await act(async () => root.render(<AgentTasksPage initial={{ taskId: task.id }} onNotify={vi.fn()} onOpenSession={vi.fn()} />));
+  await act(async () => host.querySelector<HTMLInputElement>('[aria-label="已核对上次执行结果"]')!.click());
+  await click("停止跟进");
+  expect(vi.mocked(api.agentTaskAction).mock.calls).toEqual([[task.id, "pause", detail.revision, { version: task.version }, expect.any(String)]]);
+});
+it("allows editing a paused ordinary task without submitting review metadata or enabling it", async () => {
+  const value = { ...task, dependencies: { cli: ["git"] }, pendingReviewAttemptId: detail.attempt.id, futureField: "metadata" };
+  await act(async () => root.render(<AgentTaskEditor onCancel={vi.fn()} onSaved={vi.fn()} options={options} revision={detail.revision} task={value} />));
+  expect(host.querySelector<HTMLInputElement>('[aria-label="启用未来调度"]')!.disabled).toBe(true);
+  await fill("CLI 命令", "");
+  await submit();
+  expect(JSON.parse(JSON.stringify(vi.mocked(api.saveAgentTask).mock.calls[0]![0]))).toEqual(draft);
+});
+it.each([
+  { status: "waiting", pendingReviewAttemptId: null },
+  { status: "waiting", pendingReviewAttemptId: undefined },
+  { status: "waiting", pendingReviewAttemptId: detail.attempt.id, deadlineAt: "2000-01-01T00:00:00Z" },
+  { status: "completed", pendingReviewAttemptId: detail.attempt.id },
+  { status: "cancelled", pendingReviewAttemptId: detail.attempt.id },
+  { status: "expired", pendingReviewAttemptId: detail.attempt.id },
+  { status: "blocked", pendingReviewAttemptId: detail.attempt.id },
+] as const)("does not offer unsafe followup resumption for %j", async ({ pendingReviewAttemptId, ...state }) => {
+  const value = { ...task, followup: { ...followup, ...state }, pendingReviewAttemptId };
+  vi.mocked(api.agentTask).mockResolvedValue({ task: value, revision: "fixture-revision", runs: [], total: 0, nextOffset: null });
+  await act(async () => root.render(<AgentTasksPage initial={{ taskId: task.id }} onNotify={vi.fn()} onOpenSession={vi.fn()} />));
+  expect(button("恢复跟进")).toBeUndefined();
+  expect(button("运行一次").disabled).toBe(true);
+  if (pendingReviewAttemptId !== undefined) expect(host.querySelector(".resource-state")?.textContent).toBe("需要核对结果");
+  if (state.status === "waiting") await click("停止跟进");
+  else await click("已结束");
+  if (state.status === "waiting") expect(api.agentTaskAction).toHaveBeenCalledWith(task.id, "pause", "fixture-revision", { version: task.version }, expect.any(String));
+  else expect(api.agentTaskAction).not.toHaveBeenCalled();
+});
+it("shows tool events as text and never retries a followup or resends without an observation notice", async () => {
+  const value = structuredClone(detail);
+  value.attempt.definition.followup = followup;
+  value.attempt.status = "interrupted";
+  value.events = [
+    { sequence: 3, type: "AGENT_EVENT", at: task.createdAt, summary: "<b>fixture-tool</b>" },
+    { sequence: 4, type: "tool_start", at: task.createdAt, summary: "fixture-tool" },
+    { sequence: 5, type: "tool_end", at: task.createdAt, summary: "fixture-tool" },
+  ];
+  value.eventsTruncated = true;
+  vi.mocked(api.agentTaskAttempt).mockResolvedValue(value);
+  vi.mocked(api.agentTask).mockResolvedValue({ task: { ...task, followup, pendingReviewAttemptId: value.attempt.id }, revision: value.revision, runs: [value.attempt], total: 1, nextOffset: null });
+  await act(async () => root.render(<AgentTasksPage initial={{ taskId: task.id, attemptId: value.attempt.id }} onNotify={vi.fn()} onOpenSession={vi.fn()} />));
+  const trace = host.querySelector('[aria-label="运行事件与工具调用"]')!;
+  expect(trace.textContent).toContain("<b>fixture-tool</b>");
+  expect(trace.textContent).toContain("最近 100 条");
+  expect(trace.textContent).toContain("开始调用工具");
+  expect(trace.textContent).toContain("工具调用结束");
+  expect(button("重新执行这次").disabled).toBe(true);
+  expect(button("仅补发已有结果").disabled).toBe(true);
+  expect(host.querySelector('[aria-label="已核对中断执行结果"]')).toBeNull();
+});
+it("separates the scheduled time from the actual start and does not claim a skipped run started", async () => {
+  const scheduled = { ...detail.attempt, trigger: "scheduled" as const, startedAt: "2026-10-15T00:10:00Z" };
+  const skipped = { ...scheduled, id: "taskrun_skipped", status: "skipped" as const };
+  vi.mocked(api.agentTask).mockResolvedValue({ task, revision: detail.revision, runs: [scheduled, skipped], total: 2, nextOffset: null });
+  await act(async () => root.render(<AgentTasksPage initial={{ taskId: task.id }} onNotify={vi.fn()} onOpenSession={vi.fn()} />));
+  const success = host.querySelector('[data-outcome="succeeded"]')!;
+  expect(success.textContent).toContain("08:00:00");
+  expect(success.textContent).toContain("08:10:00");
+  expect(host.querySelector('[data-outcome="skipped"]')?.textContent).not.toContain("08:10:00");
+});
 it("preserves draft, original versions and the same retry key after an ambiguous save error", async () => {
   const saved = vi.fn(); vi.mocked(api.saveAgentTask).mockRejectedValueOnce(new Error("配置已更新"));
   await act(async () => root.render(<AgentTaskEditor onCancel={vi.fn()} onSaved={saved} options={options} revision="fixture-revision" task={task} />));
@@ -95,13 +210,104 @@ it("requires acknowledgement before retrying an interrupted run and hides an una
   await act(async () => (host.querySelector('[aria-label="已核对中断执行结果"]') as HTMLInputElement).click()); await click("重新执行这次");
   expect(api.agentTaskAction).toHaveBeenCalledWith(task.id, "retry", "fixture-revision", expect.objectContaining({ acknowledgedAttemptId: detail.attempt.id }), expect.any(String), detail.attempt.id);
 });
-it("uses exact permission identity, keeps stale errors visible and routes other work to its original destination", async () => {
+describe("pending item details", () => {
   const open = vi.fn().mockResolvedValue(undefined), openTask = vi.fn();
-  await act(async () => root.render(<TaskAttentionPage onOpenSession={open} onOpenTask={openTask} />));
-  await click("允许本次操作"); expect(api.resolveAgentPermission).toHaveBeenCalledWith("run_fixture", "req_fixture", true);
-  vi.mocked(api.resolveAgentPermission).mockRejectedValueOnce(new Error("请求已过期")); await click("允许本次操作");
-  expect(host.querySelector('[role="alert"]')?.textContent).toContain("请求已过期"); expect(api.resolveAgentPermission).toHaveBeenCalledTimes(2);
-  await click("进入会话审批"); expect(open).toHaveBeenCalledWith("sess_step"); await click("查看结果与恢复"); expect(openTask).toHaveBeenCalledWith(task.id, detail.attempt.id);
+  const props = { onOpenSession: open, onOpenTask: openTask };
+  const row = (index: number) => host.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="dialog"]')[index]!;
+  const cancel = async () => act(async () => { host.querySelector("dialog")!.dispatchEvent(new Event("cancel", { cancelable: true })); });
+  const dialog = HTMLDialogElement.prototype;
+  const methods = Object.getOwnPropertyDescriptors(dialog);
+  beforeEach(() => {
+    // jsdom has the dialog element but no modal methods.
+    Object.defineProperties(dialog, {
+      showModal: { configurable: true, value() { this.open = true; } },
+      close: { configurable: true, value() { this.open = false; } },
+    });
+  });
+  afterEach(() => {
+    for (const key of ["showModal", "close"] as const) {
+      if (methods[key]) Object.defineProperty(dialog, key, methods[key]);
+      else Reflect.deleteProperty(dialog, key);
+    }
+  });
+  it("opens the requested third item after reordering, restores focus and passes the exact original destination", async () => {
+    vi.mocked(api.pendingTasks).mockResolvedValue({ ...pending, items: [...pending.items].reverse() });
+    await act(async () => root.render(<TaskAttentionPage {...props} initialItem={pending.items[2]} />));
+    expect(host.querySelector("dialog[open]")?.textContent).toContain("Fixture result");
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("关闭待办详情");
+    expect(api.resolveAgentPermission).not.toHaveBeenCalled();
+    await click("查看结果与恢复");
+    expect(openTask).toHaveBeenCalledWith(task.id, detail.attempt.id, pending.items[2]);
+    await cancel();
+    expect(document.activeElement).toBe(row(0));
+    await act(async () => row(1).click());
+    expect(button("允许本次操作")).toBeUndefined();
+    await click("进入会话审批");
+    expect(open).toHaveBeenCalledWith("sess_step", pending.items[1]);
+  });
+  it("uses exact permission identity, prevents duplicate submission and keeps stale errors visible", async () => {
+    await act(async () => root.render(<TaskAttentionPage {...props} />));
+    expect(button("允许本次操作")).toBeUndefined();
+    await act(async () => row(0).click());
+    vi.mocked(api.resolveAgentPermission).mockRejectedValueOnce(new Error("请求已过期"));
+    await act(async () => { button("允许本次操作").click(); button("允许本次操作").click(); });
+    expect(api.resolveAgentPermission).toHaveBeenCalledWith("run_fixture", "req_fixture", true);
+    expect(api.resolveAgentPermission).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('dialog [role="alert"]')?.textContent).toContain("请求已过期");
+    await cancel();
+    await act(async () => row(0).click());
+    await click("拒绝");
+    expect(api.resolveAgentPermission).toHaveBeenLastCalledWith("run_fixture", "req_fixture", false);
+    expect(host.querySelector("dialog")?.textContent).toContain("已拒绝");
+    expect(document.activeElement).toBe(button("完成"));
+    expect(button("允许本次操作")).toBeUndefined();
+  });
+  it("never grants a missing, expired or rebound permission, including changes just before submission", async () => {
+    let finish!: (value: typeof pending) => void;
+    vi.mocked(api.pendingTasks).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await act(async () => root.render(<TaskAttentionPage {...props} initialItem={pending.items[0]} />));
+    expect(host.querySelector("dialog")?.textContent).toContain("正在核对");
+    expect(button("允许本次操作")).toBeUndefined();
+    await act(async () => finish({ ...pending, items: pending.items.slice(1) }));
+    expect(button("允许本次操作")).toBeUndefined();
+    await click("重新核对");
+    vi.mocked(api.pendingTasks).mockResolvedValue({ ...pending, items: [{ ...pending.items[0]!, approvalId: "replacement" }] });
+    await click("允许本次操作");
+    expect(host.querySelector('dialog [role="alert"]')).not.toBeNull();
+    expect(button("允许本次操作")).toBeUndefined();
+    const expired = { ...pending.items[0]!, expiresAt: "2000-01-01T00:00:00Z" };
+    vi.mocked(api.pendingTasks).mockResolvedValue({ ...pending, items: [expired] });
+    await act(async () => root.render(<TaskAttentionPage key="expired" {...props} initialItem={expired} />));
+    expect(host.querySelector('dialog [role="alert"]')?.textContent).toContain("请求已过期");
+    expect(button("允许本次操作")).toBeUndefined();
+    expect(api.resolveAgentPermission).not.toHaveBeenCalled();
+  });
+  it("fails closed on partial permission data and surfaces an original session open failure in the dialog", async () => {
+    vi.mocked(api.pendingTasks).mockResolvedValue({ ...pending, issues: ["暂时无法读取权限请求"] });
+    await act(async () => root.render(<TaskAttentionPage {...props} initialItem={pending.items[0]} />));
+    expect(host.querySelector('dialog [role="alert"]')?.textContent).toContain("暂时无法读取权限请求");
+    expect(button("允许本次操作")).toBeUndefined();
+    await cancel();
+    open.mockRejectedValueOnce(new Error("无法打开原会话"));
+    await act(async () => row(1).click());
+    await click("进入会话审批");
+    expect(host.querySelector('dialog [role="alert"]')?.textContent).toContain("无法打开原会话");
+    expect(api.resolveAgentPermission).not.toHaveBeenCalled();
+  });
+  it("restores filtered pagination and scroll on return without reopening a resolved request", async () => {
+    const position = { kind: "runtime_approval" as const, offset: 30, scrollTop: 147 }, leave = vi.fn();
+    vi.mocked(api.pendingTasks).mockResolvedValue({ ...pending, items: [pending.items[1]!], total: 31 });
+    await act(async () => root.render(<TaskAttentionPage {...props} initialItem={pending.items[1]} initialPosition={position} onLeave={leave} />));
+    expect(api.pendingTasks).toHaveBeenCalledWith("runtime_approval", 30);
+    expect(host.querySelector("dialog")).toBeNull();
+    await act(async () => row(0).click());
+    await click("进入会话审批");
+    expect(leave).toHaveBeenCalledWith(position);
+    vi.mocked(api.pendingTasks).mockResolvedValue({ ...pending, items: [], total: 30 });
+    await act(async () => root.render(<TaskAttentionPage key="back" {...props} initialItem={pending.items[1]} initialPosition={position} />));
+    expect(host.querySelector("dialog")).toBeNull();
+    expect(button("上一页").disabled).toBe(false);
+  });
 });
 function FixtureForm() { const [text, setText] = useState("Original draft"); return <input aria-label="原配置草稿" onChange={(event) => setText(event.target.value)} value={text} />; }
 it("opens read-only cases lazily, preserves the settings draft and enters the linked investigation", async () => {
@@ -117,4 +323,22 @@ it("ignores a delayed case response from a previously selected group", async () 
   vi.mocked(api.alertIncidents).mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; })).mockResolvedValueOnce({ ...cases, items: [{ ...cases.items[0]!, chatId: "oc_new", summary: "New group evidence" }] });
   await act(async () => root.render(<AlertIncidents chatId="oc_old" />)); await act(async () => root.render(<AlertIncidents chatId="oc_new" />)); await act(async () => resolveOld(cases));
   expect(host.textContent).toContain("New group evidence"); expect(host.textContent).not.toContain("Fixture blocked");
+});
+
+it("orders the next scheduled runs by timestamp and opens the existing task from the timeline", async () => {
+  vi.mocked(api.agentTasks).mockResolvedValueOnce({
+    revision: "fixture-revision",
+    scheduler: { running: true, lastCheckAt: null, lastError: null, maintenance: false },
+    tasks: [
+      { ...task, id: "later", name: "Later", enabled: true, nextRunAt: "2031-01-02T01:00:00Z" },
+      { ...task, id: "paused", name: "Paused", enabled: false, nextRunAt: "2031-01-01T00:00:00Z" },
+      { ...task, enabled: true, nextRunAt: "2031-01-01T01:00:00Z" },
+    ],
+  });
+  await act(async () => root.render(<AgentTasksPage onNotify={vi.fn()} onOpenSession={vi.fn()} />));
+  const timeline = host.querySelector('[aria-label="下次执行时间线"]')!;
+  expect([...timeline.querySelectorAll("strong")].map(item => item.textContent)).toEqual([task.name, "Later"]);
+  await act(async () => timeline.querySelector("button")!.click());
+  expect(api.agentTask).toHaveBeenCalledWith(task.id, 0);
+  expect(api.agentTaskAction).not.toHaveBeenCalled();
 });

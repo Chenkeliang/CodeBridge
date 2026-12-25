@@ -39,9 +39,13 @@ export function parseTaskSchedule(input: string, timezone: string, now = new Dat
   } catch { throw new Error("Cron或日历时间无效，请检查五段表达式和日期范围"); }
 }
 
-export function nextTaskRun(schedule: AgentTaskSchedule, timezone: string, after: Date): string | null {
+export function nextTaskRun(schedule: AgentTaskSchedule, timezone: string, after: Date, anchor?: string): string | null {
   if (schedule.kind === "once") return new Date(schedule.at) > after ? schedule.at : null;
-  if (schedule.kind === "interval") return new Date(after.getTime() + schedule.minutes * 60_000).toISOString();
+  if (schedule.kind === "interval") {
+    const step = schedule.minutes * 60_000;
+    const start = anchor ? Date.parse(anchor) : after.getTime();
+    return new Date(start + (Math.floor((after.getTime() - start) / step) + 1) * step).toISOString();
+  }
   return cron(schedule.expression, timezone).nextRun(after)?.toISOString() ?? null;
 }
 

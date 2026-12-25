@@ -1,7 +1,8 @@
 import { registerTaskManagementRoutes } from "./task-management-api.js";
+import { registerSystemSettings } from "./system-settings.js";
 import type { AgentTaskService } from "./agent-tasks.js";
 import type { TaskAttentionService } from "./task-attention.js";
-import type { AlertIncidentView } from "@codebridge/core";
+import type { AlertIncidentView, AppConfig } from "@codebridge/core";
 import { ChannelConnections, type ManagedChannelId } from "./channel-connections.js";
 import { isLocalManagementRequest } from "./local-management.js";
 import fs from "node:fs";
@@ -30,7 +31,7 @@ export interface ChannelSettings {
 export interface AlertSettings {
   channel: "feishu";
   chatId: string; senderAppIds: string[]; approverOpenIds: string[]; responsibleOpenIds?: string[]; runbookPath?: string;
-  name?: string; enabled: boolean; pollIntervalMs: number;
+  name?: string; enabled: boolean; groupEnabled?: boolean; pollIntervalMs: number;
 }
 export interface ManagementOptions {
   groups?: Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"summary"|"restrict"|"management"|"grantVersions">;
@@ -57,6 +58,13 @@ function strings(value: unknown, pattern?: RegExp): string[] {
 }
 const feishuUser = /^ou_[A-Za-z0-9_]+$/, feishuChat = /^oc_[A-Za-z0-9_]+$/, telegramId = /^-?\d+$/;
 
+function effectiveFeishuChats(config: AppConfig): string[] {
+  const access = config.access?.allowedChats;
+  const policy = config.feishu.policy?.groupAllowlist;
+  if (!access?.length) return policy ?? [];
+  return policy?.length ? access.filter(id => policy.includes(id)) : access;
+}
+
 /** Local management uses the same canonical config/publisher files as the active channel paths. */
 export function createManagementApp(options: ManagementOptions): Hono {
   const app = new Hono();
@@ -79,7 +87,7 @@ export function createManagementApp(options: ManagementOptions): Hono {
         collaborationModel: config.access?.collaborationModel,
         feishuGrants: config.access?.feishuGrants ?? [],
         credentialSource: options.store.secretSources()["feishu.appSecret"] ?? "missing", administrators: config.access?.admins ?? [],
-        allowedUsers: config.access?.allowedUsers ?? [], allowedChats: config.access?.allowedChats?.length ? config.feishu.policy?.groupAllowlist?.length ? config.access.allowedChats.filter((id) => config.feishu.policy!.groupAllowlist!.includes(id)) : config.access.allowedChats : config.feishu.policy?.groupAllowlist ?? [],
+        allowedUsers: config.access?.allowedUsers ?? [], allowedChats: effectiveFeishuChats(config),
         dmMode: config.feishu.policy?.dmMode ?? "open", dmAllowlist: config.feishu.policy?.dmAllowlist ?? [], requireMention: config.feishu.policy?.requireMention ?? true, scenarios: config.feishu.policy?.scenarios ?? [] },
       { channel: "telegram", ...connections.metadata("telegram"),
         credentialSource: options.store.secretSources()["telegram.botToken"] ?? "missing", administrators: config.telegram?.admins ?? [],
@@ -90,14 +98,20 @@ export function createManagementApp(options: ManagementOptions): Hono {
       channel: "feishu", chatId: group.chatId, name: group.name, senderAppIds: group.senderAppIds,
       approverOpenIds: group.approverOpenIds?.length ? group.approverOpenIds : (group.ownerOpenId ? [group.ownerOpenId] : []),
       responsibleOpenIds: group.responsibleOpenIds ?? (group.approverOpenIds?.length ? group.approverOpenIds : group.ownerOpenId ? [group.ownerOpenId] : []), runbookPath: group.runbookPath,
-      enabled: monitor?.enabled !== false && group.enabled !== false, pollIntervalMs: monitor?.pollIntervalMs ?? 30_000,
+      groupEnabled: group.enabled !== false, enabled: monitor?.enabled !== false && group.enabled !== false,
+      pollIntervalMs: monitor?.pollIntervalMs ?? 30_000,
     }));
-    return { revision: revision(), channels, alerts, publishers: listPublishers(options.dataDir, config.runner.token), local: options.local.list() };
+    return { revision: revision(), channels, alerts, alertMonitorEnabled: monitor && monitor.enabled !== false,
+      publishers: listPublishers(options.dataDir, config.runner.token), local: options.local.list() };
   }
   app.use("*", async (c, next) => {
     if (c.req.header("authorization") !== `Bearer ${options.token}`) return c.json({ error: "unauthorized" }, 401);
     const currentDisk = fileRevision(options.store.path);
-    if (currentDisk !== diskRevision) { options.store.reload(); diskRevision = currentDisk; }
+    if (currentDisk !== diskRevision) {
+      try { options.store.reload(); }
+      catch { throw new HTTPException(400, { message: "无法加载最新配置，请在主机检查配置文件与凭据来源" }); }
+      diskRevision = currentDisk;
+    }
     const origin = c.req.header("origin");
     if (origin && origin !== new URL(c.req.url).origin) return c.json({ error: "management_origin_forbidden" }, 403);
     await next();
@@ -112,6 +126,7 @@ export function createManagementApp(options: ManagementOptions): Hono {
   });
   app.onError((error, c) => c.json({ error: "management_action_failed", message: error.message }, error instanceof HTTPException ? error.status : "status" in error && error.status === 409 ? 409 : 400));
   app.get("/v1/management", (c) => c.json(snapshot()));
+  registerSystemSettings(app, options.store, revision, checkRevision, options.isHostOwner);
   app.post("/v1/management/groups/:chat/restrict", async c => {
     const body = record(await c.req.json());
     if (!options.groups || typeof body.user !== "string") throw Error("群策略不可用");
@@ -142,6 +157,9 @@ export function createManagementApp(options: ManagementOptions): Hono {
     const config = options.store.get();
     if (channel === "feishu") {
       const admins = strings(body.administrators, feishuUser), users = strings(body.allowedUsers, feishuUser), chats = strings(body.allowedChats, feishuChat);
+      // An empty intersection can mean "no chats". Writing [] to both filters would allow every chat.
+      const visible = new Set(effectiveFeishuChats(config));
+      const changeChats = visible.size !== chats.length || chats.some(id => !visible.has(id));
       const dmAllowlist = strings(body.dmAllowlist, feishuUser);
       if (!["open", "disabled", "allowlist", "pair"].includes(String(body.dmMode)) || typeof body.requireMention !== "boolean") throw new Error("飞书私聊或群聊策略无效");
       const scenarios = body.scenarios === undefined ? config.feishu.policy?.scenarios : (() => {
@@ -155,7 +173,7 @@ export function createManagementApp(options: ManagementOptions): Hono {
         });
       })();
       const access = AccessConfigSchema.safeParse({
-        ...config.access, admins, allowedUsers: users, allowedChats: chats,
+        ...config.access, admins, allowedUsers: users, ...(changeChats ? { allowedChats: chats } : {}),
         ...(body.feishuGrants !== undefined ? { feishuGrants: body.feishuGrants } : {}),
         ...(body.collaborationModel !== undefined ? { collaborationModel: body.collaborationModel === "" ? undefined : body.collaborationModel } : {}),
       });
@@ -166,7 +184,7 @@ export function createManagementApp(options: ManagementOptions): Hono {
       }
       options.store.update((current) => ({ ...current, access: access.data,
         feishu: { ...current.feishu, policy: { ...current.feishu.policy, dmMode: body.dmMode as "open", dmAllowlist, requireMention: body.requireMention as boolean, scenarios,
-          groupAllowlist: chats, respondToMentionAll: current.feishu.policy?.respondToMentionAll ?? false } } }));
+          ...(changeChats ? { groupAllowlist: chats } : {}), respondToMentionAll: current.feishu.policy?.respondToMentionAll ?? false } } }));
     } else if (channel === "telegram") {
       if (!config.telegram) throw new Error("请先通过 codebridge init 配置 Telegram 凭据");
       const admins = strings(body.administrators, telegramId), users = strings(body.allowedUsers, telegramId), chats = strings(body.allowedChats, telegramId);
@@ -221,10 +239,9 @@ export function createManagementApp(options: ManagementOptions): Hono {
     if (responsible && !responsible.length) throw new Error("请至少选择一位告警负责人；负责人不会自动获得审批权限");
     const group = { ...existing, chatId: chat, senderAppIds: senders, approverOpenIds: approvers, responsibleOpenIds: responsible, runbookPath,
       enabled: body.enabled, name: typeof body.name === "string" ? body.name.trim().slice(0, 100) : existing?.name };
-    // Normalize through the existing schema; retain polling/dedup/retention and every unrelated group.
+    // A group edit must never resume a globally paused monitor or clear other groups' preferences.
     const monitor = ConfigSchema.parse({ ...config, feishu: { ...config.feishu, alertMonitor: {
-      ...previous, enabled: true, groups: [...(previous?.groups ?? []).filter((g) => g.chatId !== chat)
-        .map((g) => previous?.enabled === false ? { ...g, enabled: false } : g), group],
+      ...previous, enabled: previous?.enabled ?? true, groups: [...(previous?.groups ?? []).filter((g) => g.chatId !== chat), group],
     } } }).feishu.alertMonitor;
     options.store.update((current) => ({ ...current, feishu: { ...current.feishu, alertMonitor: monitor } }));
     return c.json(snapshot());

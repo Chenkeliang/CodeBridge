@@ -423,6 +423,9 @@ importers:
       hono:
         specifier: ^4.6.14
         version: 4.12.27
+      yaml:
+        specifier: ^2.9.0
+        version: 2.9.0
       zod:
         specifier: ^3.25.76
         version: 3.25.76

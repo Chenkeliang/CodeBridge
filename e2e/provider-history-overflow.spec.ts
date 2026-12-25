@@ -244,8 +244,9 @@ test("history Preview ignores a late response from the previous Session", async 
     }),
   }));
 
-  await page.goto("/workbench/");
+  await page.goto("/workbench/?area=agents");
   await expect.poll(() => previewAStarted).toBe(true);
+  await page.getByRole("button", { name: "会话列表", exact: true }).click();
   await page.getByTitle("Session B").click();
   await expect(page.getByText("Provider 历史已同步")).toBeVisible();
   releasePreviewA?.();
@@ -284,7 +285,7 @@ test("history Import retries an unknown result with the same caller key", async 
     });
   });
 
-  await page.goto("/workbench/");
+  await page.goto("/workbench/?area=agents");
   await page.getByRole("button", { name: "导入历史" }).click();
   await expect(page.getByRole("button", { name: "重试导入" })).toBeVisible();
   await page.getByRole("button", { name: "重试导入" }).click();
@@ -325,7 +326,7 @@ test("history 401 Preview stays read-only, single-confirms, and survives refresh
     });
   });
 
-  await page.goto("/workbench/");
+  await page.goto("/workbench/?area=agents");
   await expect(page.getByText("发现 401 条可导入历史记录")).toBeVisible();
   expect(importCalls).toBe(0);
   await page.getByRole("button", { name: "导入历史" }).evaluate((button) => {
@@ -369,7 +370,7 @@ test("history Preview failure retries only the read path", async ({ page }) => {
     });
   });
 
-  await page.goto("/workbench/");
+  await page.goto("/workbench/?area=agents");
   await expect(page.getByText("暂时无法读取 Provider 历史。")).toBeVisible();
   await page.getByRole("button", { name: "重试检查" }).click();
   await expect(page.getByText("Provider 历史已同步")).toBeVisible();
@@ -396,7 +397,7 @@ test("history Prefix Drift blocks Import without unsafe retry", async ({ page })
     body: JSON.stringify({ error: "provider_history_prefix_changed" }),
   }));
 
-  await page.goto("/workbench/");
+  await page.goto("/workbench/?area=agents");
   await page.getByRole("button", { name: "导入历史" }).click();
   await expect(page.getByText("Provider 历史前缀已变化，无法安全自动合并。")).toBeVisible();
   await expect(page.getByRole("button", { name: /重试/ })).toHaveCount(0);
@@ -417,7 +418,7 @@ test("history Preview 0 leaves an existing Timeline unobstructed", async ({ page
     }),
   }));
 
-  await page.goto("/workbench/");
+  await page.goto("/workbench/?area=agents");
   await expect(page.getByText("已恢复的历史消息")).toBeVisible();
   await expect(page.locator("[data-provider-history]")).toHaveCount(0);
 });
@@ -444,7 +445,7 @@ for (const width of [320, 768, 1280, 1536]) {
       }),
     }));
 
-    await page.goto("/workbench/");
+    await page.goto("/workbench/?area=agents");
     const metrics = await page.evaluate(() => ({
       clientWidth: document.documentElement.clientWidth,
       scrollWidth: document.documentElement.scrollWidth,

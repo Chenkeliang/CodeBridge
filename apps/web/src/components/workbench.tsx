@@ -1,6 +1,7 @@
 import { canonicalSlashCommand, parseNativeSessionCommand } from "@codebridge/core/native-session-command";
 import { TaskWorkspace } from "@/components/task-workspace";
-import { TaskAttentionPage } from "@/components/task-attention-page";
+import type { TaskAttentionItem } from "@codebridge/core";
+import { TaskAttentionPage, type AttentionListPosition } from "@/components/task-attention-page";
 import type { TaskLocation } from "@/components/agent-tasks-page";
 import { ManagementPage } from "@/components/management-page";
 import { BrandAgentIcon } from "@/components/brand-agent-icon";
@@ -20,11 +21,13 @@ import { SessionTimeline } from "@/components/session-timeline";
 import { SettingsPage } from "@/components/settings-page";
 import { SkillControlPlanePage } from "@/components/skill-control-plane";
 import {
+  areaLabels,
   messageOf,
   statusLabel,
   type Density,
   type MenuView,
   type PanelArea,
+  type WorkbenchTarget,
   type Theme,
 } from "@/components/workbench-shared";
 import { api } from "@/lib/api";
@@ -54,7 +57,12 @@ import {
   serializeConfigOverride,
   workspacePaths,
 } from "@/lib/workbench-logic";
-import { ChevronDown, X } from "lucide-react";
+import { useDecision } from "./decision-dialog";
+import { Overview } from "./overview";
+import { SystemConfig } from "./system-config";
+import "./console.css";
+import "./interactions.css";
+import { ArrowLeft, ChevronDown, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -72,7 +80,20 @@ const WORKBENCH_READ_COMMANDS: AgentCommand[] = [
 
 export function Workbench() {
   const [theme, setTheme] = useState<Theme>(() => readTheme());
-  const [area, setArea] = useState<PanelArea>("agents");
+  const [area, setArea] = useState<PanelArea>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const start = params.get("area");
+    if (params.has("session")) return "agents";
+    return start && Object.hasOwn(areaLabels, start) ? start as PanelArea : "overview";
+  });
+  const [destination, setDestination] = useState<WorkbenchTarget>({});
+  const [ask, decision] = useDecision();
+  const [dirty, setDirty] = useState(false);
+  const [editorEpoch, setEditorEpoch] = useState(0);
+  const [attentionItem, setAttentionItem] = useState<TaskAttentionItem>();
+  const [listPosition, setListPosition] = useState<AttentionListPosition>();
+  const navigation = useRef(0);
+  const [inboxCount, setInboxCount] = useState<number | null>(null);
   const [taskLocation, setTaskLocation] = useState<TaskLocation | null>(null);
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [defaultAgentId, setDefaultAgentId] = useState<string | null>(null);
@@ -163,6 +184,10 @@ export function Workbench() {
   );
   const activeSessionCount = sessions.filter((session) => session.agent_id === selectedAgentId && !session.archived_at).length;
   const archivedSessionCount = sessions.filter((session) => session.agent_id === selectedAgentId && session.archived_at).length;
+  const observedRunId = sessionView?.snapshot.runtime.active_run?.run_id;
+  const observedAgent = selectedSession?.agent_id;
+  const observedRun = useMemo(() => observedRunId && observedAgent
+    ? {id:observedRunId, agent:observedAgent} : undefined, [observedAgent, observedRunId]);
   const sessionRunning = Boolean(sessionView?.snapshot.runtime.active_run);
   const runState = sessionRunning
     ? "running" as const
@@ -371,6 +396,15 @@ export function Workbench() {
   const [stuckToBottom, setStuckToBottom] = useState(true);
   const sessionSwitch = useRef(true);
   const ignoreConversationScroll = useRef(false);
+  const previousPosition = useRef<{id: string|null; top: number}|null>(null);
+  useEffect(() => {
+    const viewport = conversationViewport.current;
+    const saved = previousPosition.current;
+    if (area === "agents" && viewport && saved) {
+      previousPosition.current = null;
+      viewport.scrollTop = saved.id === selectedSessionId && !stuckToBottom ? saved.top : viewport.scrollHeight;
+    }
+  }, [area, selectedSessionId, stuckToBottom]);
 
   useEffect(() => {
     sessionSwitch.current = true;
@@ -399,6 +433,52 @@ export function Workbench() {
     return () => window.cancelAnimationFrame(frame);
   }, [sessionView, selectedSessionId, loadingSession, stuckToBottom]);
 
+  // Look up an approval by its original binding, never by position or by label.
+  const approvalTarget = area === "agents" && attentionItem?.kind === "runtime_approval" &&
+    attentionItem.sessionId === selectedSessionId && attentionItem.runId && attentionItem.approvalId
+    ? attentionItem : undefined;
+  const approvalLoaded = approvalTarget && sessionView?.snapshot.timeline.turns.some(turn =>
+    turn.run_id === approvalTarget.runId && turn.blocks.some(block =>
+      block.kind === "approval" && block.metadata.approval_id === approvalTarget.approvalId));
+  const previousCursor = sessionView?.snapshot.timeline.previous_cursor;
+  const searchPages = useRef(new Set<number>());
+  useEffect(() => { searchPages.current.clear(); }, [approvalTarget]);
+  useEffect(() => {
+    if (!approvalTarget || !selectedSessionId || approvalLoaded || loadingSession || loadingEarlier ||
+        previousCursor == null) return;
+    // Bound background reads. More history is still available with the explicit load-earlier action.
+    const seen = searchPages.current;
+    if (seen.size >= 4 || seen.has(previousCursor)) return;
+    let alive = true;
+    void api.timeline(selectedSessionId, previousCursor).then(page => {
+      if (!alive || sessionViewStore.get(selectedSessionId)?.snapshot.timeline.previous_cursor !== previousCursor) return;
+      seen.add(previousCursor);
+      sessionViewStore.mergeTimelinePage(selectedSessionId, page);
+    }).catch(cause => { if (alive) setError(messageOf(cause)); });
+    return () => { alive = false; };
+  }, [approvalTarget, selectedSessionId, approvalLoaded, previousCursor, loadingSession, loadingEarlier]);
+
+  useEffect(() => {
+    if (!approvalTarget || loadingSession || !approvalLoaded) return;
+    const match = Array.from(conversationViewport.current?.querySelectorAll<HTMLElement>("[data-runtime-approval]") ?? [])
+      .find(el => el.dataset.approval === approvalTarget.approvalId && el.dataset.run === approvalTarget.runId);
+    if (!match) return;
+    const frame = window.requestAnimationFrame(() => {
+      if (!match.isConnected) return;
+      sessionSwitch.current = false;
+      ignoreConversationScroll.current = false;
+      match.focus({preventScroll:true});
+      match.scrollIntoView({block:"center"});
+      match.classList.add("cb-focus-step");
+      const viewport = conversationViewport.current;
+      if (viewport) setStuckToBottom(viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 80);
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      match.classList.remove("cb-focus-step");
+    };
+  }, [approvalTarget, loadingSession, approvalLoaded]);
+
   function handleConversationScroll() {
     if (ignoreConversationScroll.current) return;
     const viewport = conversationViewport.current;
@@ -407,7 +487,7 @@ export function Workbench() {
   }
 
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [panelOpen, setPanelOpen] = useState(() => window.innerWidth >= 768);
+  const [panelOpen, setPanelOpen] = useState(false);
   const [density, setDensity] = useState<Density>(() => window.localStorage.getItem("codebridge:web-density") === "comfortable" ? "comfortable" : "compact");
   const [reading, setReading] = useState(() => window.localStorage.getItem("codebridge:web-reading") === "serif");
 
@@ -426,12 +506,13 @@ export function Workbench() {
 
   useEffect(() => {
     function onGlobalKey(event: globalThis.KeyboardEvent) {
-      if (!(event.metaKey || event.ctrlKey)) return;
+      if (!(event.metaKey || event.ctrlKey) || event.isComposing) return;
+      if (document.querySelector("dialog[open]:not(.cb-find)")) return;
       if (event.key === "k" || event.key === "K") {
         event.preventDefault();
         setPaletteOpen((current) => !current);
       }
-      if (event.key === "n" || event.key === "N") {
+      if (!paletteOpen && (event.key === "n" || event.key === "N")) {
         event.preventDefault();
         const agentId = selectedAgentRef.current;
         if (agentId) void createSession(agentId);
@@ -441,17 +522,59 @@ export function Workbench() {
     return () => window.removeEventListener("keydown", onGlobalKey);
   });
 
-  const [pixelWipe, setPixelWipe] = useState(0);
+  // Only store non-sensitive navigation state. Deep links are consumed on initial load.
+  function rememberArea(next: PanelArea) {
+    if (!["http:", "https:"].includes(window.location.protocol)) return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("session");
+    if (next === "overview") url.searchParams.delete("area");
+    else url.searchParams.set("area", next);
+    window.history.replaceState(window.history.state, "", url);
+    deepLinkHandled.current = true;
+  }
 
-  function selectAgent(agentId: string) {
-    if (window.innerWidth < 768) setPanelOpen(true);
-    if (agentId !== selectedAgentRef.current && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-      setPixelWipe((value) => value + 1);
-      window.setTimeout(() => setPixelWipe(0), 650);
+  async function enterArea(
+    nextArea: PanelArea, target?: WorkbenchTarget,
+    context?: { item?: TaskAttentionItem; position?: AttentionListPosition; task?: TaskLocation },
+  ): Promise<boolean> {
+    if (area === nextArea && !target && !(area === "tasks" && taskLocation)) return true;
+    if (dirty) {
+      const result = await ask({
+        title: "放弃未保存的更改？",
+        detail: "离开后将清除当前页面的修改。已保存的设置不受影响。",
+        confirmLabel: "放弃修改", cancelLabel: "继续编辑", danger: true,
+      });
+      if (result === null) return false;
+      setDirty(false);
     }
+    // A shortcut can target the same initial group after an internal tab change.
+    if (target || dirty) setEditorEpoch(value => value + 1);
+    if (area === "agents" && nextArea !== area && conversationViewport.current) {
+      previousPosition.current = {id: selectedSessionId, top: conversationViewport.current.scrollTop};
+    }
+    navigation.current++;
+    if (nextArea !== "agents") setPanelOpen(false);
+    if (nextArea === "agents" && target?.archived) {
+      setShowArchived(true);
+      setPanelOpen(true);
+      setQuery("");
+    }
+    // Set the initial focus and pagination in the same render that mounts the destination.
+    setAttentionItem(context?.item);
+    if (area !== "inbox") setListPosition(context?.position);
+    setTaskLocation(context?.task ?? null);
+    rememberArea(nextArea);
+    setDestination(target ?? {});
+    setArea(nextArea);
+    return true;
+  }
+
+  async function selectAgent(agentId: string) {
+    if (!await enterArea("agents")) return;
+    setAttentionItem(undefined);
+    if (area !== "agents") setPanelOpen(true);
     selectedAgentRef.current = agentId;
     setSelectedAgentId(agentId);
-    setArea("agents");
     setQuery("");
     setShowArchived(false);
     const remembered = window.localStorage.getItem(`codebridge:last-session:${agentId}`);
@@ -470,19 +593,37 @@ export function Workbench() {
     setSelectedSessionId(nextSessionId);
   }
 
-  function enterArea(nextArea: PanelArea): void { if (nextArea === "tasks") setTaskLocation(null); setArea(nextArea); }
-
-  async function openTaskSession(id: string): Promise<void> {
+  async function openTaskSession(id: string, item?: TaskAttentionItem): Promise<void> {
+    const current = ++navigation.current;
     try {
-      const session = (await api.openSession(id)).session;
-      setSessions((current) => [...current.filter((item) => item.session_id !== session.session_id), session]);
-      setShowArchived(Boolean(session.archived_at));
-      selectSession(session); setArea("agents");
-    } catch (caught) { setError(messageOf(caught)); }
+      const {session} = await api.openSession(id);
+      if (current !== navigation.current) return;
+      if (session.session_id !== id) throw new Error("关联会话已变化，请返回待处理刷新。");
+      setSessions((all) => [...all.filter(s => s.session_id !== id), session]);
+      await selectSession(session);
+      if (item && item.sessionId === id) setAttentionItem(item);
+      else if (area === "tasks" && taskLocation && attentionItem?.sessionId === id &&
+          attentionItem.taskId === taskLocation.taskId && attentionItem.attemptId === taskLocation.attemptId) {
+        setListPosition(listPosition);
+        setAttentionItem(attentionItem);
+      }
+    } catch (caught) {
+      if (current !== navigation.current) return;
+      if (item) throw caught;
+      setError(messageOf(caught));
+    }
   }
 
-  function selectSession(session: AgentSession) {
-    if (window.innerWidth < 768) setPanelOpen(false);
+  function returnToInbox() {
+    void enterArea("inbox", undefined, {item: attentionItem, position: listPosition});
+  }
+
+  async function selectSession(session: AgentSession) {
+    if (!await enterArea("agents")) return;
+    setAttentionItem(undefined);
+    setShowArchived(Boolean(session.archived_at));
+    if (area !== "agents") setQuery("");
+    setPanelOpen(false);
     selectedAgentRef.current = session.agent_id;
     selectedSessionRef.current = session.session_id;
     setSelectedAgentId(session.agent_id);
@@ -491,11 +632,13 @@ export function Workbench() {
   }
 
   async function createSession(agentId: string): Promise<AgentSession | undefined> {
+    if (!await enterArea("agents")) return undefined;
+    const creating = ++navigation.current;
     setError(null);
     try {
       const session = await api.createSession(agentId);
       setSessions((current) => [session, ...current]);
-      selectSession(session);
+      if (creating === navigation.current) await selectSession(session);
       return session;
     } catch (caught) {
       setError(messageOf(caught));
@@ -1021,20 +1164,22 @@ export function Workbench() {
     && ["available", "importing", "error", "imported"].includes(selectedProviderHistory.kind);
 
   return (
-    <div className={cn("grid h-[100dvh] min-h-[100dvh] overflow-hidden font-sans text-sm tracking-[-0.01em]", panelOpen && area === "agents" ? "grid-cols-[60px_minmax(0,1fr)] md:grid-cols-[60px_286px_minmax(0,1fr)]" : "grid-cols-[60px_minmax(0,1fr)]", "bg-canvas text-ink")} data-density={density} data-reading={reading ? "serif" : "sans"} data-theme={theme}>
+    <div data-area={area}
+      className="cb-shell flex flex-col h-[100dvh] min-h-[100dvh] overflow-hidden bg-canvas font-sans text-sm tracking-[-0.01em] text-ink"
+      data-density={density} data-reading={reading ? "serif" : "sans"} data-theme={theme}>
       <AgentRail
-        agents={agents}
         area={area}
-        selectedAgentId={selectedAgentId}
         theme={theme}
-        onAgent={selectAgent}
         onArea={enterArea}
+        pending={area === "overview" ? inboxCount : undefined}
+        onSearch={()=>setPaletteOpen(true)}
         onTheme={toggleTheme}
       />
 
       {panelOpen && area === "agents" && <div className="contents"><SessionPanel
         agent={selectedAgent}
         agents={agents}
+        onAgent={selectAgent}
         activeSessionCount={activeSessionCount}
         area={area}
         archivedSessionCount={archivedSessionCount}
@@ -1043,7 +1188,7 @@ export function Workbench() {
         sessions={agentSessions}
         selectedSessionId={selectedSessionId}
         onClose={() => setPanelOpen(false)}
-        onCreate={() => selectedAgent && void createSession(selectedAgent.agent_id)}
+        onCreate={() => { if (selectedAgent) { setPanelOpen(false); void createSession(selectedAgent.agent_id); } }}
         onQuery={setQuery}
         onRefresh={() => {
           void reload(true);
@@ -1056,8 +1201,14 @@ export function Workbench() {
       /></div>}
 
       <main className={cn("relative flex min-h-0 min-w-0 flex-col overflow-hidden", "bg-canvas text-ink")}>
-        {pixelWipe > 0 && <PixelWipe key={pixelWipe} seed={pixelWipe} />}
+        {attentionItem && (area === "agents" || area === "tasks") && <div className="cb-return">
+          <button type="button" onClick={returnToInbox}><ArrowLeft size={15}/>返回待处理</button>
+          <span>{attentionItem.title}</span>
+          {approvalTarget && !approvalLoaded && !loadingSession && sessionView &&
+            <small role="status">{previousCursor == null ? "未找到原审批，请返回核对" : "审批不在当前记录中，可加载更早对话"}</small>}
+        </div>}
         {area === "agents" && <SessionHeader
+          onNew={()=>{ if(selectedAgent) void createSession(selectedAgent.agent_id); }}
           agent={selectedAgent}
           session={selectedSession}
           runState={runState}
@@ -1075,12 +1226,25 @@ export function Workbench() {
 
         {error && <div className={cn("mx-8 mt-4 flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs", "bg-danger-soft", "text-danger", "border-line-strong")} role="alert"><X className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 flex-1">{error}</span><button aria-label="关闭错误" onClick={() => setError(null)} type="button"><X className="size-3.5" /></button></div>}
 
-        {area === "tasks" ? (
-          <TaskWorkspace initial={taskLocation} key={taskLocation?.attemptId ?? taskLocation?.taskId ?? "tasks"} onNotify={notify} onOpenSession={openTaskSession} />
+        {area === "overview" ? (
+          <Overview activeRun={observedRun} agents={agents} sessions={sessions} theme={theme} loading={loading} onReload={reload}
+            onAgent={selectAgent} onSession={selectSession} onArea={enterArea} onPending={setInboxCount}
+            onItem={item=>void enterArea("inbox",undefined,{item})}
+            onNew={() => {
+              const agent = selectedAgent?.status === "healthy" ? selectedAgent : agents.find(a => a.status === "healthy");
+              if (agent) void createSession(agent.agent_id);
+            }} />
+        ) : area === "system" ? (
+          <SystemConfig key={[editorEpoch, destination.config].join("/")} initialGroup={destination.config} onDirtyChange={setDirty} onSaved={() => void reload(false, true)} />
+        ) : area === "tasks" ? (
+          <TaskWorkspace initialTab={destination.taskTab} initial={taskLocation} key={[editorEpoch,taskLocation?.attemptId ?? taskLocation?.taskId ?? destination.taskTab ?? "tasks"].join("/")} onNotify={notify} onOpenSession={openTaskSession} />
         ) : area === "inbox" ? (
-          <TaskAttentionPage onOpenSession={openTaskSession} onOpenTask={(taskId, attemptId) => { setTaskLocation({ taskId, attemptId }); setArea("tasks"); }} />
+          <TaskAttentionPage initialItem={attentionItem} initialPosition={listPosition}
+            onLeave={setListPosition} onOpenSession={openTaskSession}
+            onOpenTask={(taskId,attemptId,item) => void enterArea("tasks",undefined,{item,task:{taskId,attemptId}})} />
         ) : area === "channels" ? (
-          <ManagementPage area="channels" key={area} onNotify={notify} />
+          <ManagementPage area="channels" key={[editorEpoch, destination.channel, destination.section].join("/")}
+            initialChannel={destination.channel} initialSection={destination.section} onDirtyChange={setDirty} onNotify={notify} />
         ) : area === "skills" ? (
           <SkillControlPlanePage onNotify={notify} />
         ) : area === "settings" ? (
@@ -1139,7 +1303,7 @@ export function Workbench() {
                   {selectedAgentManifest?.documentation_url && <a className="text-accent hover:underline" href={selectedAgentManifest.documentation_url} rel="noreferrer" target="_blank">打开文档</a>}
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <button className={cn("rounded-md border px-3 py-1.5 text-xs", "bg-surface", "text-ink", "border-line-strong")} onClick={() => setArea("settings")} type="button">打开设置</button>
+                  <button className={cn("rounded-md border px-3 py-1.5 text-xs", "bg-surface", "text-ink", "border-line-strong")} onClick={() => enterArea("settings")} type="button">打开设置</button>
                   <button className={cn("rounded-md border px-3 py-1.5 text-xs", "bg-surface", "text-ink", "border-line-strong")} onClick={() => void detectSelectedAgent()} type="button">重新检测</button>
                   <button className={cn("rounded-md border px-3 py-1.5 text-xs", "bg-accent", "text-accent-ink", "border-line-strong", !selectedAgentSetup?.can_select_default && "opacity-50")} disabled={!selectedAgentSetup?.can_select_default} onClick={() => void setSelectedAgentDefault()} type="button">设为默认</button>
                 </div>
@@ -1147,12 +1311,12 @@ export function Workbench() {
             </div>
           </div>
         ) : (
-          <div className="flex min-h-0 flex-1 items-center justify-center px-8 pb-20">
+          <div className="cb-welcome flex min-h-0 flex-1 items-center justify-center px-8 pb-20">
             <div className="w-full max-w-[760px]">
               <div className="mb-7 text-center">
-                <div className={cn("mx-auto mb-4 grid size-10 place-items-center rounded-md border", "bg-accent", "text-accent-ink", "border-line-strong")}>{selectedAgent ? <BrandAgentIcon agentId={selectedAgent.agent_id} className="size-[18px]" /> : <PixelMark className="size-5" />}</div>
+                <div className={cn("cb-seal mx-auto mb-7 grid size-10 place-items-center rounded-md border", "bg-accent", "text-accent-ink", "border-line-strong")}>{selectedAgent ? <BrandAgentIcon agentId={selectedAgent.agent_id} className="size-[18px]" /> : <PixelMark className="size-5" />}</div>
                 <h1 className={cn("font-brand text-2xl font-normal leading-none tracking-normal", "text-ink")}>{selectedAgent ? selectedAgent.display_name : "CodeBridge"}</h1>
-                <p className={cn("mt-2 text-xs", "text-muted")}>{selectedAgent ? "创建 Session，或直接输入目标" : "选择一个可用的 Agent"}</p>
+                <p className={cn("mt-2 text-xs", "text-muted")}>{selectedAgent ? "输入目标，开始新会话" : "选择一个可用的 Agent"}</p>
               </div>
               <Composer
                 key={nativeComposerEpoch}
@@ -1202,6 +1366,7 @@ export function Workbench() {
                 {!loadingSession && showProviderHistoryAboveTimeline && <div className="mb-5">{providerHistorySurface}</div>}
                 {loadingSession ? <LoadingConversation /> : sessionView && hasTimeline ? (
                   <SessionTimeline
+                    agent={selectedAgent}
                     activeRunId={sessionView.snapshot.runtime.active_run?.run_id ?? null}
                     approvalStatusOverrides={approvalStatusOverrides}
                     hasEarlier={sessionView.snapshot.timeline.previous_cursor !== null}
@@ -1217,7 +1382,7 @@ export function Workbench() {
                 ) : providerHistorySurface ? <div className="flex min-h-[42vh] items-center justify-center">
                   <div className="w-full max-w-[680px]">{providerHistorySurface}</div>
                 </div> : <div aria-label="Empty Session" className="flex min-h-[42vh] flex-col items-center justify-center text-center">
-                  <div className={cn("mb-4 grid size-10 place-items-center rounded-md border", "bg-accent", "text-accent-ink", "border-line-strong")}>{selectedAgent ? <BrandAgentIcon agentId={selectedAgent.agent_id} className="size-[18px]" /> : <PixelMark className="size-5" />}</div>
+                  <div className={cn("cb-seal mb-7 grid size-10 place-items-center rounded-md border", "bg-accent", "text-accent-ink", "border-line-strong")}>{selectedAgent ? <BrandAgentIcon agentId={selectedAgent.agent_id} className="size-[18px]" /> : <PixelMark className="size-5" />}</div>
                   <h2 className={cn("font-brand text-xl font-normal tracking-[-0.02em]", "text-ink")}>{selectedSession.title || (selectedAgent ? `${selectedAgent.display_name} Session` : "Session")}</h2>
                   <p className={cn("mt-2 text-xs", "text-muted")}>输入目标开始当前 Session</p>
                 </div>}
@@ -1279,7 +1444,9 @@ export function Workbench() {
         )}
       </main>
 
+      {decision}
       {paletteOpen && <CommandPalette
+        onArea={enterArea}
         agents={agents}
         canCreate={Boolean(selectedAgent && selectedAgent.status === "healthy")}
         onClose={() => setPaletteOpen(false)}
@@ -1287,7 +1454,7 @@ export function Workbench() {
         onSelectAgent={(id) => { selectAgent(id); }}
         onSelectSession={selectSession}
         onToggleTheme={toggleTheme}
-        sessions={sessions.filter((session) => session.agent_id === selectedAgentId && !session.archived_at)}
+        sessions={sessions}
       />}
       <input className="hidden" multiple onChange={(event) => { if (event.target.files) void addFiles(event.target.files); event.target.value = ""; }} ref={fileInput} type="file" />
       {nativeReview && nativeReview.sessionId === selectedSessionId && (
@@ -1302,22 +1469,6 @@ export function Workbench() {
       {notice && <div className={cn("fixed bottom-6 right-6 z-50 flex items-center gap-2 rounded-md border px-3 py-2 text-xs", notice.kind === "error" ? cn("bg-danger-soft", "text-danger", "border-line-strong") : cn("bg-surface", "text-ink", "border-line-strong"), "shadow-panel")} role="status">{notice.kind === "error" && <X className="size-3.5 shrink-0" />}{notice.text}</div>}
     </div>
   );
-}
-
-/** Pixel-dissolve wipe shown briefly when switching agents: a grid of cells
- *  fading in with pseudo-random delays, then out — opacity only. */
-function PixelWipe({ seed }: { seed: number }) {
-  const [on, setOn] = useState(false);
-  const [out, setOut] = useState(false);
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => setOn(true));
-    const timer = window.setTimeout(() => setOut(true), 400);
-    return () => { cancelAnimationFrame(frame); window.clearTimeout(timer); };
-  }, []);
-  const delays = useMemo(() => Array.from({ length: 60 }, (_, index) => ((index * 73 + seed * 191) % 37) * 8), [seed]);
-  return <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-30 grid grid-cols-10 grid-rows-6">
-    {delays.map((delay, index) => <span className={cn("bg-canvas transition-opacity duration-150", on && !out ? "opacity-100" : "opacity-0")} key={index} style={{ transitionDelay: `${out ? 0 : delay}ms` }} />)}
-  </div>;
 }
 
 function readTheme(): Theme {

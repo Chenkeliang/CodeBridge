@@ -14,7 +14,7 @@ const PopoverContent = React.forwardRef<
   PopoverContentProps
 >(({ align = "center", className, sideOffset = 6, surface = "solid", ...props }, ref) => (
   <PopoverPrimitive.Portal>
-    <PopoverPrimitive.Content
+    <PopoverPrimitive.Content data-visual="popover"
       align={align}
       className={cn(
         "z-50 rounded-lg border p-3 outline-none shadow-lg data-[state=closed]:animate-out data-[state=open]:animate-in data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",

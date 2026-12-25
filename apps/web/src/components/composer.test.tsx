@@ -263,7 +263,11 @@ it("keeps files and Workspace in plus while grouping model controls", () => {
     expect(document.body.textContent).toContain("插入 Workspace 上下文");
     expect(document.body.textContent).toContain("添加 Workspace");
     click([...document.body.querySelectorAll("button")].find((button) => button.textContent?.includes("添加文件")) ?? null);
+    expect(document.body.textContent).not.toContain("添加文件");
+    click(view.host.querySelector('button[aria-label="Composer actions"]'));
     click([...document.body.querySelectorAll("button")].find((button) => button.textContent?.includes("插入 Workspace 上下文")) ?? null);
+    expect(document.body.textContent).not.toContain("添加文件");
+    click(view.host.querySelector('button[aria-label="Composer actions"]'));
     click([...document.body.querySelectorAll("button")].find((button) => button.textContent?.includes("添加 Workspace")) ?? null);
     expect(view.props.onFiles).toHaveBeenCalledOnce();
     expect(view.props.onContextOpen).toHaveBeenCalledWith(true);

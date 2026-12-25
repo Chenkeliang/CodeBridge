@@ -14,7 +14,7 @@
 | FE-COMP-001 | MUST | test:workbench-component-policy | 下拉一律使用 shadcn Select 原语,禁止原生 `<select>` |
 | FE-COMP-002 | MUST | test:workbench-component-policy | `/` 与 `@` 弹层渲染在输入区之外(绝对定位于 Composer 上方),不挤压输入框 |
 | FE-COMP-003 | MUST | test:workbench-component-policy | 思考/进度与最终回答分离渲染;Work 默认折叠、可展开 |
-| FE-COMP-004 | MUST | review | 品牌像素标记(PixelMark)与 `public/brand/*.svg` 保持同一图形 |
+| FE-COMP-004 | MUST | review | 品牌折叠链路标记(PixelMark)与 `public/brand/*.svg` 保持同一图形 |
 | FE-MOTION-001 | MUST | review | 动效只用 opacity/transform;唯一例外是审批卡的 stroke-dashoffset 走线(DESIGN.md §8) |
 | FE-MOTION-002 | MUST | review | 尊重 `prefers-reduced-motion`:主题切换与装饰动画降级为瞬时 |
 | FE-A11Y-001 | MUST | review | 交互目标 ≥32px;按钮具备可读 aria-label;装饰 SVG 用 aria-hidden |
@@ -24,7 +24,7 @@
 | FE-STATE-003 | MUST | test:workbench-component-policy | 对话自动滚动仅在贴底时跟随,并提供回到最新入口 |
 | FE-I18N-001 | SHOULD | review | 界面文案统一中文;技术名词(Session/Run/Agent)保留英文 |
 | FE-TYPE-001 | MUST | test:workbench-component-policy | 字体只经 `--font-brand` / `--font-mono` token;页面级标题(面板头、设置页等)统一 `font-brand text-lg tracking-[-0.035em]` |
-| FE-TYPE-002 | MUST | review | `font-brand` 的 CJK 回退直接到系统黑体,不经等宽字体(token 内已内建);拉丁像素字形只用于品牌字标与标题,不用于正文 |
+| FE-TYPE-002 | MUST | review | `font-brand` 的 CJK 回退直接到系统黑体,不经等宽字体(token 内已内建);品牌字形用于产品标识和标题,正文使用系统 UI 字体 |
 | FE-TYPE-003 | MUST | test:workbench-component-policy | 眉标统一 `font-brand text-xs font-normal uppercase tracking-[0.1em]`;卡片头统一 `text-xs font-semibold`;禁止第三套变体 |
 
 ## ARCH — 后端架构

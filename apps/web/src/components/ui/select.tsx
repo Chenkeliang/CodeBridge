@@ -11,7 +11,7 @@ const SelectTrigger = React.forwardRef<
   React.ElementRef<typeof SelectPrimitive.Trigger>,
   React.ComponentPropsWithoutRef<typeof SelectPrimitive.Trigger>
 >(({ className, children, ...props }, ref) => (
-  <SelectPrimitive.Trigger
+  <SelectPrimitive.Trigger data-visual="trigger"
     className={cn(
       "flex h-9 w-fit items-center justify-between gap-2 whitespace-nowrap rounded-md border px-3 py-2 text-sm outline-none transition-colors focus-visible:ring-2 disabled:pointer-events-none disabled:opacity-50 [&>span]:truncate",
       className,
@@ -56,7 +56,7 @@ const SelectContent = React.forwardRef<
   SelectContentProps
 >(({ className, children, position = "popper", surface = "solid", ...props }, ref) => (
   <SelectPrimitive.Portal>
-    <SelectPrimitive.Content
+    <SelectPrimitive.Content data-visual="select"
       className={cn(
         "relative z-50 max-h-[var(--radix-select-content-available-height)] min-w-[8rem] overflow-hidden rounded-lg border shadow-lg data-[state=closed]:animate-out data-[state=open]:animate-in data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
         surface === "frosted" ? "surface-frosted" : "bg-surface",
@@ -81,7 +81,7 @@ const SelectItem = React.forwardRef<
   React.ElementRef<typeof SelectPrimitive.Item>,
   React.ComponentPropsWithoutRef<typeof SelectPrimitive.Item>
 >(({ className, children, ...props }, ref) => (
-  <SelectPrimitive.Item
+  <SelectPrimitive.Item data-visual="option"
     className={cn(
       "relative flex w-full cursor-default select-none items-center rounded-md py-2 pl-8 pr-3 text-xs outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
       className,

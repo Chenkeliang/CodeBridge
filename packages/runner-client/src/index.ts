@@ -190,6 +190,13 @@ export class RunnerClient {
     return this.requestSetup<TaskSkillCatalogSnapshot>("/skills/selection");
   }
 
+  async checkTaskDependencies(input: { agentId: string; skills: string[]; cli: string[] }) {
+    return this.requestSetup<{ cli: Array<{ name: string; available: boolean }>; mcp: string[]; internalMcp: boolean }>("/tasks/dependencies", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+      signal: AbortSignal.timeout(10_000),
+    });
+  }
+
   async addSkillSource(sourcePath: string): Promise<SkillCatalogSnapshot> {
     return this.requestSetup<SkillCatalogSnapshot>("/skills/sources", {
       method: "POST",

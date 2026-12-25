@@ -437,3 +437,22 @@ it("logs only a verified Run, safe command label, status and elapsed time", asyn
     ]);
   } finally { log.mockRestore(); }
 });
+
+it("uses only the bound followup source and drops results after revocation", async () => {
+  let current = true, revoke = false;
+  const scope = {chatId:"oc_example",topicId:"om_root",sourceMessageId:"om_source",creatorId:"ou_user"};
+  const readFeishuCli = vi.fn(), readFollowupThread = vi.fn(async () => {
+    if (revoke) current = false;
+    return {ok:true};
+  });
+  const {bridge} = makeApp({readFeishuCli, readFollowupThread});
+  const app = createOutboundApp(bridge, TOKEN, {
+    workItemStore: {getRun: () => ({id:"run_example",status:"running"})} as unknown as SqliteEventStore,
+    followupSource: () => current ? scope : undefined,
+  });
+  const query = () => app.request(post("/v1/feishu-cli/exec", {runId:"run_example",args:["im","+chat-messages-list"]}));
+  expect((await query()).status).toBe(200);
+  revoke = true;
+  expect((await query()).status).toBe(403);
+  expect(readFeishuCli).not.toHaveBeenCalled();
+});

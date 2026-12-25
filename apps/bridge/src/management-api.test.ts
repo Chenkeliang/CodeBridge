@@ -47,6 +47,173 @@ function fixture(connectionFactory?: (store: ConfigStore) => ChannelConnections)
   return { root, dataDir, store, app, members, chats, sources, request, snapshot, runbook };
 }
 
+describe("system settings in the local management app", () => {
+  const reactions = { investigating: "OnIt", waiting: "OneSecond", resolved: "DONE", no_action: "CrossMark", blocked: "Sigh" };
+
+  it("projects only the allowed fields, never raw connection details or executable arguments", async () => {
+    const f = fixture();
+    f.store.update(config => {
+      config.feishu.domain = "https://example.invalid/private";
+      config.backends.codex!.acpCommand = "/private/fixture-adapter";
+      config.backends.codex!.acpArgs = ["fixture-arg-secret"];
+      config.backends.codex!.acpConfig = { example: "fixture-meta-secret" };
+      config.runner.url = "https://example.invalid/fixture-url-secret";
+      config.orchestration = { mcpServers: { sample: { transport: "stdio", enabled: true, command: "hidden-cmd" } } };
+      return config;
+    });
+    const response = await f.request("/system");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const raw = await response.text();
+    expect(raw).not.toMatch(/fixture-(feishu|telegram|arg|url|meta)-secret|fixture-management-runner|fixture-adapter|example\.invalid|hidden-cmd|runbookPath|UNIT_RUNNER_SECRET|ou_fixture_old/);
+    const data = JSON.parse(raw);
+    expect(data.settings.runnerHost).toMatchObject({ maxConcurrentRuns: 4, acpPostStopProbeMs: 8000 });
+    expect(data.settings.runnerHost).not.toHaveProperty("listen");
+    expect(data.settings.session).toMatchObject({ maxQueuedTurns: 100, autoRotate: { enabled: true, idleHours: 12 } });
+    expect(data.maintenance).toMatchObject({ runnerTokenSource: "env", mcpServerCount: 1, runnerLocal: false, bridgePort: 19790 });
+    expect(data.restartRequired).toEqual([]);
+    expect(data.revision).toBe((await f.snapshot()).revision);
+  });
+
+  it("previews without saving or notifying, applies only selected settings and preserves secrets and unrelated fields", async () => {
+    const f = fixture(), spy = vi.fn();
+    f.store.update(config => {
+      config.workspaces = { root: f.root, named: { demo: f.dataDir } };
+      config.orchestration = { session: { maxQueuedTurns: 50, autoRotate: { maxContextRatio: 0.7 } } };
+      return config;
+    });
+    const original = fs.readFileSync(f.store.path, "utf8");
+    const before = await f.snapshot();
+    f.store.onChange(spy);
+    const patch = {
+      session: { maxQueuedTurns: 88, autoRotate: { idleHours: 0 } },
+      runnerHost: { maxConcurrentRuns: 6, acpDrainBackgroundWork: false, acpPromptTimeoutMs: 1234 },
+      feishu: { respondToMentionAll: true }, telegram: { pollingTimeoutSec: 45 },
+      alertMonitor: { statusReactions: reactions, maxConcurrent: 3, pollIntervalMs: 5000 },
+      backends: { codex: { strictModel: true, effort: "high", model: "example/model-x" } },
+      workspaces: { default: f.dataDir },
+    };
+    const preview = await f.request("/system/validate", "POST", patch, before.revision);
+    expect(preview.status).toBe(200);
+    const projected = await preview.json() as any;
+    expect(projected.settings).toMatchObject(patch);
+    expect(projected.restartRequired).toEqual(["bridge", "runner"]);
+    expect(projected.revision).toBe(before.revision);
+    expect(fs.readFileSync(f.store.path, "utf8")).toBe(original);
+    expect(spy).not.toHaveBeenCalled();
+    const saved = await f.request("/system", "PATCH", patch, before.revision);
+    expect(saved.status).toBe(200);
+    const written = await saved.json() as any;
+    expect(written.revision).not.toBe(before.revision);
+    expect(written.settings).toEqual(projected.settings);
+    expect(spy).toHaveBeenCalledOnce();
+    expect(await (await f.request("/system")).json()).toEqual(written);
+    const disk = parse(fs.readFileSync(f.store.path, "utf8"));
+    expect(disk.feishu).toMatchObject({ appSecret: "env:UNIT_FEISHU_SECRET", policy: { requireMention: true, respondToMentionAll: true, groupAllowlist: ["oc_fixture"] } });
+    expect(disk.telegram.botToken).toBe("env:UNIT_TELEGRAM_SECRET");
+    expect(disk.runner.token).toBe("env:UNIT_RUNNER_SECRET");
+    expect(disk.orchestration.session.autoRotate).toMatchObject({ idleHours: 0, maxContextRatio: 0.7 });
+    expect(disk.feishu.alertMonitor.groups[0].runbookPath).toBe(f.runbook);
+    expect(disk.workspaces.named.demo).toBe(f.dataDir);
+    expect(disk.backends.codex.type).toBe("codex");
+    const clear = await f.request("/system", "PATCH", { alertMonitor: { statusReactions: null }, backends: { codex: { model: "" } }, workspaces: { default: "" } }, written.revision);
+    expect(clear.status).toBe(200);
+    expect(f.store.get().feishu.alertMonitor?.statusReactions).toBeUndefined();
+    expect(f.store.get().backends.codex!.model).toBeUndefined();
+    expect(f.store.get().workspaces?.default).toBeUndefined();
+  });
+
+  it("rejects arbitrary properties, credential injection, unknown profiles and invalid bounds without partial updates", async () => {
+    const f = fixture(), before = await f.snapshot();
+    const original = fs.readFileSync(f.store.path, "utf8");
+    for (const bad of [
+      { runner: { token: "fixture-attack-secret" } }, { access: { superAdmin: "ou_other" } },
+      { runnerHost: { listen: "0.0.0.0:9000" } }, { runnerHost: { acpPermissionPolicy: "auto_allow" } },
+      { runnerHost: { maxConcurrentRuns: 0 } }, { runnerHost: { acpNoOutputTimeoutMs: 2147483648 } },
+      { backends: { codex: { acpCommand: "ignored" } } }, { backends: { other: { model: "x" } } },
+      { backends: { codex: { model: "https://example.invalid/fixture-attack-secret" } } },
+      { backends: JSON.parse('{"__proto__":{"effort":"max"}}') }, { workspaces: { default: "/not-configured" } },
+      { feishu: { appSecret: "fixture-attack-secret" } }, { telegram: { pollingTimeoutSec: 51 } },
+      { session: { autoRotate: { idleHours: -1 } } }, { session: { maxQueuedTurns: 1001 } },
+      { session: { autoRotate: { maxContextRatio: 0.8 } } }, { alertMonitor: { maxConcurrent: 11 } },
+      { alertMonitor: { groups: [] } }, { alertMonitor: { statusReactions: { ...reactions, failed: "bad" } } },
+      { alertMonitor: { statusReactions: { ...reactions, waiting: "OnIt" } } },
+      { alertMonitor: { statusReactions: { ...reactions, waiting: "invalid-key" } } },
+    ]) {
+      const res = await f.request("/system", "PATCH", { session: { maxQueuedTurns: 2 }, ...bad }, before.revision);
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+      expect(await res.text()).not.toContain("fixture-attack-secret");
+    }
+    expect(fs.readFileSync(f.store.path, "utf8")).toBe(original);
+  });
+
+  it("rechecks the revision after reading a body, including concurrent saves and out-of-band changes", async () => {
+    const f = fixture(), { revision } = await f.snapshot();
+    const responses = await Promise.all([11,12].map(maxQueuedTurns => f.request("/system", "PATCH", { session: { maxQueuedTurns } }, revision)));
+    expect(responses.map(r => r.status).sort()).toEqual([200,409]);
+    const { revision: next } = await f.snapshot();
+    const disk = parse(fs.readFileSync(f.store.path, "utf8"));
+    disk.orchestration.session.maxQueuedTurns = 33;
+    fs.writeFileSync(f.store.path, stringify(disk));
+    expect((await f.request("/system/validate", "POST", { session: { maxQueuedTurns: 40 } }, next)).status).toBe(409);
+    expect((await f.request("/system","PATCH",{feishu:{respondToMentionAll:true}})).status).toBe(409);
+    expect(f.store.get().orchestration?.session?.maxQueuedTurns).toBe(33);
+  });
+
+  it("validates Pi preferences by profile type and keeps legacy fields readable", async () => {
+    const f = fixture();
+    f.store.update(config => {
+      config.backends.custom = { type: "pi-sdk", model: "legacy", strictModel: true };
+      return config;
+    });
+    const before = await (await f.request("/system")).json() as any;
+    expect(before.settings.backends.custom).toMatchObject({ model: "legacy", strictModel: true });
+    for (const invalid of [{ model: "single" }, { model: "provider/" }, { model: "provider:" },
+      { model: "provider:/model" }, { strictModel: false }, { strictModel: true }, { effort: "unknown" }]) {
+      const change = { backends: { custom: invalid } };
+      expect((await f.request("/system/validate", "POST", change, before.revision)).status).toBe(400);
+      expect((await f.request("/system", "PATCH", change, before.revision)).status).toBe(400);
+    }
+    expect((await f.snapshot()).revision).toBe(before.revision);
+    for (const model of ["provider/model", "provider:model", "provider/org/model:tag", ""]) {
+      const change = { backends: { custom: { model, effort: model ? "high" : "" } } };
+      const res = await f.request("/system", "PATCH", change, (await f.snapshot()).revision);
+      expect(res.status).toBe(200);
+      expect(f.store.get().backends.custom).toEqual(model
+        ? { type: "pi-sdk", model, effort: "high", strictModel: true }
+        : { type: "pi-sdk", strictModel: true });
+    }
+  });
+
+  it("requires authenticated local requests and does not return parser details", async () => {
+    const f = fixture(), { revision } = await f.snapshot();
+    const headers = { authorization: "Bearer fixture-management-runner", "if-match": revision };
+    const route = "/v1/management/system";
+    expect((await f.app.request(route)).status).toBe(401);
+    expect((await f.app.request("https://remote.example" + route, { headers })).status).toBe(403);
+    expect((await f.app.request(route, { headers: { ...headers, "x-codebridge-run-id": "run_example" } })).status).toBe(403);
+    expect((await f.request("/system","PATCH",{},revision,"https://remote.example")).status).toBe(403);
+    fs.writeFileSync(f.store.path, "feishu: [fixture-do-not-echo");
+    const response = await f.request("/system");
+    expect(response.status).toBe(400);
+    expect(await response.text()).not.toContain("fixture-do-not-echo");
+  });
+
+  it("keeps disabled channels absent, respects the host listen override and accepts live-only patches", async () => {
+    vi.stubEnv("RUNNER_LISTEN", "127.0.0.1:18788");
+    const f = fixture();
+    f.store.update(config => { delete config.telegram; delete config.feishu.alertMonitor; return config; });
+    const snap = await (await f.request("/system")).json() as any;
+    expect(snap.settings).toMatchObject({ telegram: null, alertMonitor: null });
+    expect(snap.maintenance.environmentManaged).toContain("RUNNER_LISTEN");
+    for (const diff of [{ runnerHost: { maxConcurrentRuns: 2 } }, { telegram: { pollingTimeoutSec: 40 } }, { alertMonitor: { enabled: true } }])
+      expect((await f.request("/system", "PATCH", diff, snap.revision)).status).toBe(400);
+    const next = await f.request("/system", "PATCH", { session: { autoRotate: { enabled: false } }, feishu: { respondToMentionAll: true } }, snap.revision);
+    expect(next.status).toBe(200);
+    expect(await next.json()).toMatchObject({ restartRequired: [] });
+  });
+});
+
 describe("local channel/task management", () => {
   it("scopes delegated operations to an administrator and never changes the host owner from the web form", async () => {
     const f = fixture(), before = await f.snapshot();
@@ -139,17 +306,44 @@ describe("local channel/task management", () => {
     expect((await f.request("/alerts/oc_fixture/rules")).status).toBe(200);
     expect((await f.request("/alerts/oc_fixture/rules?file=../../../outside.md")).status).toBe(400);
   });
-  it("enables one alert in a globally paused monitor without enabling other groups", async () => {
+  it("keeps group preferences separate from a paused global monitor and restores them on resume", async () => {
     const f = fixture();
-    f.store.update((config) => { config.feishu.alertMonitor!.enabled = false;
-      config.feishu.alertMonitor!.groups.push({ chatId: "oc_other", senderAppIds: ["cli_other"], approverOpenIds: ["ou_other"] }); return config; });
+    f.store.update((config) => {
+      const groups = config.feishu.alertMonitor!.groups;
+      groups[0]!.enabled = false;
+      groups.push({ chatId: "oc_other", senderAppIds: ["cli_other"], approverOpenIds: ["ou_other"] });
+      return config;
+    });
+    const initial = await f.snapshot();
+    expect((await f.request("/system", "PATCH", { alertMonitor: { enabled: false } }, initial.revision)).status).toBe(200);
     const before = await f.snapshot();
+    expect(before.alertMonitorEnabled).toBe(false);
     expect(before.alerts.every((group: { enabled: boolean }) => !group.enabled)).toBe(true);
+    expect(before.alerts[0].groupEnabled).toBe(false);
+    expect(before.alerts[1].groupEnabled).toBe(true);
     const response = await f.request("/alerts/oc_fixture", "PUT", { ...before.alerts[0], enabled: true }, before.revision);
     expect(response.status).toBe(200);
     const after = await response.json() as any;
-    expect(after.alerts.find((group: { chatId: string }) => group.chatId === "oc_fixture").enabled).toBe(true);
-    expect(after.alerts.find((group: { chatId: string }) => group.chatId === "oc_other").enabled).toBe(false);
+    expect(after.alertMonitorEnabled).toBe(false);
+    expect(after.alerts).toMatchObject([{ enabled: false, groupEnabled: true }, { enabled: false, groupEnabled: true }]);
+    expect(parse(fs.readFileSync(f.store.path, "utf8")).feishu.alertMonitor.enabled).toBe(false);
+    expect((await f.request("/system", "PATCH", { alertMonitor: { enabled: true } }, after.revision)).status).toBe(200);
+    expect((await f.snapshot()).alerts).toMatchObject([{ enabled: true }, { enabled: true }]);
+  });
+  it("initializes monitoring on first group creation without overwriting a later global pause", async () => {
+    const f = fixture();
+    const [group] = (await f.snapshot()).alerts;
+    f.store.update(config => { delete config.feishu.alertMonitor; return config; });
+    const empty = await f.snapshot();
+    expect(empty.alertMonitorEnabled).toBeUndefined();
+    const first = await f.request("/alerts/oc_fixture", "PUT", group, empty.revision);
+    expect(await first.json()).toMatchObject({ alertMonitorEnabled: true, alerts: [{ enabled: true, groupEnabled: true }] });
+    f.store.update(config => { config.feishu.alertMonitor!.enabled = false; return config; });
+    const added = await f.request("/alerts/oc_other", "PUT", { ...group, enabled: false }, (await f.snapshot()).revision);
+    expect(await added.json()).toMatchObject({
+      alertMonitorEnabled: false,
+      alerts: [{ chatId: "oc_fixture", enabled: false, groupEnabled: true }, { chatId: "oc_other", enabled: false, groupEnabled: false }],
+    });
   });
   it("changes publisher destinations without rotating the caller token", async () => {
     const f = fixture(); const token = "fixture-publisher-value-unchanged";
@@ -230,6 +424,49 @@ it("discovers named bot groups without expanding existing allowed chats", async 
   expect(f.store.get().feishu.policy!.groupAllowlist).toEqual(["oc_fixture"]);
   f.store.update((config) => { config.access = { allowedChats: ["oc_other"] }; return config; });
   expect((await (await f.request("/feishu/chats")).json() as any).chats).toEqual([]);
+});
+it.each([
+  { access: ["oc_other"], policy: ["oc_fixture"], visible: [] },
+  { access: ["oc_extra", "oc_fixture"], policy: ["oc_other", "oc_fixture"], visible: ["oc_fixture"] },
+  { access: ["oc_fixture", "oc_other"], policy: undefined, visible: ["oc_fixture", "oc_other"] },
+  { access: ["oc_fixture"], policy: [], visible: ["oc_fixture"] },
+  { access: [], policy: ["oc_fixture"], visible: ["oc_fixture"] },
+  { access: undefined, policy: ["oc_fixture"], visible: ["oc_fixture"] },
+  { access: undefined, policy: [], visible: [] },
+  { access: [], policy: [], visible: [] },
+])("preserves independent Feishu filters on reply edits ($access / $policy)", async ({ access, policy, visible }) => {
+  const f = fixture();
+  f.store.update(config => {
+    config.access = { allowedChats: access };
+    config.feishu.policy!.groupAllowlist = policy;
+    return config;
+  });
+  const before = await f.snapshot();
+  expect(before.channels[0].allowedChats).toEqual(visible);
+  const res = await f.request("/channels/feishu", "PATCH", {
+    ...before.channels[0], allowedChats: [...visible].reverse(), requireMention: false,
+  }, before.revision);
+  expect(res.status).toBe(200);
+  const saved = f.store.reload();
+  expect(saved.feishu.policy?.requireMention).toBe(false);
+  expect(saved.access?.allowedChats).toEqual(access);
+  expect(saved.feishu.policy?.groupAllowlist).toEqual(policy);
+  if (access?.length && policy?.length && !visible.length) {
+    expect(await (await f.request("/feishu/chats")).json()).toEqual({ chats: [] });
+    expect((await f.request("/feishu/members/oc_fixture")).status).toBe(403);
+    expect((await f.request("/feishu/members/oc_other")).status).toBe(403);
+  }
+});
+it("synchronizes both Feishu filters only for explicit changes to the visible set", async () => {
+  const f = fixture();
+  for (const allowedChats of [["oc_other"], []]) {
+    const before = await f.snapshot();
+    const response = await f.request("/channels/feishu", "PATCH", { ...before.channels[0], allowedChats }, before.revision);
+    expect(response.status).toBe(200);
+    const saved = f.store.reload();
+    expect(saved.access?.allowedChats).toEqual(allowedChats);
+    expect(saved.feishu.policy?.groupAllowlist).toEqual(allowedChats);
+  }
 });
 it("loads members and observed bot sources for a joined group when chat access is open", async () => {
   const f = fixture(); f.store.update((config) => { config.feishu.policy!.groupAllowlist = []; return config; });

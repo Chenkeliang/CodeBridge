@@ -1,10 +1,10 @@
-# AGNET Design System
+# CodeBridge Workbench
 
 - Version: `1.0.0`
 - Status: `Implementation baseline`
 - Updated: `2026-08-14`
 - Product: Multi-agent conversation workbench
-- Themes: `Paper Lime` / `Carbon Vermilion`
+- Themes: `Paper Jade` / `Carbon Jade`
 - Reference viewport: `1440 × 900`
 - Design controls: `DESIGN_VARIANCE 3` / `MOTION_INTENSITY 4` / `VISUAL_DENSITY 6`
 
@@ -20,7 +20,11 @@ DESIGN.md → Semantic Tokens → shadcn Base Components → Feature Components 
 
 ## 1. 产品目标
 
-AGNET 是面向开发者的多 Agent 对话工作台。用户可以在 Pi、Codex、Cursor、Claude Code、OpenCode 和后续注册的 Agent 之间切换，并为每个 Agent 管理多个独立 Session。
+工作台默认打开运行总览。桌面使用横向顶栏。会话列表按需居中打开，在列表顶部切换 Agent。手机底栏固定四个工作入口和「更多」。按 ⌘K 或 Ctrl+K 搜索会话、Agent、任务和配置分组。
+
+拓扑按实际连接和 Agent 状态绘制。桥体由多层立体曲面投影构成，指针控制视角，悬停或聚焦点亮线路。流光是方向示意，不代表实时流量。观察到当前会话的新运行时，只强调对应 Agent。支持放大、暂停、页面不可见时停止以及系统减少动态效果。新增和活跃会话统计分别按未归档会话的创建和最近更新时间分桶，不代表请求总量。
+
+用户可以在 Pi、Codex、Cursor、Claude Code、OpenCode 和后续注册的 Agent 之间切换，并为每个 Agent 管理多个独立 Session。
 
 核心任务顺序：
 
@@ -61,18 +65,18 @@ Running、Needs approval、Offline、Failed 必须同时由文字以及圆点或
 
 | Theme | 主色 | 气质 | 使用环境 |
 | --- | --- | --- | --- |
-| `Paper Lime` | 白 + 荧光绿 `#CCFF00` | 清晰、轻盈、精确 | 明亮环境、日间工作 |
-| `Carbon Vermilion` | 碳黑 + 赤金 `#FF683D` | 沉稳、专注、技术感 | 暗光环境、长时间编码 |
+| `Paper Jade` | 瓷白 + 松绿 `#155941` | 清晰、轻盈、精确 | 明亮环境、日间工作 |
+| `Carbon Jade` | 石墨黑 + 玉绿 `#9BDBBC` | 沉稳、专注、技术感 | 暗光环境、长时间编码 |
 
 ### 2.1 明确禁止
 
 - 不使用纯黑 `#000000`。
 - 不使用紫蓝色 AI 渐变。
-- 例外：Agent 品牌标识色（`agnet.agent-*`）仅允许用于 3px 身份条（Rail 选中态与 Session Header），不得用于背景、文字或其他组件。
+- 例外：Agent 品牌标识色（`agnet.agent-*`）仅允许用于 3px 身份条（会话身份标识），不得用于背景、文字或其他组件。
 - 不使用外发光、霓虹阴影或彩色光晕。
 - 不使用大面积渐变文字。
 - 不使用全局玻璃拟态。
-- 局部磨砂仅允许用于 Composer、Popover、Select、命令/上下文浮层和 Command Palette；Agent Rail、Session Panel、Header、对话画布、Timeline 内容和普通卡片保持不透明。
+- 局部磨砂仅允许用于 Composer、Popover、Select、命令/上下文浮层和 Command Palette；主导航、Session Panel、Header、对话画布、Timeline 内容和普通卡片保持不透明。
 - 不使用圆角过大的玩具感胶囊容器。
 - 不使用 Emoji 代替图标。
 - 不用字母方块伪造 Agent Logo；已知 Agent 使用对应品牌图形，未知 Agent 使用统一通用图标。
@@ -85,64 +89,64 @@ Running、Needs approval、Offline、Failed 必须同时由文字以及圆点或
 ### 3.1 实现约束
 
 - Token 名称使用 `agnet.{role}`，页面只消费语义角色。
-- 颜色与阴影 Token 在 `src/index.css` 中以 CSS 自定义属性（`--agnet-{role}`）定义：`Paper Lime` 挂在 `:root`，`Carbon Vermilion` 挂在 `[data-theme="carbon"]`，通过 `@theme inline` 暴露为 Tailwind 语义 Utility（`bg-surface`、`text-ink`、`border-line`、`shadow-panel` 等）。主题由应用根节点的 `data-theme` 属性切换；`index.html` 内联脚本在首帧前从 localStorage/系统偏好恢复主题，避免启动闪屏。
+- 颜色与阴影 Token 在 `src/index.css` 中以 CSS 自定义属性（`--agnet-{role}`）定义：`Paper Jade` 挂在 `:root`，`Carbon Jade` 挂在 `[data-theme="carbon"]`，通过 `@theme inline` 暴露为 Tailwind 语义 Utility（`bg-surface`、`text-ink`、`border-line`、`shadow-panel` 等）。主题由应用根节点的 `data-theme` 属性切换；`index.html` 内联脚本在首帧前从 localStorage/系统偏好恢复主题，避免启动闪屏。
 - `src/index.css` 允许 Tailwind 框架入口、字体、语义 Token、跨组件 motion/accessibility 规则，以及 ProseMirror 等第三方编辑器所需的严格作用域样式；业务布局仍由 Tailwind Utility 与 shadcn 基础组件实现，不新增全局无作用域选择器、CSS Module 或 styled-components。
 - 组件内部禁止直接写原始颜色或 TS Class Map；阴影透明度除外。组件之间不再传递 `theme` 属性来改变颜色（Mermaid 等需要 JS 感知主题的第三方渲染除外）。
 - 数值尺寸必须来自本节的间距、圆角、字号或组件尺寸。
 
-### 3.2 Paper Lime
+### 3.2 Paper Jade
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `agnet.canvas` | `#F6F7F4` | 应用画布 |
-| `agnet.sidebar` | `#FBFCFA` | 左侧导航 |
+| `agnet.canvas` | `#F5F8F7` | 应用画布 |
+| `agnet.sidebar` | `#FBFDFC` | 顶部导航 |
 | `agnet.surface` | `#FFFFFF` | 对话区、浮层和面板 |
-| `agnet.surfaceSoft` | `#EEF1EB` | 次级控件 |
-| `agnet.surfaceTint` | `#F2F4EF` | 代码、Diff 和分组底色 |
+| `agnet.surfaceSoft` | `#EBF1EE` | 次级控件 |
+| `agnet.surfaceTint` | `#F1F5F3` | 代码、Diff 和分组底色 |
 | `agnet.overlay` | `#FFFFFF` | Composer 与浮动交互层；Paper 使用 94% 强度 |
-| `agnet.ink` | `#191C16` | 一级文字 |
-| `agnet.inkSoft` | `#373C32` | 正文 |
-| `agnet.muted` | `#5C6255` | 次级文字（canvas 上对比度 5.9:1） |
-| `agnet.faint` | `#656D5C` | 辅助信息（canvas 上对比度 5.0:1，满足 WCAG AA） |
-| `agnet.line` | `#E0E4DC` | 普通边线 |
-| `agnet.lineStrong` | `#CDD3C8` | 强调边线 |
-| `agnet.accent` | `#CCFF00` | 主动作和活动标识 |
-| `agnet.accentInk` | `#171A11` | Accent 底色上的文字 |
-| `agnet.accentSoft` | `#E9F6AD` | 用户消息和轻强调 |
-| `agnet.success` | `#2F7149` | 成功 |
+| `agnet.ink` | `#182721` | 一级文字 |
+| `agnet.inkSoft` | `#2C4038` | 正文 |
+| `agnet.muted` | `#52635D` | 次级文字 |
+| `agnet.faint` | `#5A6C64` | 辅助信息 |
+| `agnet.line` | `#DCE5E0` | 普通边线 |
+| `agnet.lineStrong` | `#C8D5CF` | 强调边线 |
+| `agnet.accent` | `#155941` | 主动作和活动标识 |
+| `agnet.accentInk` | `#FFFFFF` | Accent 底色上的文字 |
+| `agnet.accentSoft` | `#DDEEE6` | 用户消息和轻强调 |
+| `agnet.success` | `#226D54` | 成功 |
 | `agnet.warning` | `#93600F` | 等待和审批 |
 | `agnet.danger` | `#AF452B` | 失败和删除 |
 | `agnet.dangerSoft` | `#FCEBE6` | 错误卡片与 Diff 删除行底色 |
 | `agnet.successSoft` | `#E2EEE7` | Diff 新增行底色 |
-| `agnet.controlAccent` | `#3B8659` | 高亮不足场景下的控件强调（Slider 等） |
+| `agnet.controlAccent` | `#166047` | 高亮不足场景下的控件强调（Slider 等） |
 
 Agent 标识色（Paper / Carbon）：`codex #10A37F / #2FC79E`，`claude #D97757 / #E88A68`，`cursor #525761 / #9AA0AA`，`pi #7A6FF0 / #9A8FF7`，`opencode #E8863C / #F09A55`。仅用于 3px 身份条。
 
-### 3.3 Carbon Vermilion
+### 3.3 Carbon Jade
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `agnet.canvas` | `#121212` | 应用画布 |
-| `agnet.sidebar` | `#171717` | 左侧导航 |
-| `agnet.surface` | `#1D1D1D` | 对话区、浮层和面板 |
-| `agnet.surfaceSoft` | `#292929` | 次级控件 |
-| `agnet.surfaceTint` | `#232323` | 代码、Diff 和分组底色 |
+| `agnet.canvas` | `#101111` | 应用画布 |
+| `agnet.sidebar` | `#141515` | 顶部导航 |
+| `agnet.surface` | `#1A1B1B` | 对话区、浮层和面板 |
+| `agnet.surfaceSoft` | `#242525` | 次级控件 |
+| `agnet.surfaceTint` | `#1F2020` | 代码、Diff 和分组底色 |
 | `agnet.overlay` | `#1D1D1D` | Composer 与浮动交互层；Carbon 使用 84% 强度 |
-| `agnet.ink` | `#F1F1ED` | 一级文字 |
-| `agnet.inkSoft` | `#D4D3CE` | 正文 |
-| `agnet.muted` | `#AAA9A3` | 次级文字 |
-| `agnet.faint` | `#92918B` | 辅助信息（满足 WCAG AA） |
-| `agnet.line` | `#343434` | 普通边线 |
-| `agnet.lineStrong` | `#4A4A48` | 强调边线 |
-| `agnet.accent` | `#FF683D` | 主动作和活动标识 |
-| `agnet.accentInk` | `#211610` | Accent 底色上的文字 |
-| `agnet.accentSoft` | `#4B281F` | 用户消息和轻强调 |
-| `agnet.success` | `#74BF8F` | 成功 |
-| `agnet.warning` | `#E7AA4E` | 等待和审批 |
-| `agnet.danger` | `#FF8063` | 失败和删除 |
+| `agnet.ink` | `#F0F5F3` | 一级文字 |
+| `agnet.inkSoft` | `#D5DEDA` | 正文 |
+| `agnet.muted` | `#A5B1AC` | 次级文字 |
+| `agnet.faint` | `#96A49F` | 辅助信息（满足 WCAG AA） |
+| `agnet.line` | `#303131` | 普通边线 |
+| `agnet.lineStrong` | `#3A4240` | 强调边线 |
+| `agnet.accent` | `#9BDBBC` | 主动作和活动标识 |
+| `agnet.accentInk` | `#0C2B21` | Accent 底色上的文字 |
+| `agnet.accentSoft` | `#1E342F` | 用户消息和轻强调 |
+| `agnet.success` | `#62C7AB` | 成功 |
+| `agnet.warning` | `#EBC17F` | 等待和审批 |
+| `agnet.danger` | `#F78B84` | 失败和删除 |
 | `agnet.dangerSoft` | `#41231D` | 错误卡片与 Diff 删除行底色 |
-| `agnet.successSoft` | `#223128` | Diff 新增行底色 |
-| `agnet.controlAccent` | `#FF683D` | 高亮不足场景下的控件强调（Slider 等） |
+| `agnet.successSoft` | `#1C342E` | Diff 新增行底色 |
+| `agnet.controlAccent` | `#8DD3B5` | 高亮不足场景下的控件强调（Slider 等） |
 
 Agent 标识色 Carbon 取值见 §3.2 末。
 
@@ -152,9 +156,9 @@ Agent 标识色 Carbon 取值见 §3.2 末。
 
 | Role | Value |
 | --- | --- |
-| Agent Rail | `60px` |
-| Session Panel | `286px` |
-| Header | `72px` |
+| 主导航 | 桌面高度 `68px`，手机顶栏 `55px` 和底部五项导航 |
+| Session Panel | 居中弹窗，最大宽度 `590px` |
+| Header | 主导航下方为各页面标题和操作 |
 | Conversation max width | `880px` |
 | Agent target | `42px` |
 | Agent brand icon | `18px` |
@@ -170,7 +174,7 @@ Agent 标识色 Carbon 取值见 §3.2 末。
 
 ### 3.5 字体与文字层级
 
-字体策略参考 [Pi](https://pi.dev/) 对“内容字体”和“机器信息字体”的角色区分。Pi 官网使用 Plantin MT Pro 承载编辑性正文、Departure Mono / Commit Mono 承载导航和技术标签；Plantin 属于商业字体，不能未经授权打包。AGNET 采用可商业分发的 Departure Mono（像素化品牌标题）与 Commit Mono（命令、路径、代码和机器标签），中文正文继续使用系统无衬线字体。字体授权文件随 `apps/web/public/fonts/` 一起维护。
+品牌与标题使用 Avenir Next、Helvetica Neue 和系统无衬线回退。中文优先苹方或微软雅黑，正文随平台使用原生界面字体，命令、路径与技术数值使用随包分发的 Commit Mono。
 
 | Role | Typography | Tailwind baseline | Use |
 | --- | --- | --- | --- |
@@ -180,52 +184,47 @@ Agent 标识色 Carbon 取值见 §3.2 末。
 | Conversation | `14px / 28px`, `400` | `text-sm font-normal leading-7` | 用户消息与 Agent 最终回答 |
 | UI body | `14px / 22px`, `400` | `text-sm font-normal leading-5` | 菜单描述、普通界面文本 |
 | Metadata | `12px / 16px`, `500` | `text-xs font-medium` | 状态、时间、数量 |
-| Eyebrow | `12px / 16px`, `400` pixel mono | `font-brand text-xs font-normal uppercase tracking-[0.1em]` | 分组/区块小标题(PROVIDERS、AGENT PROFILE、会话);拉丁像素、中文落黑体 |
+| Eyebrow | `12px / 16px`, `400` display sans | `font-brand text-xs font-normal uppercase tracking-[0.1em]` | 分组/区块小标题(PROVIDERS、AGENT PROFILE、会话);拉丁与中文均使用品牌无衬线字体栈 |
 | Card title | `12px / 16px`, `600` | `text-xs font-semibold` | Plan/审批/工具等卡片头 |
 | Machine label | `11–12px / 18px`, `400` mono | `font-mono text-[11px]` | `/command`、工具名、模型 ID |
 | Path and code | `12px / 20px`, `400` mono | `font-mono text-xs leading-5` | 文件路径、命令、代码和 Diff |
-| Brand wordmark | `14–24px / 1`, `400` pixel mono | `font-brand` | AGNET 品牌字标和少量产品识别位 |
-| Empty-state display | `24px / 1`, `400` pixel mono | `font-brand text-2xl leading-none` | 空 Session 中的拉丁字符 Agent 或产品名称 |
+| Brand wordmark | `14–24px / 1`, `400` display sans | `font-brand` | CodeBridge 品牌字标和少量产品识别位 |
+| Empty-state display | `24px / 1`, `400` display sans | `font-brand text-2xl leading-none` | 空 Session 中的拉丁字符 Agent 或产品名称 |
 
 约束：
 
 - 中文正文、标题和 Session 名称使用系统无衬线字体栈，不使用全大写或人为增加字间距。
-- `font-brand` 用于页面级标题（面板头、设置页、空态显示）；其字体栈内建 CJK 直通回退（Departure Mono 只覆盖拉丁字形，中文字形直接落系统黑体，不经等宽字体）。中文标题因此可以用 `font-brand` 保持层级一致，但像素感只体现在拉丁字符与数字上。
+- `font-brand` 用于标题、产品字标和空状态，中文直接回退到系统黑体。
 - `font-brand` 不用于长篇正文。
 - 对话正文默认正常字重；粗体只来自 Markdown 语义，不将整段 Agent 输出加粗。
 - 等宽字体只用于机器生成或需要字符对齐的信息，不能用于长篇自然语言正文。
-- 同一信息层级在 Paper Lime 与 Carbon Vermilion 中保持完全一致的字号、行高和字重。
+- 同一信息层级在 Paper Jade 与 Carbon Jade 中保持完全一致的字号、行高和字重。
 - 字体层级必须通过基础组件落地，页面层不得临时引入新的字号或字体族。
-- 产品识别使用 AGNET 像素传送门标记（8×8 像素网格：深色门框 + 门缝透光，象征 Channel 与 Agent 之间的网关）；Agent 自身仍使用各 Agent 的官方几何图标，不能用像素化 AGNET 标记冒充 Agent Logo。
-- 品牌资产位于 `apps/web/public/brand/`：`agnet-mark.svg`（Paper 图标）、`agnet-mark-carbon.svg`（Carbon 图标）、`agnet-logo.svg` / `agnet-logo-carbon.svg`（横向字标组合，字标为 Departure Mono 字形转路径，无字体依赖）。组件内联版本为 `PixelMark`（门缝以 evenodd 镂空实现，透出底层 accent 色），必须与 SVG 资产保持同一图形。
+- 折叠链路图形统一用于导航、浏览器图标和分发字标。各 Agent 使用各自的几何图标。
+- 品牌资产仍位于 `apps/web/public/brand/` 并保留旧文件名。
 
 ## 4. 信息架构
 
-桌面端采用三列结构：
+### 4.1 主导航和路径
 
-```text
-Agent Rail (60) | Session Panel (286) | Conversation Workspace (minmax)
-```
-
-### 4.1 Agent Rail
-
-- 只展示 Agent 品牌图形，不展示字母缩写。
-- 点击 Agent 切换到该 Agent 的 Session Panel。
-- 选中态同时使用边框、表面色、阴影和 3px Agent 身份色条；健康状态不占常驻视觉位——异常状态由 Session Panel 头部文字与 Rail tooltip 表达。
-- Flow 与 Agent 平级，位于 Agent 组下方并由分割线隔开。
-- 主题固定在 Rail 底部；设置入口只在存在完整设置界面时展示，禁止保留无动作入口。
+- 工作区依次提供运行总览、会话、待处理、自动化任务。管理区包含 Agent 与模型、消息渠道、Skills 和配置中心。页面切换时保持入口位置，细线标记当前页面。
+- 手机将管理入口和外观切换放在「更多」面板。窄屏总览在有待办时优先显示待办，主动筛选会话后优先显示筛选结果。
+- 自动化任务分为定时任务、本地计划、推送和告警。仅标注已读取的数量。搜索「告警群」「群告警」进入群管理，搜索「全局告警」进入配置中心。
+- 已连接渠道先显示连接概况，主动选择更新凭据才展开表单。配置中心按组展示摘要，编辑时在字段、分组和核对条上标记未保存的改动。
+- 点击总览的事项直接进入核对详情。仅支持原有的 Agent 权限申请就地处置，运行步骤审批回到原会话并匹配对应运行和审批。找不到时不代选其他卡片。通过「返回待处理」恢复筛选、分页和列表位置。
+- 页面跳转、Agent 切换、任务标签和表单显示均不代表授予权限或执行写入。
 
 ### 4.2 Session Panel
 
 - 顶部显示当前 Agent 名称、健康状态和 Session 数量。
-- 新建 Session 的 Agent 身份由当前 Rail 选择确定。
+- 当前 Agent 由会话列表上方的切换器选择，支持键盘操作。
 - 支持搜索、按 PIN 和最近活动排序、归档入口。
 - Session 行只显示标题；PIN、运行状态和时间属于必要元数据，不重复显示 Agent 名称。
 - 重命名、PIN、归档、删除属于 Session 操作，不占用常驻卡片区域。
 
 ### 4.3 Conversation Workspace
 
-- Header 显示 Session 标题、Agent、目录和运行状态。
+- 点击会话标题与下拉箭头打开会话切换器。标题下显示 Agent 和工作目录简称，悬停查看完整路径。工具栏的左右操作与 880px 消息列对齐，底部分隔线保持全宽。
 - 模型、权限、目录和 Flow 是可选上下文，不是创建会话的必填表单。
 - 主区以对话为骨架，Plan、Tool、Diff、Approval、Artifact 是时间线中的结构化块。
 - 有历史时输入器固定在视口底部；无 Session 或空 Session 时输入器位于视觉中心。
@@ -236,7 +235,7 @@ Agent Rail (60) | Session Panel (286) | Conversation Workspace (minmax)
 ### 5.1 AgentBrandIcon
 
 - 已知 Agent 使用本地品牌 SVG，继承当前文字颜色，不依赖 CDN。
-- Rail 尺寸 `18px`；Header 尺寸 `14px`。
+- 顶部图标尺寸 `17px`；Header 尺寸 `14px`。
 - SVG 为装饰元素时设置 `aria-hidden`，按钮提供完整 Agent 名称。
 - 未知 Agent 使用通用 `Bot` 图形，不回退到任意其他品牌。
 
@@ -270,7 +269,7 @@ Agent Rail (60) | Session Panel (286) | Conversation Workspace (minmax)
 
 ### 5.6 Composer
 
-- Composer 是一个圆角输入表面，垂直顺序固定为：可选附件区、Rich Markdown 编辑区、最小操作行。Paper Lime 与 Carbon Vermilion 的几何、间距、字体和控件位置完全一致。
+- Composer 是一个圆角输入表面，垂直顺序固定为：可选附件区、Rich Markdown 编辑区、最小操作行。Paper Jade 与 Carbon Jade 的几何、间距、字体和控件位置完全一致。
 - 操作行左侧只放 `+` 与权限；右侧放模型/Reasoning/Speed 分组、活动 Run 的 Stop 与 Send。不存在 Markdown toolbar、Preview tab、模式标签、语音按钮或常驻 Enter 提示。
 - `+` 菜单承载文件、Workspace 上下文、添加 Workspace 与 Flow；`/` 和 `@` 继续作为编辑器内的直接键盘触发。
 - 图片与其他文件都显示在编辑器上方：图片为可移除缩略图，其他文件为可移除文件卡。
@@ -326,9 +325,9 @@ Agent Rail (60) | Session Panel (286) | Conversation Workspace (minmax)
 
 ## 8. 响应式与可访问性
 
-- `≥1040px` 使用三列布局。
-- 窄屏优先将 Session Panel 变为可开关抽屉；Conversation 保持主区域。
-- 交互目标最小 `36px`，Agent Rail 目标为 `42px`。
+- 导航在桌面端保持横向排列，宽度不足时先缩短标签，手机端收为底部四个工作入口和「更多」。
+- 会话和技能详情以居中弹窗展示。手机端待办详情从底部进入，桌面端在视口中央展示。
+- 交互目标最小 `36px`，手机工作入口高度为 `50px`。
 - 所有按钮具备可读 `aria-label`，纯装饰 SVG 使用 `aria-hidden`。
 - 键盘可完成 Agent/Session 切换、新建、发送、审批和关闭菜单。
 - 焦点状态必须可见；颜色对比满足 WCAG AA。
@@ -367,11 +366,11 @@ Agent Rail (60) | Session Panel (286) | Conversation Workspace (minmax)
 
 ### 主题与质量
 
-- Paper Lime 和 Carbon Vermilion 布局完全同构。
+- Paper Jade 和 Carbon Jade 布局完全同构。
 - 磨砂表面只出现在 Composer 与获准浮层，其他结构表面保持不透明。
 - `1440 × 900` 无溢出，主要动作不落出视口。
 - `pnpm lint`、Web 测试和生产构建通过。
 
 ### 整体工作台补充约束
 
-导航交互目标统一44px；页面标题使用20px的既有品牌字体层级，章节标题为14px半粗体。设置项优先分组行，状态只显示一次。手机会话列表使用原生dialog抽屉，提供关闭与Esc、遮罩退出；选中会话后回到对话，桌面继续使用原286px面板。浅色主题的成功/警告/错误文字使用更深的语义颜色，普通文字达到4.5:1；warningSoft补齐为Paper #F7EDD9、Carbon #382C1D。焦点、文本选择、光标及原生复选框均使用已有语义色。
+导航交互目标统一44px；页面标题使用20px的既有品牌字体层级，章节标题为14px半粗体。设置项优先分组行，状态只显示一次。手机会话列表使用原生 dialog 弹窗，提供关闭与Esc、遮罩退出；选中会话后回到对话，桌面按需居中打开会话选择器。浅色主题的成功/警告/错误文字使用更深的语义颜色，普通文字达到4.5:1；warningSoft补齐为Paper #F7EDD9、Carbon #382C1D。焦点、文本选择、光标及原生复选框均使用已有语义色。

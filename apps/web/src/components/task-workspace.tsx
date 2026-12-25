@@ -1,10 +1,36 @@
 import { useState } from "react";
-import { Button } from "@/components/ui/button";
+import { BellRing, CalendarClock, Laptop, Send } from "lucide-react";
 import { AgentTasksPage, type TaskLocation } from "@/components/agent-tasks-page";
-import { ManagementPage } from "@/components/management-page";
-export function TaskWorkspace({ initial, onNotify, onOpenSession }: { initial?: TaskLocation | null; onNotify: (message: string, kind?: "info" | "error") => void; onOpenSession: (id: string) => Promise<void> }) {
-  const [tab, setTab] = useState<"agent" | "existing">("agent");
-  return <section aria-label="任务工作区" className="flex min-h-0 flex-1 flex-col"><nav aria-label="任务类型" className="flex shrink-0 flex-wrap gap-2 border-b border-line bg-sidebar px-5 py-3 md:px-8"><Button aria-pressed={tab === "agent"} onClick={() => setTab("agent")} size="sm" variant={tab === "agent" ? "secondary" : "outline"}>Agent定时任务</Button><Button aria-pressed={tab === "existing"} onClick={() => setTab("existing")} size="sm" variant={tab === "existing" ? "secondary" : "outline"}>已有计划、推送与告警</Button></nav>
-    {tab === "agent" ? <AgentTasksPage initial={initial} onNotify={onNotify} onOpenSession={onOpenSession} /> : <ManagementPage area="tasks" onNotify={onNotify} onOpenSession={onOpenSession} />}
+import { ManagementPage, moveResourceFocus } from "@/components/management-page";
+
+const tabs = [
+  { id: "agent", label: "定时任务", icon: CalendarClock },
+  { id: "local", label: "本地计划", icon: Laptop },
+  { id: "publisher", label: "推送", icon: Send },
+  { id: "alert", label: "告警", icon: BellRing },
+] as const;
+export type TaskTab = (typeof tabs)[number]["id"];
+
+export function TaskWorkspace({ initial, initialTab, onNotify, onOpenSession }: {
+  initialTab?: TaskTab; initial?: TaskLocation | null;
+  onNotify: (message: string, kind?: "info" | "error") => void; onOpenSession: (id: string) => Promise<void>;
+}) {
+  const [tab, setTab] = useState<TaskTab>(initial ? "agent" : initialTab ?? "agent");
+  const [agentCount, setAgentCount] = useState<number>();
+  const [counts, setCounts] = useState<Record<Exclude<TaskTab, "agent">, number>>();
+  return <section aria-label="任务工作区" className="resource-tasks flex min-h-0 flex-1 flex-col">
+    <nav aria-label="任务类型">
+      <div className="resource-task-tabs" onKeyDown={moveResourceFocus}>
+        {tabs.map(({ id, label, icon: Icon }) => {
+          const count = id === "agent" ? agentCount : counts?.[id];
+          return <button type="button" key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>
+            <Icon size={16}/>{label}{count !== undefined && <span aria-label={`最近读取 ${count} 项`}>{count}</span>}
+          </button>;
+        })}
+      </div>
+    </nav>
+    {tab === "agent"
+      ? <AgentTasksPage initial={initial} onCount={setAgentCount} onNotify={onNotify} onOpenSession={onOpenSession} />
+      : <ManagementPage area="tasks" taskTab={tab} key={tab} onCounts={setCounts} onNotify={onNotify} onOpenSession={onOpenSession} />}
   </section>;
 }

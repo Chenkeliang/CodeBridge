@@ -1,13 +1,16 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { ChevronDown, LoaderCircle } from "lucide-react";
+import { BrandAgentIcon } from "./brand-agent-icon";
+import { PixelMark } from "./pixel-mark";
+import { Check, Copy, ChevronDown, LoaderCircle } from "lucide-react";
 import { LiveElapsed, Markdown, WorkMarkdown } from "@/components/conversation";
 import { Button } from "@/components/ui/button";
 import { RuntimeApprovalCard, type RuntimeApprovalAction, type RuntimeApprovalStatus } from "@/components/runtime-approval-card";
 import { formatElapsed } from "@/components/workbench-shared";
-import type { TimelineBlockView, TimelineSegmentView, TimelineTurnView } from "@/lib/types";
+import type { AgentProfile, TimelineBlockView, TimelineSegmentView, TimelineTurnView } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 export function SessionTimeline(props: {
+  agent?: AgentProfile | null;
   activeRunId: string | null;
   turns: TimelineTurnView[];
   hasEarlier: boolean;
@@ -78,6 +81,7 @@ export function SessionTimeline(props: {
               onLoadSegments={props.onLoadSegments}
             />
           : <TimelineBlock
+              agent={props.agent}
               activeAssistantSegmentId={item.block.kind === "assistant" ? activeAssistantSegmentId : null}
               block={item.block}
               isLive={liveBlockId === item.block.block_id}
@@ -95,7 +99,28 @@ export function SessionTimeline(props: {
   </div>;
 }
 
+function CopyReply({ block }: { block: TimelineBlockView }) {
+  const [feedback, setFeedback] = useState("");
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = window.setTimeout(() => setFeedback(""), 1800);
+    return () => clearTimeout(timer);
+  }, [feedback]);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(block.segments.map(s => s.content).join(""));
+      setFeedback("已复制");
+    } catch { setFeedback("复制失败，请选取文字复制"); }
+  }
+  const label = block.next_segment_cursor === null ? "复制回复" : "复制已加载部分";
+  return <button className="cb-copy" aria-label={label} type="button" title={label} onClick={()=>void copy()}>
+    {feedback === "已复制" ? <Check size={14}/> : <Copy size={14}/>}
+    <span role="status">{feedback || label}</span>
+  </button>;
+}
+
 const TimelineBlock = memo(function TimelineBlock(props: {
+  agent?: AgentProfile | null;
   activeAssistantSegmentId: string | null;
   block: TimelineBlockView;
   isLive: boolean;
@@ -112,12 +137,16 @@ const TimelineBlock = memo(function TimelineBlock(props: {
     {props.loading ? "正在加载…" : "加载更多输出"}
   </Button>;
   if (block.kind === "user_message") {
-    return <div className="grid justify-items-end gap-2"><span className="font-brand text-xs uppercase tracking-[0.1em] text-muted">你</span><div className="max-w-[72%] rounded-xl bg-accent-soft px-3.5 py-3 text-sm leading-6 text-ink"><Markdown content={block.segments.map((segment) => segment.content).join("")} /></div>{more}</div>;
+    return <div className="cb-user grid justify-items-end gap-2"><span className="font-brand text-xs uppercase tracking-[0.1em] text-muted">你</span><div className="max-w-[72%] rounded-xl bg-accent-soft px-3.5 py-3 text-sm leading-6 text-ink"><Markdown content={block.segments.map((segment) => segment.content).join("")} /></div>{more}</div>;
   }
   if (block.kind === "assistant") {
-    return <div className="grid max-w-[780px] gap-2">
-      <span className="font-brand text-xs font-normal uppercase tracking-[0.1em] text-muted">Agent</span>
-      <div className="rounded-lg border border-line bg-surface px-3.5 py-3 shadow-card">
+    return <div className="cb-reply grid max-w-[780px] gap-2">
+      <header className="cb-reply-head">
+        <span className="cb-header-avatar">{props.agent ? <BrandAgentIcon agentId={props.agent.agent_id} className="size-4"/> : <PixelMark/>}</span>
+        <span>{props.agent?.display_name ?? "Agent"}</span>
+        {props.activeAssistantSegmentId ? <i aria-label="正在生成" className="cb-typing"/> : <CopyReply block={block}/>}
+      </header>
+      <div className="cb-answer">
         {block.segments.map((segment) => <TimelineSegment
           key={segment.segment_id}
           segment={segment}

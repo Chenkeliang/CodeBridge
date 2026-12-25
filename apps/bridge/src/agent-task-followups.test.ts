@@ -1,3 +1,5 @@
+import { followupAlertStatus } from "./task-followup.js";
+import { taskCoverage } from "./task-coverage.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
@@ -67,6 +69,99 @@ function fixture() {
 }
 
 describe("bounded followup runtime", () => {
+  it("recovers the expiry summary once after maintenance without accepting any late evidence", async () => {
+    const f = fixture(), task = await f.service.createFollowup(f.original.run!.id, { ...f.request, condition: "已核验结果" });
+    f.advance(1);
+    const attempt = f.tasks.claim(task.id, { key: "late", trigger: "scheduled", scheduledAt: task.nextRunAt!, now: f.options.now() })!;
+    f.advance(3);
+    f.tasks.updateAttempt(attempt.id, { status: "succeeded", finishedAt: f.options.now().toISOString(), result: "迟到的答复",
+      observation: { status: "completed", summary: "迟到的内部记录", coveredFrom: task.createdAt, coveredThrough: task.nextRunAt! } });
+    f.control.maintenance = true;
+    await f.service.tick();
+    expect(f.tasks.get(task.id)?.followup?.status).toBe("expired");
+    expect(f.sendFollowup).not.toHaveBeenCalled();
+    f.control.maintenance = false;
+    const restored = new AgentTaskService(f.options);
+    await restored.tick(); await restored.tick();
+    expect(f.sendFollowup).toHaveBeenCalledTimes(1);
+    expect(f.sendFollowup.mock.calls[0]?.[1]).toContain("跟进超时");
+    expect(f.sendFollowup.mock.calls[0]?.[1]).toContain("有效观察 0 次");
+    expect(f.sendFollowup.mock.calls[0]?.[1]).not.toContain("迟到");
+    expect(f.executor.execute).not.toHaveBeenCalled();
+  });
+  it("applies a successful observation before expiry after a crash between completion and notification", async () => {
+    const f = fixture(), task = await f.service.createFollowup(f.original.run!.id, f.request);
+    f.advance(1);
+    const now = f.options.now();
+    const attempt = f.tasks.claim(task.id, { key: "recovered", trigger: "scheduled", scheduledAt: task.nextRunAt!, now })!;
+    f.tasks.updateAttempt(attempt.id, { status: "succeeded", finishedAt: now.toISOString(), result: "已完成的答复",
+      observation: { status: "completed", summary: "已完成" } });
+    f.advance(5);
+    await new AgentTaskService(f.options).tick();
+    expect(f.tasks.get(task.id)?.followup?.status).toBe("completed");
+    expect(f.sendFollowup).toHaveBeenCalledWith(task.target, "已完成的答复", expect.anything());
+    expect(f.executor.execute).not.toHaveBeenCalled();
+  });
+  it("keeps polling successful tool runs and carries evidence into the next anchored interval", async () => {
+    const f = fixture(), task = await f.service.createFollowup(f.original.run!.id, f.request);
+    const evidence = { checkpoint: "cursor-1", coveredFrom: task.createdAt, coveredThrough: task.nextRunAt! };
+    f.observe({ status: "waiting", summary: "未完成", ...evidence });
+    f.control.onComplete = () => f.items.updateRunControl(f.tasks.latestAttempt(task.id)!.runId!, { replaySafety: "outcome_unknown" });
+    f.advance(1.25); await f.service.tick(); await f.settle();
+    expect(f.tasks.get(task.id)).toMatchObject({ enabled: true, nextRunAt: "2026-10-28T00:02:00.000Z", followup: evidence });
+    expect(f.tasks.latestAttempt(task.id)).toMatchObject({ status: "succeeded", outcomeUncertain: false });
+    f.advance(0.75); await f.service.tick(); await f.settle();
+    expect(f.tasks.latestAttempt(task.id)?.definition.followup).toMatchObject(evidence);
+  });
+  it("requires the interrupted attempt to resume without extending the original deadline", async () => {
+    const f = fixture(), task = await f.service.createFollowup(f.original.run!.id, f.request);
+    const states: boolean[] = [];
+    Object.assign(f.options, { onFollowupState: async (current: AgentTaskDefinition) => { states.push(current.enabled); } });
+    f.executor.execute.mockImplementationOnce(async id => f.coordinator.finishRun({ sessionId: f.items.getRun(id)!.sessionId!, runId: id, status: "interrupted" }).run);
+    f.advance(1.25); await f.service.tick(); await f.settle();
+    const paused = f.tasks.get(task.id)!, attempt = f.tasks.latestAttempt(task.id)!;
+    expect(paused).toMatchObject({ enabled: false, pendingReviewAttemptId: attempt.id, followup: { status: "waiting" } });
+    const resume = (id?: string) => f.service.setEnabled(task.id, paused.version, true, () => {}, id);
+    await expect(resume()).rejects.toThrow("核对");
+    await expect(resume("other")).rejects.toThrow("核对");
+    await expect(f.service.runNow(task.id, paused.version, "retry", attempt.id, attempt.id)).rejects.toThrow("恢复跟进");
+    expect(f.tasks.get(task.id)?.pendingReviewAttemptId).toBe(attempt.id);
+    await expect(resume(attempt.id)).resolves.toMatchObject({ enabled: true, nextRunAt: "2026-10-28T00:02:00.000Z", followup: { deadlineAt: task.followup!.deadlineAt } });
+    expect(states).toEqual([false, true]);
+    await expect(f.service.resend(attempt.id, "obsolete")).rejects.toThrow("原通知已失效");
+    f.advance(3); await f.service.tick();
+    await expect(f.service.setEnabled(task.id, f.tasks.get(task.id)!.version, true, () => {}, attempt.id)).rejects.toThrow("不能恢复");
+  });
+  it("retains uncertain progress receipts independently of the deadline summary", async () => {
+    const f = fixture(), task = await f.service.createFollowup(f.original.run!.id, f.request);
+    f.observe({ status: "progress", key: "received", summary: "已接收" });
+    f.sendFollowup.mockRejectedValueOnce(new Error("timeout"));
+    f.advance(1); await f.service.tick(); await f.settle();
+    const progress = f.tasks.latestAttempt(task.id)!;
+    f.advance(4); await f.service.tick(); await f.service.tick();
+    expect(f.tasks.deliveryIssues().map(a => a.id)).toEqual([progress.id]);
+    expect(f.tasks.notices(progress.id)).toEqual([expect.objectContaining({ kind: "progress", state: "unknown" })]);
+    expect(f.sendFollowup).toHaveBeenCalledTimes(2);
+    expect(f.sendFollowup.mock.calls[1]?.[1]).toContain("缺少覆盖证据");
+    expect(f.sendFollowup.mock.calls[1]?.[1]).toContain("到期汇总");
+    expect(f.sendFollowup.mock.calls[1]?.[1]).not.toContain("已接收");
+    await expect(f.service.resend(progress.id, "obsolete")).rejects.toThrow("原通知已失效");
+    expect(f.tasks.coverageRows(task.id)).toHaveLength(1);
+  });
+  it("retries only the pending incident projection after restart", async () => {
+    const f = fixture(), task = await f.service.createFollowup(f.original.run!.id, f.request);
+    const projection = vi.fn(async () => { throw new Error("offline"); });
+    Object.assign(f.options, { onFollowupState: projection });
+    f.observe({ status: "completed", summary: "已恢复", caseStatus: "resolved" });
+    f.advance(1); await f.service.tick(); await f.settle();
+    const restored = vi.fn(async () => {});
+    const service = new AgentTaskService({ ...f.options, onFollowupState: restored });
+    await service.tick(); await service.tick();
+    expect(restored).toHaveBeenCalledTimes(1);
+    expect(restored).toHaveBeenCalledWith(expect.objectContaining({ id: task.id }), expect.objectContaining({ caseStatus: "resolved" }));
+    expect(f.sendFollowup).toHaveBeenCalledTimes(1);
+    expect(f.executor.execute).toHaveBeenCalledTimes(1);
+  });
   it("binds real provenance, deduplicates creation and separates notification from management", async () => {
     const f = fixture(), task = await f.service.createFollowup(f.original.run!.id, f.request);
     f.advance(1);
@@ -217,4 +312,81 @@ describe("bounded followup runtime", () => {
     expect(f.tasks.get(task.id)?.followup?.deadlineAt).toBe(task.followup!.deadlineAt);
     expect(f.tasks.attempts(task.id).items.every(a => a.definition.effort === "high")).toBe(true);
   });
+});
+
+it("scopes history to the active run and carries forward only settled evidence", async () => {
+  const f = fixture();
+  const task = await f.service.createFollowup(f.original.run!.id, { ...f.request, condition: "确认完成" });
+  const start = task.createdAt;
+  f.advance(1);
+  const through = f.options.now().toISOString();
+  f.observe({status:"waiting", summary:"等待中", checkpoint:"cursor-1", coveredFrom:start, coveredThrough:through});
+  await f.service.tick(); await f.settle();
+  let release!: () => void;
+  f.control.hold = new Promise<void>(resolve => { release = resolve; });
+  f.advance(1); await f.service.tick();
+  await vi.waitFor(() => expect(f.executor.execute).toHaveBeenCalledTimes(2));
+  const id = f.executor.execute.mock.calls[1]![0], run = f.items.getRun(id)!;
+  try {
+    expect(f.service.followupReadTarget(id)).toEqual(task.target);
+    expect(() => f.service.targetForRun(id)).toThrow("只读");
+    expect(() => f.service.followupReadTarget(f.executor.execute.mock.calls[0]![0])).toThrow();
+    const request = await f.service.prepareRunRequest(run, { sessionKey: {} } as import("@codebridge/core").RunRequest);
+    expect(request.backgroundReadOnly).toBe(true);
+    expect(request.prompt).toContain("cursor-1");
+    expect(request.prompt).toContain("确认完成");
+    expect(taskCoverage(f.tasks.get(task.id)!, f.tasks, f.options.now())).toMatchObject({
+      planned:2, observed:1, coveredThrough:through, gaps:[{from:through, through:f.options.now().toISOString()}],
+    });
+    await expect(f.service.observeFollowup(id, {status:"waiting",summary:"测试",coveredFrom:start,coveredThrough:"2099-01-01T00:00:00Z"})).rejects.toThrow("尚未发生");
+    f.control.closed = true;
+    expect(() => f.service.followupReadTarget(id)).toThrow();
+    f.control.closed = false;
+  } finally {
+    f.observe({status:"waiting",summary:"本轮未覆盖"});
+    release(); await f.settle();
+  }
+  expect(f.sendFollowup).not.toHaveBeenCalled();
+});
+
+it.each([undefined, "外部任务已完成"])("does not confuse elapsed observation windows with unmet conditions (%s)", async condition => {
+  const f = fixture();
+  const task = await f.service.createFollowup(f.original.run!.id, {...f.request, condition});
+  f.advance(1); await f.service.tick(); await f.settle();
+  f.advance(2); await f.service.tick();
+  const current = f.tasks.get(task.id)!;
+  expect(current.followup?.deadlineResult).toBe(condition ? "timeout" : "window_elapsed");
+  expect(followupAlertStatus(current)).toBe(condition ? "blocked" : "waiting");
+  expect(f.sendFollowup).toHaveBeenCalledTimes(1);
+});
+
+it("runs a 24-hour observation every 30 minutes without replay, false blocking or claiming the final gap", async () => {
+  const f = fixture();
+  const task = await f.service.createFollowup(f.original.run!.id, {...f.request, intervalMinutes:30, timeoutMinutes:1440});
+  f.control.onComplete = () => f.items.updateRunControl(f.tasks.latestAttempt(task.id)!.runId!, {replaySafety:"outcome_unknown"});
+  for (let i=1; i<48; i++) {
+    const coveredFrom = f.options.now().toISOString();
+    f.advance(30);
+    f.observe({status:"waiting",summary:"无变化",checkpoint:String(i),coveredFrom,coveredThrough:f.options.now().toISOString()});
+    await f.service.tick(); await f.settle();
+    expect(f.service.hasActiveFollowup("oc_example","om_example")).toBe(true);
+  }
+  const last = f.options.now().toISOString();
+  expect(f.tasks.get(task.id)?.nextRunAt).toBeNull();
+  expect(f.sendFollowup).not.toHaveBeenCalled();
+  f.advance(30); await f.service.tick(); await f.service.tick();
+  const finished = f.tasks.get(task.id)!;
+  expect(f.executor.execute).toHaveBeenCalledTimes(47);
+  expect(f.sendFollowup).toHaveBeenCalledTimes(1);
+  expect(followupAlertStatus(finished)).toBe("waiting");
+  expect(taskCoverage(finished,f.tasks,f.options.now())).toEqual({
+    planned:47,observed:47,skipped:0,failed:0,coveredThrough:last,gaps:[{from:last,through:task.followup!.deadlineAt}],
+  });
+}, 15000);
+
+it("prevents unsupported Pi followups at registration", async () => {
+  const f = fixture();
+  f.config.backends.codex = f.config.backends.pi!;
+  await expect(f.service.createFollowup(f.original.run!.id, f.request)).rejects.toThrow("Pi SDK");
+  expect(f.tasks.list()).toHaveLength(0);
 });

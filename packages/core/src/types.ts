@@ -25,6 +25,8 @@ export interface RunRequest {
   runId: string;
   /** Never supply the host control plane to a delegated Feishu run. */
   delegated?: true;
+  /** Restrict the internal tools and ACP approvals for bounded observations. */
+  backgroundReadOnly?: true;
   sessionKey: SessionKey;
   prompt: string;
   attachments?: RunAttachment[];

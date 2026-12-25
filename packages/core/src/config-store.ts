@@ -162,6 +162,15 @@ export class ConfigStore {
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const existed = fs.existsSync(this.configPath);
     const output = structuredClone(this.config) as unknown as Record<string, unknown>;
+    // Saving an unrelated field must not make a process-only override permanent.
+    // Restore only the non-secret keys that still match the active environment.
+    const env = this.loadFromEnv();
+    const overrides = [["feishu", "domain"], ["feishu", "appId"], ["runner", "url"], ["defaultBackend"]]
+      .filter((key) => getPath(env, key) !== undefined && getPath(output, key) === getPath(env, key));
+    if (overrides.length) {
+      const original = existed ? parseYaml(fs.readFileSync(this.configPath, "utf8")) : defaultConfig();
+      for (const key of overrides) setPath(output, key, getPath(original, key));
+    }
     for (const secretPath of SECRET_PATHS) {
       const name = secretPathName(secretPath);
       const entry = this.secrets.get(name);

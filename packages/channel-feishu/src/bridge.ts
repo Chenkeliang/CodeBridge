@@ -2276,6 +2276,58 @@ export class FeishuBridge {
     return { messageId: response.data.message_id };
   }
 
+  /** A scheduled run can only inspect its pinned thread, never the full chat or member list. */
+  async readFollowupThread(args: string[], scope: { chatId: string; topicId: string; sourceMessageId: string; creatorId: string }, isCurrent: () => boolean) {
+    const channel = this.channel;
+    if (!channel || !isCurrent()) throw new Error("跟进不可用");
+    const { chatId, topicId, sourceMessageId } = scope;
+    if (args[0] !== "im" || args[1] !== "+chat-messages-list" || args.length > 14 ||
+        !/^oc_\w+$/.test(chatId) || !/^om_\w+$/.test(sourceMessageId)) throw new Error("跟进来源无效");
+    const flags = new Map<string,string>();
+    for (let i=2; i<args.length; i+=2) {
+      const flag = args[i]!, value = args[i+1];
+      if (!["--chat-id","--page-size","--page-token","--order","--start","--end"].includes(flag) || flags.has(flag) ||
+          typeof value !== "string" || !value || value.length > 1000 || /[\x00-\x1f]/.test(value)) throw new Error("不支持的跟进查询参数");
+      flags.set(flag,value);
+    }
+    if (flags.has("--chat-id") && flags.get("--chat-id") !== chatId) throw Object.assign(new Error("不能读取其他群的信息"), {status:403});
+    const size = Number(flags.get("--page-size") ?? 30), order = flags.get("--order") ?? "desc";
+    if (!Number.isInteger(size) || size<1 || size>50 || !["asc","desc"].includes(order)) throw new Error("分页参数无效");
+    const seconds = (key: string) => {
+      const value = flags.get(key);
+      if (!value) return;
+      if (/^\d{10}$/.test(value)) return value;
+      if (!/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value) || !Number.isFinite(Date.parse(value))) throw new Error("时间须为秒时间戳或带时区的 ISO 时间");
+      return String(Math.floor(Date.parse(value)/1000));
+    };
+    const start = seconds("--start"), end = seconds("--end");
+    const api = channel.rawClient.im.v1.message;
+    if (scope.creatorId.startsWith("ou_") && !(await this.listManagedChatMembers(chatId)).some(member => member.id === scope.creatorId)) {
+      throw new Error("原发起人已不在群内");
+    }
+    if (!isCurrent() || this.channel !== channel) throw new Error("跟进已失效");
+    const anchor = await api.get({ path: { message_id: sourceMessageId } });
+    const original = anchor.data?.items?.[0];
+    if (anchor.code !== 0 || !original || original.deleted || original.message_id !== sourceMessageId ||
+        original.chat_id !== chatId || ![original.message_id, original.root_id, original.thread_id].includes(topicId) ||
+        !isCurrent() || this.channel !== channel) throw new Error("无法核实原话题");
+    const thread = original.thread_id;
+    const page = await api.list({ params: {
+      container_id_type: thread ? "thread" : "chat", container_id: thread || chatId, page_size:size,
+      sort_type: order==="asc" ? "ByCreateTimeAsc" : "ByCreateTimeDesc",
+      start_time:start, end_time:end, page_token:flags.get("--page-token"),
+    } });
+    if (page.code !== 0 || !page.data || this.channel !== channel || !isCurrent()) throw new Error("原话题查询失败或已失效");
+    const root = original.root_id || original.message_id;
+    const messages = (page.data.items ?? []).filter(m => !m.deleted && m.chat_id === chatId && m.message_id &&
+      (!m.thread_id || !thread || m.thread_id === thread) &&
+      (m.message_id === root || m.root_id === root || (thread && m.thread_id === thread))).map(m => ({
+      message_id:m.message_id, create_time:m.create_time, sender_type:m.sender?.sender_type,
+      content:extractMessageText(m.msg_type,m.body?.content ?? "",m.mentions?.map(t=>({key:t.key!,name:t.name!}))).slice(0,4000),
+    }));
+    return {ok:true, data:{ chat_id:chatId, topic_id:topicId, messages, has_more:!!page.data.has_more, page_token:page.data.page_token }};
+  }
+
   async readFeishuCli(args: string[], context: { chatId?: string; topicId?: string; isCurrent: () => boolean }): Promise<unknown> {
     const cli = new FeishuCli({ dataDir: this.options.dataDir, ...this.config.feishu });
     const { output, members } = await cli.read(args, context.chatId);

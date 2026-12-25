@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="apps/web/public/brand/agent-logo-carbon.svg" />
-    <img alt="AGENT · CodeBridge" src="apps/web/public/brand/agent-logo.svg" width="320" />
+    <img alt="CodeBridge" src="apps/web/public/brand/agent-logo.svg" width="320" />
   </picture>
 </p>
 
@@ -29,6 +29,7 @@ As of 2026-10-15, the latest npm release is **`@graychennpm/codebridge@0.1.0`**,
 
 - **Released on npm:** initialization wizard, main-config secret references, opt-in Web, automatic session rotation, and a default queue limit of 100 turns per Session.
 - **In source, not yet on npm:** independent Feishu group requests, quoted replies continuing the original conversation and native mentions of the current requester; preserved idle group replies, Codex archive restoration, and later startup/delivery fixes.
+- Agent schedules check declared Skill, CLI and MCP dependencies. Bounded Feishu follow-ups retain checkpoints and show gaps in reported observation windows.
 - **Local candidate, not published or deployed:** two Workbench entries, Channels and Tasks, manage channel access, Agent schedules, existing local schedules, publisher destinations and Feishu alert rules, with run recovery, pending work and incident inspection. The supported scope and remaining work are described in the [channel automation roadmap](https://github.com/Chenkeliang/CodeBridge/blob/main/docs/zh-CN/channel-automation-roadmap.md) (Chinese).
 
 See [release availability](https://github.com/Chenkeliang/CodeBridge/blob/main/docs/release-status.md), including the local security and management candidates. macOS is the supported host setup; Linux service management is outside the current support scope.
@@ -136,6 +137,8 @@ telegram:
 See [examples/config.full.yaml](https://github.com/Chenkeliang/CodeBridge/blob/main/examples/config.full.yaml) for the main fields and optional sections. Replace example identities, paths, and secret references before use.
 
 ### Web Workbench
+
+The redesigned Workbench opens on the overview. Select **会话** in the top navigation and open **会话列表** to switch Agents or sessions, or press **⌘K / Ctrl+K** to find a session or jump to a setting. Open a pending item to review its details. Runtime approvals stay in their original sessions. Find schedules, local tasks, publishers and alerts under **自动化任务**. On mobile, open **更多** for management pages. The [configuration center](docs/zh-CN/system-settings.md) groups common settings, previews edits and flags changes requiring a restart. Host identity, launch commands and listeners remain host-managed.
 
 Web is disabled by default. Use `codebridge start --web` for npm, or `node apps/bridge/dist/cli.js start --web` from source, to enable it for this launch. To persist the choice, set `web.enabled: true` in the configuration. Open `http://127.0.0.1:19790/workbench/`, or the port configured by `bridge.apiPort`.
 

@@ -1,16 +1,32 @@
 export type TaskNotificationMode = "result" | "errors" | "progress";
 export interface AgentTaskTarget { channel: "local" | "feishu" | "telegram"; chatId?: string; topicId?: string }
+export interface TaskDependencies { cli?: string[]; mcp?: string[] }
+export interface TaskCoverage {
+  planned: number; observed: number; skipped: number; failed: number;
+  coveredThrough?: string;
+  gaps: Array<{ from: string; through: string }>;
+}
 export interface FollowupRequest {
+  dependencies?: TaskDependencies;
+  condition?: string;
   name: string; prompt: string; skills?: string[]; intervalMinutes?: number; timeoutMinutes?: number;
   notifyNames?: string[]; allowedNotifyNames?: string[];
 }
 export interface FollowupObservation {
+  checkpoint?: string;
+  coveredFrom?: string;
+  coveredThrough?: string;
   status: "waiting" | "progress" | "completed" | "blocked";
   summary: string; key?: string; notifyNames?: string[];
   caseStatus?: "resolved" | "no_action" | "waiting" | "blocked";
 }
 export interface FollowupRecipient { name: string; id: string; kind: "user" | "bot" }
 export interface AgentTaskFollowup {
+  deadlineResult?: "window_elapsed" | "timeout";
+  condition?: string;
+  checkpoint?: string;
+  coveredFrom?: string;
+  coveredThrough?: string;
   origin: { runId: string; sourceMessageId: string; creatorId: string; managerIds: string[]; isGroup: boolean };
   deadlineAt: string;
   status: "waiting" | "completed" | "blocked" | "expired" | "cancelled";
@@ -21,6 +37,7 @@ export interface AgentTaskFollowup {
   lastObservationKey?: string;
 }
 export interface AgentTaskDraft {
+  dependencies?: TaskDependencies;
   name: string;
   prompt: string;
   agentId: string;

@@ -166,17 +166,150 @@ it("distinguishes people with identical names using their app-scoped identity", 
   expect(body.responsibleOpenIds).toContain("ou_second000002"); expect(body.responsibleOpenIds).not.toContain("ou_first000001");
 });
 
-it("shows group permissions and restricts only the selected member", async () => {
-  const snapshot = structuredClone(data);
-  snapshot.channels[0]!.groupAccess = [{chat:"oc_fixture",environment:"test",writes:true,defaults:["example.read"],
-    users:[{id:"ou_example_member",effective:["example.read","example.write"]}],audit:[]}];
-  vi.mocked(api.management).mockResolvedValueOnce(snapshot);
-  vi.mocked(api.changeManagement).mockResolvedValueOnce(data);
-  const confirm = vi.spyOn(window,"confirm").mockReturnValue(true);
-  try {
+describe("management confirmations", () => {
+  const proto = HTMLDialogElement.prototype;
+  const methods = Object.getOwnPropertyDescriptors(proto);
+  beforeEach(() => {
+    Object.defineProperties(proto, {
+      showModal: { configurable: true, value() { this.open = true; } },
+      close: { configurable: true, value() { this.open = false; } },
+    });
+  });
+  afterEach(() => {
+    for (const method of ["showModal", "close"] as const) {
+      if (methods[method]) Object.defineProperty(proto, method, methods[method]);
+      else Reflect.deleteProperty(proto, method);
+    }
+  });
+  const dialog = () => container.querySelector<HTMLDialogElement>("dialog[open]");
+  const cancel = async () => act(async () => { dialog()!.dispatchEvent(new Event("cancel", { cancelable: true })); });
+  async function openAccess() {
+    const snapshot = structuredClone(data);
+    snapshot.channels[0]!.groupAccess = [{chat:"oc_fixture",environment:"test",grantVersion:2,writes:true,defaults:["example.read"],
+      users:[{id:"ou_example_member",effective:["example.read","example.write"]}],audit:[]}];
+    vi.mocked(api.management).mockResolvedValueOnce(snapshot);
     await show("channels");
+    await click("协作权限");
+    await act(async () => container.querySelector<HTMLElement>('[aria-label="协作权限"] summary')!.click());
+  }
+  async function enterMember(id: string) {
+    await click("按成员 ID 撤权");
+    const input = dialog()!.querySelector("input")!;
+    expect(document.activeElement).toBe(input);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, id);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("核对成员");
+  }
+
+  it("shows group permissions and restricts only the selected member after explicit confirmation", async () => {
+    await openAccess();
     expect(container.textContent).toContain("example.write");
     await click("撤销本群权限");
+    expect(dialog()?.textContent).toContain("ou_example_member");
+    expect(dialog()?.textContent).toContain("oc_fixture");
+    expect(api.changeManagement).not.toHaveBeenCalled();
+    await click("确认撤权");
+    expect(api.changeManagement).toHaveBeenCalledTimes(1);
     expect(api.changeManagement).toHaveBeenCalledWith("/groups/oc_fixture/restrict","POST","fixture-revision",{user:"ou_example_member"});
-  } finally { confirm.mockRestore(); }
+  });
+
+  it("rejects wildcard member IDs and separates ID entry from final confirmation", async () => {
+    await openAccess();
+    await enterMember(" * ");
+    expect(dialog()).toBeNull();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("成员 Open ID 无效");
+    await enterMember("ou_example_a");
+    expect(dialog()?.textContent).toContain("ou_example_a");
+    await cancel();
+    await enterMember("  ou_example_b  ");
+    expect(dialog()?.textContent).toContain("ou_example_b");
+    expect(dialog()?.textContent).toContain("oc_fixture（test）");
+    expect(dialog()?.textContent).toContain("禁止该成员继承群默认权限");
+    expect(dialog()?.textContent).toContain("临时 Agent 授权");
+    expect(api.changeManagement).not.toHaveBeenCalled();
+    await click("确认撤权");
+    expect(api.changeManagement).toHaveBeenCalledTimes(1);
+    expect(api.changeManagement).toHaveBeenCalledWith("/groups/oc_fixture/restrict","POST","fixture-revision",{user:"ou_example_b"});
+  });
+
+  it("requires explicit confirmation to pause all writes and does not retry stale decisions", async () => {
+    await openAccess();
+    await click("暂停本群写入");
+    expect(dialog()?.textContent).toContain("oc_fixture（test）");
+    await click("取消");
+    expect(api.changeManagement).not.toHaveBeenCalled();
+    vi.mocked(api.changeManagement).mockRejectedValueOnce(new Error("配置已更新"));
+    await click("暂停本群写入");
+    await click("确认暂停");
+    expect(api.changeManagement).toHaveBeenCalledTimes(1);
+    expect(api.changeManagement).toHaveBeenCalledWith("/groups/oc_fixture/restrict","POST","fixture-revision",{user:"*"});
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("配置已更新");
+  });
+
+  it("keeps drafts on cancellation and discards only when refresh or channel switch is confirmed", async () => {
+    await show("channels");
+    await click("回复规则");
+    const auto = () => container.querySelector<HTMLInputElement>('input[aria-label="自动回复"]')!;
+    await act(async () => auto().click());
+    await click("刷新");
+    expect(dialog()?.textContent).toContain("刷新");
+    await cancel();
+    expect(auto().checked).toBe(true);
+    expect(api.management).toHaveBeenCalledTimes(1);
+    await click("刷新");
+    await click("放弃修改并继续");
+    expect(api.management).toHaveBeenCalledTimes(2);
+    expect(auto().checked).toBe(false);
+    await act(async () => auto().click());
+    await click("Telegram");
+    expect(dialog()?.textContent).toContain("切换到 Telegram");
+    await click("继续编辑");
+    expect(auto().checked).toBe(true);
+    await click("Telegram");
+    await click("放弃修改并继续");
+    expect(button("Telegram").getAttribute("aria-pressed")).toBe("true");
+    expect(api.changeManagement).not.toHaveBeenCalled();
+  });
+});
+
+it("routes to each existing task type without mixing operations or fabricating counters", async () => {
+  const { TaskWorkspace } = await import("./task-workspace");
+  await act(async () => root.render(<TaskWorkspace initialTab="publisher" onNotify={vi.fn()} onOpenSession={vi.fn()} />));
+  const nav = container.querySelector('nav[aria-label="任务类型"]')!;
+  expect([...nav.querySelectorAll("button")].map(b => b.textContent?.replace(/\d+$/, ""))).toEqual(["定时任务", "本地计划", "推送", "告警"]);
+  expect(nav.querySelector("button")!.querySelector("span")).toBeNull();
+  expect(nav.querySelector('[aria-pressed="true"] span')?.textContent).toBe(String(data.publishers.length));
+  expect(container.textContent).toContain("Fixture report");
+  expect(container.textContent).not.toContain("Fixture alert");
+  await click("本地计划");
+  expect(container.textContent).toContain("Fixture local task");
+  expect(container.textContent).toContain("接入本地计划");
+  expect(container.textContent).not.toContain("新增告警");
+  await click("告警");
+  expect(container.textContent).toContain("Fixture alert");
+  expect(container.textContent).toContain("新增告警");
+  expect(container.textContent).not.toContain("Fixture local task");
+  expect(api.changeManagement).not.toHaveBeenCalled();
+});
+
+it("moves keyboard focus between resource controls without activating or discarding drafts", async () => {
+  await show("channels");
+  const nav = container.querySelector('[aria-label="渠道设置分类"]')!;
+  const items = nav.querySelectorAll("button");
+  const key = (key: string) => document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  items[0]!.focus();
+  key("ArrowRight");
+  expect(document.activeElement).toBe(items[1]);
+  expect(items[0]!.getAttribute("aria-pressed")).toBe("true");
+  key("End");
+  expect(document.activeElement).toBe(items[3]);
+  key("ArrowRight");
+  expect(document.activeElement).toBe(items[0]);
+  key("ArrowLeft");
+  expect(document.activeElement).toBe(items[3]);
+  key("Home");
+  expect(document.activeElement).toBe(items[0]);
+  expect(api.changeManagement).not.toHaveBeenCalled();
 });

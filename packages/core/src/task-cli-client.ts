@@ -15,7 +15,10 @@ export const TASK_COMMAND_HELP = `CodeBridge任务命令（配置检查版本，
   tasks result <任务ID> <运行记录ID>
   tasks retry|resend|acknowledge <任务ID> <运行记录ID> [--acknowledge-unknown <已核对的运行记录ID>] [--key <操作标识>]
   tasks output <文件路径>              仅登记当前正在执行的任务结果，不发送消息
-任务JSON必填：name、prompt、agentId、cwd、schedule、timezone；可选skills、model、effort、permissionMode、target、notification、catchUp、enabled。
+任务JSON必填：name、prompt、agentId、cwd、schedule、timezone；可选skills、dependencies、model、effort、permissionMode、target、notification、catchUp、enabled。
+任务和跟进可声明 dependencies，例如 {"cli":["git"],"mcp":["codebridge-internal"]}。预检不执行命令，不验证登录或握手。
+跟进JSON必填 name、prompt；可选 skills、condition、intervalMinutes（默认1）、timeoutMinutes（默认30，须大于间隔）。截止时只汇总，不再查询。
+观察JSON必填 status、summary，progress 需稳定 key；可附 checkpoint 和实际核验区间 coveredFrom、coveredThrough（成对的带时区 ISO 时间）。
 例：schedule可填“每天09:00”“每30分钟”“30分钟后”或五段Cron。target默认仅本地，通知默认最终结果。
 retry创建新会话重新执行；resend只发送已保存结果。acknowledge只在人核对后标记无需补发，不代表平台已读。结果不明时须先核对，再显式提供--acknowledge-unknown及已核对的运行记录ID。`;
 

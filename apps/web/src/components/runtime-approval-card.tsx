@@ -58,6 +58,7 @@ export function RuntimeApprovalCard(props: {
         "grid max-w-[780px] gap-2 rounded-lg border p-3.5 shadow-card",
         expired ? "border-warning/40 bg-warning-soft" : granted ? "border-success/40 bg-success-soft" : "border-danger/40 bg-danger-soft",
       )}
+      tabIndex={-1} data-run={props.runId} data-approval={approvalId}
       data-runtime-approval={status}
     >
       <p className={cn("flex items-center gap-2 text-xs font-semibold", expired ? "text-warning" : granted ? "text-success" : "text-danger")}>
@@ -71,6 +72,7 @@ export function RuntimeApprovalCard(props: {
 
   return <section
     className="grid max-w-[780px] gap-3 rounded-lg border border-warning/50 bg-surface p-3.5 shadow-card"
+    tabIndex={-1} data-run={props.runId} data-approval={approvalId}
     data-runtime-approval="requested"
   >
     <div className="flex items-center justify-between gap-3">
@@ -91,17 +93,18 @@ export function RuntimeApprovalCard(props: {
     <div className="flex gap-2">
       <Button
         className="h-8 text-xs"
+        variant="secondary"
         disabled={!action || props.busy || !props.onResolve}
         onClick={() => action && props.onResolve?.(action, true)}
         size="sm"
-      >允许一次</Button>
+      ><Check size={14}/>允许一次</Button>
       <Button
         className="h-8 text-xs"
         disabled={!action || props.busy || !props.onResolve}
         onClick={() => action && props.onResolve?.(action, false)}
         size="sm"
         variant="outline"
-      >拒绝并停止</Button>
+      ><X size={14}/>拒绝并停止</Button>
     </div>
   </section>;
 }

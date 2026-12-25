@@ -83,7 +83,10 @@ describe("SessionPanel menus", () => {
     expect(variable?.className).toContain("min-w-0");
     expect(variable?.className).toContain("flex-1");
     expect(variable?.className).toContain("overflow-hidden");
-    expect(variable?.querySelector("div")?.className).toContain("overflow-hidden");
+    const trigger = variable?.querySelector('button[aria-haspopup="dialog"]');
+    expect(trigger?.querySelector("#cb-thread-title")?.classList.contains("truncate")).toBe(true);
+    expect(trigger?.textContent).toContain(agent.display_name);
+    expect(trigger?.textContent).not.toContain("会话列表");
     expect(actions?.className).toContain("shrink-0");
     expect(host.querySelector('[aria-label="Session 操作"]')).not.toBeNull();
 
@@ -91,11 +94,11 @@ describe("SessionPanel menus", () => {
     host.remove();
   });
 
-  it("opens Skills as a first-class vertical rail area", () => {
+  it("opens Skills as a first-class navigation destination", () => {
     const host = document.body.appendChild(document.createElement("div"));
     const root = createRoot(host);
     const onArea = vi.fn();
-    act(() => root.render(<AgentRail agents={[agent]} area="agents" selectedAgentId="pi" theme="paper" onAgent={vi.fn()} onArea={onArea} onTheme={vi.fn()} />));
+    act(() => root.render(<AgentRail area="agents" theme="paper" onArea={onArea} onTheme={vi.fn()} />));
 
     const button = host.querySelector('button[aria-label="Skills"]');
     expect(button).not.toBeNull();

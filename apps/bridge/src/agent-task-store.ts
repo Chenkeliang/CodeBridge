@@ -7,13 +7,14 @@ import type { AgentTaskAttempt, AgentTaskDefinition, AgentTaskDraft, AgentTaskSc
 import { nextTaskRun } from "./task-schedule.js";
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
 const terminal = new Set(["succeeded", "failed", "cancelled", "interrupted", "skipped"]);
+type StoredTask = AgentTaskDefinition & { pendingProjection?: { version: number; attemptId?: string } };
 
 export class TaskConflictError extends Error {
   readonly status = 409;
 }
 export function taskDraft(task: AgentTaskDraft): AgentTaskDraft {
   const { name, prompt, agentId, cwd, skills, model, effort, permissionMode, schedule, timezone, catchUp, notification, target, enabled } = task;
-  return structuredClone({ name, prompt, agentId, cwd, skills, model, effort, permissionMode, schedule, timezone, catchUp, notification, target, enabled,
+  return structuredClone({ name, prompt, agentId, cwd, skills, model, effort, permissionMode, schedule, timezone, catchUp, notification, target, enabled, dependencies: task.dependencies,
     ...(task.followup ? { followup: task.followup } : {}) });
 }
 
@@ -74,11 +75,12 @@ export class AgentTaskStore {
           return this.require(prior.task_id);
         }
       }
-      const task: AgentTaskDefinition = { ...taskDraft(draft), schedule: schedule.kind === "once" ? schedule.at : draft.schedule,
+      const task: StoredTask = { ...taskDraft(draft), schedule: schedule.kind === "once" ? schedule.at : draft.schedule,
         id: `task_${randomUUID().replaceAll("-", "")}`, version: 1,
         parsedSchedule: schedule, nextRunAt: draft.enabled ? nextTaskRun(schedule, draft.timezone, now) : null,
         activeAttemptId: null, lastRunAt: null, pausedReason: draft.enabled ? null : "新任务尚未启用",
         createdAt: now.toISOString(), updatedAt: now.toISOString() };
+      if (task.followup) task.pendingProjection = { version: task.version };
       this.db.prepare("INSERT INTO agent_tasks(id,version,data) VALUES(?,?,?)").run(task.id, task.version, JSON.stringify(task));
       if (commandKey) this.db.prepare("INSERT INTO agent_task_creations(command_key,request_hash,task_id) VALUES(?,?,?)").run(commandKey, hash, task.id);
       return task;
@@ -109,10 +111,13 @@ export class AgentTaskStore {
     return this.transaction(() => {
       const task = this.require(id, expectedVersion);
       if (task.followup && (task.followup.status !== "waiting" || new Date(task.followup.deadlineAt) <= now)) throw new TaskConflictError("跟进已结束，不能恢复或延长期限");
+      if (enabled && task.followup && !task.pendingReviewAttemptId) throw new TaskConflictError("跟进没有待核对的运行，不能恢复或延长期限");
       if (enabled && task.pendingReviewAttemptId !== acknowledgedAttemptId) throw new TaskConflictError("上次执行结果不明，请核对后勾选确认再恢复");
-      const nextRunAt = enabled ? nextTaskRun(task.parsedSchedule, task.timezone, now) : null;
+      const nextRunAt = enabled ? nextTaskRun(task.parsedSchedule, task.timezone, now, task.followup ? task.createdAt : undefined) : null;
+      if (enabled && task.followup && nextRunAt && nextRunAt >= task.followup.deadlineAt) throw new TaskConflictError("截止前已无剩余查询，请在原话题重新发起");
       if (enabled && !nextRunAt) throw new Error("一次性计划时间已过，请先调整计划；运行一次仍可显式触发");
-      const next = { ...task, enabled, nextRunAt, pausedReason: enabled ? null : "已暂停未来触发，进行中的任务继续运行", version: task.version + 1, updatedAt: now.toISOString() };
+      const next: StoredTask = { ...task, enabled, nextRunAt, pausedReason: enabled ? null : "已暂停未来触发，进行中的任务继续运行", version: task.version + 1, updatedAt: now.toISOString() };
+      if (task.followup && enabled) next.pendingProjection = { version: next.version };
       if (enabled) delete next.pendingReviewAttemptId;
       this.write(next); return next;
     });
@@ -126,6 +131,7 @@ export class AgentTaskStore {
       if (task.followup && !input.skipReason && (task.followup.status !== "waiting" || new Date(task.followup.deadlineAt) <= input.now)) throw new TaskConflictError("跟进已到期或结束，未调用Agent");
       if (input.trigger === "scheduled" && (!task.enabled || task.nextRunAt !== input.scheduledAt)) return null;
       if (input.trigger === "scheduled" && task.pendingReviewAttemptId !== undefined) return null;
+      if (task.followup && !task.enabled) throw new TaskConflictError("跟进已暂停，请先核对上次结果并恢复跟进");
       if (task.pendingReviewAttemptId !== undefined && input.acknowledgedAttemptId !== task.pendingReviewAttemptId) {
         throw new TaskConflictError("请先核对上次执行结果，再明确确认重新执行");
       }
@@ -134,21 +140,27 @@ export class AgentTaskStore {
       }
       if (task.activeAttemptId && input.trigger !== "scheduled") throw new TaskConflictError("此任务仍有一轮运行或等待审批，请结束后重试");
       const skipped = input.skipReason ?? (task.activeAttemptId ? "上一轮尚未结束，本次重叠计划已跳过" : null);
-      const attemptId = `taskrun_${randomUUID().replaceAll("-", "")}`;
-      const definition = taskDraft(input.definition ?? task);
-      const attempt: AgentTaskAttempt = { id: attemptId, taskId: id, trigger: input.trigger, scheduledAt: input.scheduledAt,
-        startedAt: input.now.toISOString(), finishedAt: skipped ? input.now.toISOString() : null,
-        status: skipped ? "skipped" : "claimed", reason: skipped, outcomeUncertain: false, sessionId: `sess_${attemptId}`, runId: null, turnId: null, workItemId: null,
-        definition, retryOf: input.retryOf ?? null, result: "", deliveryState: definition.target.channel === "local" ? "local" : skipped ? "suppressed" : "pending" };
-      this.db.prepare("INSERT INTO agent_task_attempts(id,task_id,trigger_key,session_id,state,created_at,data) VALUES(?,?,?,?,?,?,?)")
-        .run(attempt.id, id, `${id}:${input.key}`, attempt.sessionId, attempt.status, attempt.startedAt, JSON.stringify(attempt));
+      const attempt = this.insertAttempt(task, input, skipped);
       const reviewed = task.pendingReviewAttemptId !== undefined;
       const next = { ...task, ...(reviewed ? { pausedReason: "已核对上次执行结果，未来调度仍暂停", version: task.version + 1 } : {}), updatedAt: input.now.toISOString(), activeAttemptId: skipped ? task.activeAttemptId : attempt.id,
         lastRunAt: skipped ? task.lastRunAt : input.now.toISOString(),
-        nextRunAt: input.trigger === "scheduled" ? nextTaskRun(task.parsedSchedule, task.timezone, input.now) : task.nextRunAt };
+        nextRunAt: input.trigger === "scheduled" ? nextTaskRun(task.parsedSchedule, task.timezone, input.now, input.scheduledAt) : task.nextRunAt };
+      if (task.followup && next.nextRunAt && next.nextRunAt >= task.followup.deadlineAt) next.nextRunAt = null;
       if (reviewed) delete next.pendingReviewAttemptId;
       this.write(next); return attempt;
     });
+  }
+  private insertAttempt(task: AgentTaskDefinition, input: { key: string; trigger: AgentTaskAttempt["trigger"]; scheduledAt: string; now: Date;
+    retryOf?: string; definition?: AgentTaskDraft }, skipped: string | null): AgentTaskAttempt {
+    const id = `taskrun_${randomUUID().replaceAll("-", "")}`;
+    const definition = taskDraft(input.definition ?? task);
+    const attempt: AgentTaskAttempt = { id, taskId: task.id, trigger: input.trigger, scheduledAt: input.scheduledAt,
+      startedAt: input.now.toISOString(), finishedAt: skipped ? input.now.toISOString() : null,
+      status: skipped ? "skipped" : "claimed", reason: skipped, outcomeUncertain: false, sessionId: `sess_${id}`, runId: null, turnId: null, workItemId: null,
+      definition, retryOf: input.retryOf ?? null, result: "", deliveryState: definition.target.channel === "local" ? "local" : skipped && definition.followup?.status !== "expired" ? "suppressed" : "pending" };
+    this.db.prepare("INSERT INTO agent_task_attempts(id,task_id,trigger_key,session_id,state,created_at,data) VALUES(?,?,?,?,?,?,?)")
+      .run(id, task.id, `${task.id}:${input.key}`, attempt.sessionId, attempt.status, attempt.startedAt, JSON.stringify(attempt));
+    return attempt;
   }
   getAttempt(id: string): AgentTaskAttempt | undefined {
     const row = this.db.prepare("SELECT data FROM agent_task_attempts WHERE id=?").get(id) as { data: string } | undefined;
@@ -181,15 +193,31 @@ export class AgentTaskStore {
       const next = { ...current, ...patch, outcomeUncertain: current.outcomeUncertain || patch.outcomeUncertain === true || patch.status === "interrupted" };
       this.db.prepare("UPDATE agent_task_attempts SET run_id=?,state=?,data=? WHERE id=?").run(next.runId, next.status, JSON.stringify(next), id);
       if (terminal.has(next.status)) {
-        const task = this.require(next.taskId);
+        const task: StoredTask = this.require(next.taskId);
         if (task.activeAttemptId === id) {
           task.activeAttemptId = null;
-          if (next.outcomeUncertain && (!task.followup || task.followup.status === "waiting")) { task.enabled = false; task.nextRunAt = null; task.pendingReviewAttemptId = id; task.pausedReason = "执行结果不明：本次已中断，请核对实际结果后再恢复或重新执行"; task.version++; }
+          if (next.outcomeUncertain && (!task.followup || task.followup.status === "waiting")) {
+            task.enabled = false; task.nextRunAt = null; task.pendingReviewAttemptId = id;
+            task.pausedReason = "执行结果不明：本次已中断，请核对实际结果后再恢复或重新执行"; task.version++;
+            if (task.followup) task.pendingProjection = { version: task.version };
+          }
           this.write(task);
         }
       }
       return next;
     });
+  }
+  coverageRows(taskId: string) {
+    return this.db.prepare(`SELECT state AS status, json_extract(data,'$.trigger') AS trigger,
+      json_extract(data,'$.finishedAt') AS finishedAt,
+      CASE WHEN json_extract(data,'$.followupApplied')=1 AND length(trim(json_extract(data,'$.result')))>0
+        THEN json_extract(data,'$.observation.status') END AS observationStatus,
+      json_extract(data,'$.observation.coveredFrom') AS coveredFrom,
+      json_extract(data,'$.observation.coveredThrough') AS coveredThrough
+      FROM agent_task_attempts WHERE task_id=? AND trigger_key != (task_id || ':followup:expiry') ORDER BY created_at`).all(taskId) as Array<{
+        status: AgentTaskAttempt["status"]; trigger: string; finishedAt: string | null;
+        observationStatus: string | null; coveredFrom: string | null; coveredThrough: string | null;
+      }>;
   }
   deliveryIssues(): AgentTaskAttempt[] {
     return (this.db.prepare("SELECT data FROM agent_task_attempts WHERE json_extract(data,'$.deliveryState') IN ('failed','unknown') ORDER BY created_at DESC")
@@ -213,21 +241,36 @@ export class AgentTaskStore {
     const row = this.db.prepare("SELECT data FROM agent_task_attempts WHERE task_id=? AND state!='skipped' ORDER BY rowid DESC LIMIT 1").get(taskId) as { data: string } | undefined;
     return row ? JSON.parse(row.data) : undefined;
   }
-  updateFollowup(id: string, status: AgentTaskFollowup["status"], summary: string, now: Date, observationKey = "terminal", attemptId?: string): AgentTaskDefinition {
+  updateFollowup(id: string, status: AgentTaskFollowup["status"], summary: string, now: Date, observationKey = "terminal", attemptId?: string, deadlineResult?: AgentTaskFollowup["deadlineResult"]): AgentTaskDefinition {
     return this.transaction(() => {
-      const task = this.require(id);
+      const task: StoredTask = this.require(id);
       if (!task.followup) throw new Error("当前任务不是跟进任务");
       const attempt = attemptId ? this.getAttempt(attemptId) : undefined;
       if (attempt?.followupApplied) return task;
       if (task.followup.status !== "waiting") return task;
-      task.followup = { ...task.followup, status,
+      const observation = attempt?.status === "succeeded" && attempt.result.trim() ? attempt.observation : undefined;
+      task.followup = { ...task.followup, status, ...(deadlineResult ? { deadlineResult } : {}),
+        ...(observation?.checkpoint ? { checkpoint: observation.checkpoint } : {}),
+        ...(observation?.coveredFrom && observation.coveredThrough ? { coveredFrom: observation.coveredFrom, coveredThrough: observation.coveredThrough } : {}),
         lastSummary: observationKey === "waiting" && task.followup.lastObservationKey ? task.followup.lastSummary : summary,
-        lastObservedAt: now.toISOString(), lastObservationKey: observationKey === "waiting" ? task.followup.lastObservationKey : observationKey };
-      if (status !== "waiting") { task.enabled = false; task.nextRunAt = null; task.pausedReason = summary; }
-      task.version++; task.updatedAt = now.toISOString(); this.write(task);
+        lastObservedAt: observation ? attempt!.finishedAt ?? now.toISOString() : task.followup.lastObservedAt,
+        lastObservationKey: observationKey === "waiting" ? task.followup.lastObservationKey : observationKey };
+      if (status !== "waiting") { task.enabled = false; task.nextRunAt = null; task.pausedReason = summary; delete task.pendingReviewAttemptId; }
+      task.version++; task.updatedAt = now.toISOString();
+      if (observationKey !== "waiting") task.pendingProjection = { version: task.version, attemptId: observation ? attemptId : undefined };
+      if (status === "expired") this.insertAttempt(task, { key: "followup:expiry", trigger: "manual", scheduledAt: task.followup.deadlineAt, now }, "跟进到期，仅发送总结，未启动查询");
+      this.write(task);
       if (attempt) this.db.prepare("UPDATE agent_task_attempts SET data=? WHERE id=?").run(JSON.stringify({ ...attempt, followupApplied: true }), attempt.id);
       return task;
     });
+  }
+  projectionDelivered(id: string, version: number): void {
+    this.db.prepare("UPDATE agent_tasks SET data=json_remove(data,'$.pendingProjection') WHERE id=? AND json_extract(data,'$.pendingProjection.version')=?").run(id, version);
+  }
+  pendingProjection(task: StoredTask) { return task.pendingProjection; }
+  expiryAttempt(taskId: string): AgentTaskAttempt | undefined {
+    const row = this.db.prepare("SELECT data FROM agent_task_attempts WHERE trigger_key=?").get(`${taskId}:followup:expiry`) as { data: string } | undefined;
+    return row ? JSON.parse(row.data) : undefined;
   }
   notice(id: string): TaskNotice | undefined {
     const row = this.db.prepare("SELECT data FROM agent_task_notices WHERE id=?").get(id) as { data: string } | undefined;

@@ -36,7 +36,8 @@ function fixture(target: AgentTaskTarget = { channel: "local" }) {
     return service.prepareRunRequest(run, request);
   } });
   const send = vi.fn(async (_target: AgentTaskTarget, _text: string) => {}), sendFile = vi.fn(async (_target: AgentTaskTarget, _file: string) => {});
-  const runner = { authorizeDirectory: vi.fn(async (cwd: string) => ({ ok: true, path: cwd })), listTaskSkills: vi.fn(async () => ({ skills: [], targets: [], summary: { total: 0, sources: 0, linked: 0, issues: 0 }, scanned_at: clock.toISOString() })) };
+  const runner = { checkTaskDependencies: vi.fn(async () => ({ cli: [], mcp: [], internalMcp: true })),
+    authorizeDirectory: vi.fn(async (cwd: string) => ({ ok: true, path: cwd })), listTaskSkills: vi.fn(async () => ({ skills: [], targets: [], summary: { total: 0, sources: 0, linked: 0, issues: 0 }, scanned_at: clock.toISOString() })) };
   const options: AgentTaskServiceOptions = { store: tasks, workItems: items, catalog, coordinator, executor, config: () => config, agents: () => agents, runner, connected: () => true,
     feishuChats: async () => [{ id: "oc_fixture", name: "Fixture group" }], send, sendFile, dataDir: root, now: () => clock };
   service = new AgentTaskService(options);
@@ -48,6 +49,27 @@ function fixture(target: AgentTaskTarget = { channel: "local" }) {
   return { root, config, tasks, items, catalog, coordinator, executor, requests, control, agents, runner, send, sendFile, service, options, draft, save, finish, setNow: (value: string) => { clock = new Date(value); } };
 }
 describe("Agent scheduled task runtime", () => {
+  it("schedules other tasks during a slow notification across multiple ticks", async () => {
+    const f = fixture({ channel: "feishu", chatId: "oc_fixture" });
+    f.draft.enabled = true;
+    const { task: fast } = await f.save();
+    f.draft.notification = "progress"; f.draft.schedule = "1分钟后";
+    const { task: slow } = await f.save();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    f.send.mockImplementationOnce(() => held);
+    f.setNow("2026-10-15T00:01:00Z");
+    const first = f.service.tick();
+    try {
+      await vi.waitFor(() => expect(f.send).toHaveBeenCalledTimes(1));
+      f.setNow("2026-10-15T00:10:00Z");
+      await f.service.tick();
+      await f.finish(f.tasks.latestAttempt(fast.id)!.id);
+      expect(f.tasks.attempts(slow.id).total).toBe(1);
+    } finally { release(); await first; }
+    await f.finish(f.tasks.latestAttempt(slow.id)!.id);
+    expect(f.requests).toHaveLength(2);
+  });
   it("preflights and saves a paused task without invoking an Agent, sending a message or copying Skill data", async () => {
     const f = fixture();
     const preview = await f.service.preflight(f.draft);

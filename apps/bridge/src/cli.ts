@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readAlertIncidents } from "./alert-incidents.js";
 import { AgentTaskStore } from "./agent-task-store.js";
+import { followupAlertStatus, followupSource } from "./task-followup.js";
 import { AgentTaskService } from "./agent-tasks.js";
 import { TaskAttentionService } from "./task-attention.js";
 import { runTaskCommand, TASK_COMMAND_HELP } from "@codebridge/core/task-cli";
@@ -645,7 +646,7 @@ program
     store.onChange(() => connections!.syncConfig());
 
     tasks = new AgentTaskService({
-      isHostOwner,
+      isHostOwner, mcpRegistry,
       store: taskStore, workItems: workItemStore, catalog: sessionCatalog, coordinator: sessionCoordinator, executor: runExecutor,
       config: () => store.get(), agents: () => registry.list(), runner: runnerClient, dataDir,
       connected: (channel) => channel === "feishu" ? bridge?.isConnected ?? false : telegram?.isConnected ?? false,
@@ -666,10 +667,15 @@ program
         return alertMonitor.listIncidents(target.chatId).some(i => i.sourceMessageIds.includes(target.topicId!) && i.status === "dismissed");
       },
       onFollowupState: async (task, observation) => {
-        if (!alertMonitor || !task.target.chatId || !task.target.topicId) return;
-        const status = task.followup!.status === "waiting" ? "investigating" : observation?.caseStatus ?? (task.followup!.status === "blocked" || task.followup!.status === "expired" ? "blocked" : "waiting");
+        if (!task.target.chatId || !task.target.topicId) return;
+        const monitor = store.get().feishu.alertMonitor;
+        if (!alertMonitor) {
+          if (monitor?.enabled && monitor.groups.some(g => g.enabled !== false && g.chatId === task.target.chatId)) throw new Error("告警服务尚未就绪");
+          return;
+        }
+        const status = followupAlertStatus(task, observation);
         await alertMonitor.projectFollowup(task.target.chatId, task.target.topicId, status,
-          observation?.summary ?? task.followup!.lastSummary ?? `已登记后台跟进，截止 ${task.followup!.deadlineAt}`, task.followup!.origin.sourceMessageId);
+          task.pendingReviewAttemptId !== undefined ? "本轮执行结果不明，跟进已暂停，请核对后恢复。" : observation?.summary ?? task.followup!.lastSummary ?? `已登记后台跟进，截止 ${task.followup!.deadlineAt}`, task.followup!.origin.sourceMessageId);
       },
       isMaintenance: () => deployment.isMaintenance() || Boolean(connections?.isApplying()),
       send: async (target, text) => {
@@ -749,6 +755,10 @@ program
               : bridge
                 ? bridge.sendOutboundMarkdown(chatId, markdown, topicId, sourceMessageId)
                 : Promise.reject(new Error("飞书通道未配置")),
+          readFollowupThread: (args, scope, current) => {
+            if (!bridge) throw new Error("飞书通道未配置");
+            return bridge.readFollowupThread(args, scope, current);
+          },
           readFeishuCli: async (args, context) => {
             if (bridge) return bridge.readFeishuCli(args, context);
             if (context.chatId) throw new Error("飞书通道未配置");
@@ -775,7 +785,17 @@ sessionCatalogApp,
 mcpApp,
 skillApp,
 () => publisherStore.current(),
-{ taskTarget: (runId) => tasks.targetForRun(runId), taskFile: (runId, source) => tasks.prepareOutboundFile(runId, source) }
+{ followupSource: runId => {
+    const target = tasks.followupReadTarget(runId);
+    const origin = taskStore.forRun(runId)?.definition.followup?.origin;
+    if (!target || !origin?.isGroup || !target.chatId || !target.topicId) return;
+    const source = followupSource(workItemStore, sessionCatalog, store.get(), origin.runId);
+    if (source.target.chatId !== target.chatId || source.target.topicId !== target.topicId ||
+        source.origin.creatorId !== origin.creatorId || source.origin.sourceMessageId !== origin.sourceMessageId) {
+      throw new Error("原跟进来源已变化，不能读取话题");
+    }
+    return { chatId: target.chatId, topicId: target.topicId, sourceMessageId: origin.sourceMessageId, creatorId: origin.creatorId };
+  }, taskTarget: (runId) => tasks.targetForRun(runId), taskFile: (runId, source) => tasks.prepareOutboundFile(runId, source) }
 );
     apiApp.route("/", createManagementApp({
       groups, isHostOwner,

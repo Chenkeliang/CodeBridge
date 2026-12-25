@@ -18,7 +18,7 @@ import {
   FileText,
   FolderOpen,
   LoaderCircle,
-  Send,
+  ArrowUp,
   Square,
 } from "lucide-react";
 import { useState } from "react";
@@ -204,7 +204,7 @@ export function Composer({ attachments, commands, commandCatalogState, contextOp
       onTrigger={handleTrigger}
       value={draft}
     />
-    <div className="flex items-end justify-between gap-3 px-3 pb-2.5">
+    <div className="cb-tools flex items-end justify-between gap-3 px-3 pb-2.5">
       <div className="flex items-center gap-1">
         <ComposerActions
 
@@ -244,7 +244,7 @@ export function Composer({ attachments, commands, commandCatalogState, contextOp
           onClick={submitWithSweep}
           size="icon"
         >
-          {sending ? <LoaderCircle className="size-4 animate-spin" /> : <Send className="size-4" />}
+          {sending ? <LoaderCircle className="size-4 animate-spin" /> : <ArrowUp className="size-[18px]" />}
         </Button>
       </div>
     </div>
@@ -280,7 +280,7 @@ function ContextPicker({ activeIndex, entries, listing, loading, onNavigate, onP
   onPick: (index: number) => void;
   onSelect: (index: number) => void;
 }) {
-  return <div className="surface-frosted absolute bottom-[calc(100%+0.5rem)] left-3 z-30 w-[420px] overflow-hidden rounded-lg border border-line-strong shadow-panel">
+  return <div className="cb-suggestions surface-frosted absolute bottom-[calc(100%+0.5rem)] left-3 z-30 w-[420px] overflow-hidden rounded-lg border border-line-strong shadow-panel">
     <div className="flex h-9 items-center gap-2 border-b border-line px-2.5 text-xs text-muted">
       {listing?.relativePath && <button
         aria-label="返回上级目录"
@@ -329,7 +329,7 @@ function CommandPicker({ activeIndex, commands, diagnostics, catalogState, onPic
   onPick: (index: number) => void;
   onSelect: (index: number) => void;
 }) {
-  return <div className="surface-frosted absolute bottom-[calc(100%+0.5rem)] left-3 z-30 max-h-72 w-[420px] overflow-y-auto rounded-lg border border-line-strong p-1 shadow-panel">
+  return <div className="cb-suggestions surface-frosted absolute bottom-[calc(100%+0.5rem)] left-3 z-30 max-h-72 w-[420px] overflow-y-auto rounded-lg border border-line-strong p-1 shadow-panel">
     {commands.map((command, index) => <button
       aria-selected={index === activeIndex}
       className={cn(

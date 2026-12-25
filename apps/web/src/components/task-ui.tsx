@@ -1,3 +1,4 @@
+import { AlertTriangle } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { DEFAULT_SELECT_VALUE } from "@/components/workbench-shared";
@@ -9,11 +10,11 @@ export function taskDate(value: string | null | undefined, timezone?: string): s
   return new Date(value).toLocaleString("zh-CN", { hour12: false, ...(timezone ? { timeZone: timezone } : {}) });
 }
 export function TaskField({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
-  return <label className="grid min-w-0 gap-1.5 text-sm font-medium text-ink"><span>{label}</span>{children}{hint && <span className="text-xs font-normal leading-5 text-muted">{hint}</span>}</label>;
+  return <label className="resource-field grid min-w-0 content-start gap-1.5 text-sm font-medium text-ink"><span>{label}</span>{children}{hint && <span className="text-xs font-normal leading-5 text-muted">{hint}</span>}</label>;
 }
 export function TaskSelect({ label, value, options, disabled, onChange }: { label: string; value: string; disabled?: boolean; options: Array<{ value: string; label: string; disabled?: boolean }>; onChange: (value: string) => void }) {
   return <Select disabled={disabled} onValueChange={(next) => onChange(next === DEFAULT_SELECT_VALUE ? "" : next)} value={value || DEFAULT_SELECT_VALUE}>
-    <SelectTrigger aria-label={label} className={`${taskInputClass} h-10`}><SelectValue /></SelectTrigger><SelectContent className="border-line-strong bg-surface text-ink">{options.map((option) => <SelectItem disabled={option.disabled} key={option.value} value={option.value || DEFAULT_SELECT_VALUE}>{option.label}</SelectItem>)}</SelectContent>
+    <SelectTrigger aria-label={label} className={`${taskInputClass} h-10 text-left`}><SelectValue /></SelectTrigger><SelectContent className="border-line-strong bg-surface text-ink">{options.map((option) => <SelectItem disabled={option.disabled} key={option.value} value={option.value || DEFAULT_SELECT_VALUE}>{option.label}</SelectItem>)}</SelectContent>
   </Select>;
 }
 /** Status polling discards late responses and never owns an editor's draft or revision. */
@@ -36,5 +37,5 @@ export function useTaskResource<T>(loader: () => Promise<T>, poll = true) {
   return { data, error, loading, reload };
 }
 export function TaskError({ message }: { message: string | null | undefined }) {
-  return message ? <p className="break-words rounded-md bg-danger-soft px-4 py-3 text-sm leading-6 text-danger" role="alert">{message}</p> : null;
+  return message ? <p className="resource-error" role="alert"><AlertTriangle size={17} aria-hidden="true"/><span>{message}</span></p> : null;
 }

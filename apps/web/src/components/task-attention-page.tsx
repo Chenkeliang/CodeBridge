@@ -1,36 +1,220 @@
-import { useCallback, useRef, useState } from "react";
-import { ArrowUpRight, Check, ChevronRight, Inbox, RefreshCw, X } from "lucide-react";
+import "./resource-pages.css";
+import "./task-attention-page.css";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { ArrowUpRight, Check, ChevronRight, Inbox, RefreshCw, X, ShieldCheck, MessageCircleQuestion, CirclePause, TriangleAlert, Send } from "lucide-react";
 import type { TaskAttentionItem } from "@codebridge/core";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { TaskError, TaskSelect, taskDate, useTaskResource } from "@/components/task-ui";
-const labels: Record<TaskAttentionItem["kind"], string> = { runtime_approval: "执行步骤审批", agent_permission: "Agent权限请求", paused_queue: "暂停的队列", failed_run: "执行未完成", task_delivery: "结果投递问题" };
-export function TaskAttentionPage({ onOpenSession, onOpenTask }: { onOpenSession: (id: string) => Promise<void>; onOpenTask: (taskId: string, attemptId?: string) => void }) {
-  const [kind, setKind] = useState<TaskAttentionItem["kind"] | "">(""), [offset, setOffset] = useState(0), [resolving, setResolving] = useState<string | null>(null), [actionError, setActionError] = useState<string | null>(null);
-  const inFlight = useRef(false), loader = useCallback(() => api.pendingTasks(kind || undefined, offset), [kind, offset]), resource = useTaskResource(loader);
-  async function resolve(item: TaskAttentionItem, approve: boolean) {
-    if (!item.runId || !item.approvalId || inFlight.current) return;
-    inFlight.current = true; setResolving(item.id); setActionError(null);
-    try {
-      const result = await api.resolveAgentPermission(item.runId, item.approvalId, approve);
-      if (!result.resolved) throw new Error("请求已被处理或已过期，未批准其他请求，请刷新后查看");
-      await resource.reload();
-    } catch (caught) {
-      setActionError(caught instanceof Error ? caught.message : "权限处理未完成，请刷新后重试");
-      await resource.reload();
-    } finally { inFlight.current = false; setResolving(null); }
+
+const labels = { runtime_approval: "执行步骤审批", agent_permission: "Agent 权限请求", paused_queue: "暂停的队列", failed_run: "执行未完成", task_delivery: "结果投递问题" };
+const icons = { runtime_approval: ShieldCheck, agent_permission: MessageCircleQuestion, paused_queue: CirclePause, failed_run: TriangleAlert, task_delivery: Send };
+export interface AttentionListPosition {
+  kind: TaskAttentionItem["kind"] | "";
+  offset: number;
+  scrollTop: number;
+}
+interface AttentionProps {
+  initialItem?: TaskAttentionItem;
+  initialPosition?: AttentionListPosition;
+  onLeave?: (position: AttentionListPosition) => void;
+  onOpenSession: (id: string, item?: TaskAttentionItem) => Promise<void>;
+  onOpenTask: (taskId: string, attemptId?: string, item?: TaskAttentionItem) => void;
+}
+
+function matches(item: TaskAttentionItem, original: TaskAttentionItem) {
+  return item.id === original.id && item.kind === original.kind && item.sessionId === original.sessionId
+    && item.agentId === original.agentId && item.runId === original.runId && item.approvalId === original.approvalId
+    && item.taskId === original.taskId && item.attemptId === original.attemptId
+    && (item.kind !== "agent_permission" || (item.summary === original.summary && item.expiresAt === original.expiresAt));
+}
+
+export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpenSession, onOpenTask }: AttentionProps) {
+  const [kind, setKind] = useState<AttentionListPosition["kind"]>(initialPosition?.kind ?? "");
+  const [offset, setOffset] = useState(initialPosition?.offset ?? 0);
+  const [selected, select] = useState(initialPosition ? undefined : initialItem);
+  const [busy, setBusy] = useState<"open" | "allow" | "deny" | null>(null);
+  const [result, setResult] = useState<{ success: string } | { error: string } | null>(null);
+  const inFlight = useRef(false);
+  const list = useRef<HTMLElement>(null);
+  const restore = useRef(initialPosition);
+  const modal = useRef<HTMLDialogElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const refresh = useRef<HTMLButtonElement>(null);
+  const loader = useCallback(async () => ({
+    ...await api.pendingTasks(kind || undefined, offset), kind, offset, readAt: Date.now(),
+  }), [kind, offset]);
+  const resource = useTaskResource(loader);
+  // Ignore the previous filter's rows while a new page is loading.
+  const page = resource.data?.kind === kind && resource.data.offset === offset ? resource.data : null;
+  const current = selected && page?.items.find(item => matches(item, selected));
+  const item = current ?? selected;
+  const target = selected ?? (initialPosition && initialItem);
+  const expired = !!item?.expiresAt && !!page && !(Date.parse(item.expiresAt) > page.readAt);
+  const permission = current?.kind === "agent_permission";
+  const success = result && "success" in result && result.success;
+  let problem = result && "error" in result ? result.error : resource.error;
+  if (page && selected && !problem) {
+    if (expired) problem = "请求已过期，请返回列表查看最新状态。";
+    else if ((!current || permission) && page.issues.length) problem = page.issues[0]!;
+    else if (!current) problem = "当前页已找不到这条待办。它可能已处理、已变更或移至其他页。";
+    else if (permission && (!current.runId || !current.approvalId)) problem = "权限请求信息不完整，请重新核对。";
   }
-  return <section aria-label="待处理总览" className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-    <header className="flex flex-wrap items-start justify-between gap-4 border-b border-line bg-sidebar px-5 py-5 md:px-8"><div><h1 className="font-brand text-xl font-normal tracking-tight text-ink">待处理</h1><p className="mt-1 text-sm leading-6 text-muted">找到正在等你的任务，进入原会话或结果记录处理。</p></div><Button aria-label="刷新待处理" onClick={() => void resource.reload()} size="sm" variant="outline"><RefreshCw className="mr-1.5 size-3.5" />刷新</Button></header>
-    <div className="mx-auto grid w-full max-w-5xl gap-5 px-5 py-6 md:px-8"><div className="flex flex-wrap items-center justify-between gap-3"><div className="w-full sm:w-64"><TaskSelect label="待处理类型" onChange={(value) => { setKind(value as TaskAttentionItem["kind"] | ""); setOffset(0); }} options={[{ value: "", label: "全部类型" }, ...Object.entries(labels).map(([value, label]) => ({ value, label }))]} value={kind} /></div>{resource.data && <span className="text-xs text-muted">共{resource.data.total}项 · {resource.loading ? "正在更新" : `检查于 ${taskDate(resource.data.checkedAt)}`}</span>}</div>
-      <TaskError message={resource.error ?? actionError} />{resource.data?.issues.map((issue) => <p className="text-sm leading-6 text-danger" key={issue} role="alert">{issue}</p>)}
-      {!resource.data ? <p className="py-10 text-sm text-muted" role="status">{resource.loading ? "正在读取待处理事项…" : "待处理事项尚未读到，请刷新后重试。"}</p> : !resource.data.items.length ? <div className="grid justify-items-start gap-3 border-y border-line py-12"><Inbox className="size-6 text-muted" /><h2 className="text-base font-medium text-ink">当前没有这类待处理事项</h2><p className="max-w-prose text-sm leading-6 text-muted">这里汇总权限请求、步骤审批、暂停队列、最近失败及定时任务投递问题。状态会自动更新。</p></div>
-        : <div className="divide-y divide-line border-y border-line" aria-busy={resource.loading}>{resource.data.items.map((item) => <article className="grid min-w-0 gap-3 py-5" key={item.id}><div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><p className="text-xs text-muted">{labels[item.kind]}{item.agentId ? ` · ${item.agentId}` : ""}</p><h2 className="mt-1 break-words text-sm font-medium text-ink">{item.title}</h2></div><time className="text-xs text-muted" dateTime={item.updatedAt}>{taskDate(item.updatedAt)}</time></div><p className="whitespace-pre-wrap break-words text-sm leading-6 text-ink-soft">{item.summary}</p>
-          {item.expiresAt && <p className="text-xs text-muted">本次步骤审批到期时间：{taskDate(item.expiresAt)}</p>}
-          <div className="flex flex-wrap gap-2">{item.kind === "agent_permission" && item.approvalId && <><Button aria-label={`允许权限请求 ${item.title}`} disabled={resolving !== null} onClick={() => void resolve(item, true)} size="sm" variant="secondary"><Check className="mr-1.5 size-4" />{resolving === item.id ? "处理中…" : "允许本次操作"}</Button><Button aria-label={`拒绝权限请求 ${item.title}`} disabled={resolving !== null} onClick={() => void resolve(item, false)} size="sm" variant="outline"><X className="mr-1.5 size-4" />拒绝</Button></>}
-            {item.taskId ? <Button onClick={() => onOpenTask(item.taskId!, item.attemptId)} size="sm" variant="outline">查看结果与恢复<ChevronRight className="ml-1 size-4" /></Button> : item.sessionId && <Button onClick={() => void onOpenSession(item.sessionId!)} size="sm" variant="outline"><ArrowUpRight className="mr-1.5 size-4" />{item.kind === "runtime_approval" ? "进入会话审批" : "进入会话处理"}</Button>}</div>
-        </article>)}</div>}
-      {resource.data && (offset > 0 || resource.data.nextOffset !== null) && <div className="flex gap-2"><Button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 30))} size="sm" variant="outline">上一页</Button><Button disabled={resource.data.nextOffset === null} onClick={() => setOffset(resource.data!.nextOffset!)} size="sm" variant="outline">下一页</Button></div>}
+
+  useLayoutEffect(() => {
+    if (!page || !restore.current || !list.current) return;
+    list.current.scrollTop = restore.current.scrollTop;
+    (trigger.current ?? refresh.current)?.focus({ preventScroll: true });
+    restore.current = undefined;
+  }, [page]);
+
+  useLayoutEffect(() => {
+    const node = modal.current;
+    if (!node || !selected || node.open) return;
+    node.showModal();
+    node.querySelector("button")?.focus({ preventScroll: true });
+  }, [selected]);
+
+  useLayoutEffect(() => {
+    const node = modal.current;
+    if (!node || !result) return;
+    node.scrollTop = node.scrollHeight;
+    node.querySelector<HTMLButtonElement>("footer button")?.focus({ preventScroll: true });
+  }, [result]);
+
+  async function close() {
+    const node = modal.current;
+    if (inFlight.current || !node?.open || node.inert) return;
+    node.inert = true;
+    const exit = node.getAnimations?.().find(a => a instanceof CSSAnimation && a.animationName === "attention-dismiss");
+    if (exit) await Promise.allSettled([exit.finished]);
+    if (node !== modal.current) return;
+    node.close();
+    (trigger.current ?? refresh.current)?.focus({ preventScroll: true });
+    select(undefined);
+    setResult(null);
+  }
+
+  async function resolve(request: TaskAttentionItem, approve: boolean) {
+    if (inFlight.current || request.kind !== "agent_permission" || !request.runId || !request.approvalId || problem || result) return;
+    inFlight.current = true;
+    setBusy(approve ? "allow" : "deny");
+    try {
+      // The same run may already be waiting for its next permission.
+      const latest = await loader();
+      if (!modal.current?.open) return;
+      const pending = latest.items.find(candidate => matches(candidate, request));
+      if (!pending || latest.issues.length || (pending.expiresAt && !(Date.parse(pending.expiresAt) > Date.now()))) {
+        throw new Error("未能核实原权限请求。本次未提交，请查看最新待办。");
+      }
+      const response = await api.resolveAgentPermission(request.runId, request.approvalId, approve);
+      if (!response.resolved) throw new Error("请求已变化或已处理，请查看最新待办。");
+      setResult({ success: approve ? "已允许本次操作" : "已拒绝本次操作" });
+    } catch (caught) {
+      setResult({ error: caught instanceof Error ? caught.message : "权限处理结果未确认，请核对最新状态。" });
+    } finally {
+      inFlight.current = false;
+      setBusy(null);
+      if (list.current) void resource.reload();
+    }
+  }
+
+  async function openOriginal(request: TaskAttentionItem) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy("open");
+    try {
+      onLeave?.({ kind, offset, scrollTop: list.current?.scrollTop ?? 0 });
+      if (request.taskId) onOpenTask(request.taskId, request.attemptId, request);
+      else if (request.sessionId) await onOpenSession(request.sessionId, request);
+    } catch (caught) {
+      setResult({ error: caught instanceof Error ? caught.message : "暂时无法打开，请稍后重试。" });
+    } finally {
+      inFlight.current = false;
+      setBusy(null);
+    }
+  }
+
+  const DetailIcon = success ? Check : problem ? TriangleAlert : item ? icons[item.kind] : Inbox;
+  return <section ref={list} aria-label="待处理总览" className="resource-page flex min-h-0 flex-1 flex-col overflow-y-auto">
+    <header className="resource-heading">
+      <h1 className="font-brand text-xl font-normal tracking-tight text-ink">待处理{page && <span className="attention-count">{page.total}</span>}</h1>
+      <Button ref={refresh} aria-label="刷新待处理" onClick={() => void resource.reload()} size="sm" variant="outline">
+        <RefreshCw size={15} />刷新
+      </Button>
+    </header>
+    <div className="resource-content grid gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="w-full sm:w-56">
+          <TaskSelect label="待处理类型" value={kind} onChange={value => { setKind(value as AttentionListPosition["kind"]); setOffset(0); }}
+            options={[{ value: "", label: "全部类型" }, ...Object.entries(labels).map(([value, label]) => ({ value, label }))]} />
+        </div>
+        {page && <span className="text-xs text-muted">最近检查 {taskDate(page.checkedAt)}</span>}
+      </div>
+      <TaskError message={resource.error} />
+      {page?.issues.map(message => <TaskError key={message} message={message} />)}
+      {!page ? !resource.error && <p className="py-10 text-sm text-muted" role="status">正在读取待处理事项…</p>
+        : !page.items.length ? <div className="resource-panel resource-empty" role="status">
+          <Inbox /><h2 className="text-base font-medium">{page.issues.length || resource.error ? "部分待办暂时无法核实" : offset ? "这一页已没有待办" : kind ? "当前没有这类待办" : "暂无待处理事项"}</h2>
+          {kind && <Button size="sm" onClick={() => { setKind(""); setOffset(0); }}>查看全部类型</Button>}
+        </div> : <div className="resource-list divide-y divide-line" aria-busy={resource.loading}>
+          {page.items.map(entry => {
+            const Icon = icons[entry.kind];
+            const marked = !!target && matches(entry, target);
+            return <button key={entry.id} type="button" className="attention-row" data-kind={entry.kind}
+              ref={marked ? trigger : undefined} aria-haspopup="dialog" aria-expanded={!!selected && marked}
+              data-returned={marked && !selected || undefined} onClick={() => { select(entry); void resource.reload(); }}>
+              <span className="attention-label"><Icon size={16} />{labels[entry.kind]}</span>
+              <span className="attention-copy"><strong>{entry.title}</strong><span>{entry.summary}</span></span>
+              <span className="attention-meta">{entry.agentId && <span>{entry.agentId}</span>}<time dateTime={entry.updatedAt}>{taskDate(entry.updatedAt)}</time></span>
+              <ChevronRight size={16} className="text-muted" />
+            </button>;
+          })}
+        </div>}
+      {page && (offset > 0 || page.nextOffset !== null) && <div className="flex gap-2">
+        <Button disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 30))} size="sm" variant="outline">上一页</Button>
+        <Button disabled={page.nextOffset === null} onClick={() => setOffset(page.nextOffset!)} size="sm" variant="outline">下一页</Button>
+      </div>}
     </div>
+
+    {item && <dialog ref={modal} className="resource-overlay attention-dialog" aria-labelledby="attention-title"
+      onCancel={event => { event.preventDefault(); close(); }} onClick={event => { if (event.target === event.currentTarget) close(); }}>
+      <div className="attention-details" data-kind={item.kind} data-state={success ? "done" : problem ? "error" : busy ? "busy" : "idle"}>
+        <header className="flex items-center">
+          <span className="attention-stamp" aria-hidden="true"><DetailIcon size={22} key={success ? "done" : problem ? "error" : item.kind} /></span>
+          <span className="attention-label">{labels[item.kind]}</span>
+          <Button aria-label="关闭待办详情" disabled={!!busy} size="icon" variant="ghost" onClick={close}><X size={18} /></Button>
+        </header>
+        <div className="attention-body">
+          <h2 id="attention-title">{item.title}</h2>
+          <dl>
+            {item.agentId && <div><dt>Agent</dt><dd>{item.agentId}</dd></div>}
+            <div><dt>更新时间</dt><dd>{taskDate(item.updatedAt)}</dd></div>
+            {item.expiresAt && <div><dt>到期时间</dt><dd>{taskDate(item.expiresAt)}</dd></div>}
+          </dl>
+          <p className="attention-summary">{item.summary}</p>
+          {success ? <p className="attention-confirmed" role="status"><Check size={17} />{success}</p>
+            : problem ? <TaskError message={problem} />
+            : !current ? <p role="status">正在核对这条待办…</p>
+            : busy ? <p role="status">{busy === "open" ? "正在打开关联记录…" : "正在处理这次权限请求…"}</p>
+            : permission ? <p className="text-sm text-muted">决定只对这次 Agent 请求生效。</p>
+            : current.kind === "runtime_approval" && current.approvalId ? <p className="text-sm text-muted">请在原会话核对执行内容和目标后审批。</p>
+            : !current.sessionId && !current.taskId && <p role="status">暂时没有可打开的关联记录。</p>}
+        </div>
+        <footer>
+          {success ? <Button onClick={close} variant="secondary">完成</Button>
+            : problem ? <Button disabled={!!busy || resource.loading} onClick={() => { setResult(null); void resource.reload(); }}><RefreshCw size={15} />重新核对</Button>
+            : current && <>
+              {(current.taskId || current.sessionId) && <Button disabled={!!busy} variant={permission ? "ghost" : "secondary"} onClick={() => void openOriginal(current)}>
+                {current.taskId ? "查看结果与恢复" : current.kind === "runtime_approval" && current.approvalId ? "进入会话审批" : "进入会话处理"}<ArrowUpRight size={16} />
+              </Button>}
+              {permission && <>
+                <Button variant="outline" disabled={!!busy || resource.loading} onClick={() => void resolve(current, false)}>{busy === "deny" ? "拒绝中…" : "拒绝"}</Button>
+                <Button variant="secondary" disabled={!!busy || resource.loading} onClick={() => void resolve(current, true)}>{busy === "allow" ? "处理中…" : "允许本次操作"}</Button>
+              </>}
+            </>}
+        </footer>
+      </div>
+    </dialog>}
   </section>;
 }

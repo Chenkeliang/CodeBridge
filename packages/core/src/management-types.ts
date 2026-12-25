@@ -29,6 +29,8 @@ export interface ManagedAlertSourcePage { sources: ManagedAlertSource[]; nextPag
 export interface ManagedAlert {
   channel?: "feishu";
   chatId: string; name?: string; senderAppIds: string[]; approverOpenIds: string[]; responsibleOpenIds?: string[];
+  /** Group preference before the global switch. The existing enabled field remains the effective state. */
+  groupEnabled?: boolean;
   runbookPath?: string; enabled: boolean; pollIntervalMs: number;
 }
 export interface ManagedPublisher { label: string; chatId: string; topicId?: string; routes: string[] }
@@ -39,6 +41,7 @@ export interface ManagedLocalTask {
 }
 export interface ManagementSnapshot {
   revision: string; backup?: string; channels: ManagedChannel[]; alerts: ManagedAlert[]; publishers: ManagedPublisher[];
+  alertMonitorEnabled?: boolean;
   local: { tasks: ManagedLocalTask[]; issues: Array<{ id: string; name: string; message: string }>; supported: boolean };
 }
 export interface ManagedRule {

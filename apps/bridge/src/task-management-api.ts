@@ -1,3 +1,4 @@
+import { taskCoverage } from "./task-coverage.js";
 import fs from "node:fs";
 import type { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -94,7 +95,7 @@ export function registerTaskManagementRoutes(app: Hono, options: {
   app.get("/v1/management/agent-tasks/:id", (c) => {
     const value = task(c.req.param("id")), offset = pageNumber(c.req.query("offset"), 0, 1_000_000), limit = Math.max(1, pageNumber(c.req.query("limit"), 20, 50));
     const runs = tasks().store.attempts(value.id, offset, limit);
-    return c.json({ revision: options.revision(), task: value, runs: runs.items, total: runs.total, nextOffset: offset + runs.items.length < runs.total ? offset + runs.items.length : null });
+    return c.json({ revision: options.revision(), task: value, ...(value.followup ? {coverage:taskCoverage(value,tasks().store,new Date())} : {}), runs: runs.items, total: runs.total, nextOffset: offset + runs.items.length < runs.total ? offset + runs.items.length : null });
   });
   app.put("/v1/management/agent-tasks/:id", async (c) => {
     const id = c.req.param("id"), body = object(await c.req.json()); task(id);

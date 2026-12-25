@@ -1,0 +1,280 @@
+.cb-home .flow {
+  --trace-left: #83d9bc;
+  --trace-right: #96bfdb;
+  --edge-ink: #474f51;
+  --slot: #1c1f21;
+  --grid: #9ebac914;
+  position: relative;
+  container: routes / inline-size;
+  background:
+    radial-gradient(ellipse at 50% 52%, #29473c80, transparent 60%),
+    linear-gradient(112deg, #111c19, #101916 49%, #11191e);
+  isolation: isolate;
+}
+.cb-shell[data-theme="paper"] .flow {
+  --trace-left: #208769;
+  --trace-right: #4f70a4;
+  --edge-ink: #cdd7de;
+  --slot: #ffffff;
+  --grid: #6984991c;
+  background: radial-gradient(ellipse at 50% 37%, #fff, transparent 62%), linear-gradient(112deg, #eef6f3, #eff3fa);
+}
+.cb-home .flow:before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  background-image:
+    linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+  background-position: center center;
+  background-size: 34px 34px;
+  mask-image: radial-gradient(ellipse, black, transparent 86%);
+}
+.cb-home .flowbar {
+  padding: 13px 21px 0;
+  height: 43px;
+  gap: 7px;
+}
+.cb-home .flowbar h3 svg {
+  color: var(--agnet-control-accent);
+}
+.cb-home .flowbar .icon {
+  width: 30px;
+  height: 30px;
+}
+.cb-home .streams {
+  --pad: clamp(17px, 2.55cqw, 36px);
+  --block: clamp(146px, 16cqw, 184px);
+  --node-height: 42px;
+  position: relative;
+  height: max(calc(53px * var(--nodes)), clamp(240px, 21cqw, 302px));
+  margin: 8px 0 20px;
+}
+.cb-home .cb-scene {
+  position: absolute;
+  left: 0;
+  top: -14px;
+  width: 100%;
+  height: calc(100% + 28px);
+  display: block;
+  pointer-events: none;
+}
+.cb-home .side0 {
+  --track: var(--trace-left);
+}
+.cb-home .side1 {
+  --track: var(--trace-right);
+}
+.cb-home .rail button {
+  animation: port-in 0.55s var(--ease) backwards;
+}
+@keyframes port-in {
+  from {
+    opacity: 0;
+    scale: 0.93;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+.cb-home .rail {
+  position: absolute;
+  inset-block: 0;
+  width: var(--block);
+}
+.cb-home .side0 {
+  left: var(--pad);
+}
+.cb-home .side1 {
+  right: var(--pad);
+}
+.cb-home .rail button {
+  position: absolute;
+  transform: translateY(-50%);
+  width: 100%;
+  height: var(--node-height);
+  padding: 0 12px;
+  color: var(--ink);
+  background: var(--slot);
+  border: 1px solid color-mix(in srgb, var(--edge-ink) 75%, transparent);
+  box-shadow: 0 3px 7px #00000008;
+  gap: 9px;
+  border-radius: 11px;
+  white-space: nowrap;
+}
+.cb-home .rail button span {
+  font-size: clamp(12px, 1.18cqw, 14px);
+  font-weight: 540;
+  letter-spacing: -0.15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cb-home .rail button b {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 430;
+  font-variant-numeric: tabular-nums;
+}
+.cb-home .rail button i {
+  position: absolute;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  margin-top: -3.5px;
+  transform: rotate(45deg);
+  border-radius: 2px;
+  background: var(--track);
+  outline: 2px solid var(--slot);
+}
+.cb-home .side0 i {
+  right: -4px;
+}
+.cb-home .side1 i {
+  left: -4px;
+}
+.cb-home .rail .offline {
+  color: var(--dim);
+}
+.cb-home .rail .offline i {
+  background: var(--dim);
+}
+.cb-home .rail button:is(:hover, :focus-visible) {
+  border-color: var(--track);
+  background: color-mix(in srgb, var(--track) 7%, var(--slot));
+}
+.cb-home .central {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: clamp(208px, 21cqw, 281px);
+  text-align: center;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.cb-home .central span {
+  position: absolute;
+  bottom: 0;
+  letter-spacing: 3px;
+  font: 550 10px var(--mono);
+  color: var(--muted);
+  text-indent: 3px;
+}
+.cb-home .flow.big {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+.cb-home .big .streams {
+  height: max(min(78dvh, 820px), calc(var(--nodes) * 53px));
+  margin: auto 0;
+  flex: none;
+}
+.cb-home .big .central {
+  width: min(34cqw, 46dvh, 460px);
+}
+.cb-home .big .central span {
+  bottom: 3%;
+}
+@media (max-height: 760px) {
+  .cb-home .flow:not(.big) .streams {
+    height: max(156px, calc(var(--nodes) * 39px));
+    --node-height: 34px;
+    margin: 0 0 10px;
+  }
+  .cb-home .flow:not(.big) .central {
+    width: 180px;
+  }
+  .cb-home .flow:not(.big) .central span {
+    display: none;
+  }
+  .cb-home .cb-page {
+    padding-block: 17px 32px;
+  }
+  .cb-home .headline {
+    margin-bottom: 14px;
+  }
+}
+@container routes (max-width:935px) {
+  .cb-home .rail button b {
+    display: none;
+  }
+  .cb-home .streams {
+    --block: 128px;
+  }
+}
+@container routes (max-width:680px) {
+  .cb-home .streams {
+    --block: 44px;
+    --pad: 16px;
+    --node-height: 36px;
+  }
+  .cb-home .rail button {
+    justify-content: center;
+    padding: 0;
+  }
+  .cb-home .rail button span {
+    display: none;
+  }
+  .cb-home .flow:not(.big) .streams {
+    height: max(148px, calc(40px * var(--nodes)));
+    margin: 1px 0 10px;
+  }
+  .cb-home .flow:not(.big) .central {
+    width: min(43cqw, 168px);
+  }
+  .cb-home .big .central {
+    width: min(42cqw, 45dvh);
+  }
+  .cb-home .flow:not(.big) .central span {
+    display: none;
+  }
+  .cb-home .flowbar {
+    height: 39px;
+    padding: 7px 13px 0;
+  }
+}
+.cb-home .flow .central {
+  border-radius: 50%;
+  height: 92%;
+}
+.cb-home .flow .rail button:is(:hover, :focus-visible) {
+  box-shadow: 0 0 22px color-mix(in srgb, var(--track) 16%, transparent);
+  scale: 1.025;
+}
+.cb-home .flow .rail button {
+  transition:
+    scale 0.28s var(--ease),
+    background-color 0.2s,
+    border-color 0.2s,
+    box-shadow 0.28s;
+}
+.cb-home .flow.stopped * {
+  animation: none !important;
+}
+.cb-home .flow .central span {
+  display: block;
+  position: absolute;
+  bottom: -5%;
+  font:
+    600 10px "Commit Mono",
+    monospace;
+  color: var(--muted);
+  letter-spacing: 4px;
+}
+@container routes (max-width:680px) {
+  .cb-home .flow:not(.big) .central span {
+    display: none;
+  }
+}
+@media (max-height: 760px) {
+  .cb-home .flow:not(.big) .central span {
+    display: none;
+  }
+}

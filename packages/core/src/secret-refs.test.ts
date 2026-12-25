@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { stringify as stringifyYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { ConfigStore } from "./config-store.js";
 import { defaultConfig } from "./config-schema.js";
 import { isPlaintextSecret, keychainServiceFor, resolveSecretRef, storeKeychainSecret, type SecretCommand } from "./secret-refs.js";
@@ -80,6 +80,35 @@ describe("secret references in config.yaml", () => {
     writeConfig((c) => { c.runner.url = "http://127.0.0.1:43210"; });
     vi.stubEnv("RUNNER_TOKEN", "fixture-runner-environment");
     expect(new ConfigStore({ dataDir }).get().runner.url).toBe("http://127.0.0.1:43210");
+  });
+
+  it("does not bake connection or backend overrides into unrelated settings saves", () => {
+    writeConfig((c) => {
+      c.runner.url = "http://127.0.0.1:19782";
+      c.feishu.appId = "cli_example";
+      c.feishu.domain = "https://old.example.invalid";
+      delete c.defaultBackend;
+    });
+    vi.stubEnv("FEISHU_APP_ID", "cli_from_env");
+    vi.stubEnv("FEISHU_DOMAIN", "https://new.example.invalid");
+    vi.stubEnv("RUNNER_URL", "http://127.0.0.1:19783");
+    vi.stubEnv("DEFAULT_BACKEND", "codex");
+    const store = new ConfigStore({ dataDir });
+    store.save({ defaultAgent: "pi" });
+    store.reload();
+    store.save({ defaultAgent: "claude" });
+    expect(store.get()).toMatchObject({
+      feishu: { appId: "cli_from_env", domain: "https://new.example.invalid" },
+      runner: { url: "http://127.0.0.1:19783" }, defaultBackend: "codex",
+    });
+    const written = parseYaml(onDisk());
+    expect(written).toMatchObject({
+      feishu: { appId: "cli_example", domain: "https://old.example.invalid" },
+      runner: { url: "http://127.0.0.1:19782" }, defaultAgent: "claude",
+    });
+    expect(written).not.toHaveProperty("defaultBackend");
+    store.save({ defaultBackend: "pi" });
+    expect(parseYaml(onDisk()).defaultBackend).toBe("pi");
   });
 
   it("does not blank a secret when only a sibling env var is set", () => {

@@ -126,6 +126,23 @@ beforeEach(() => {
 });
 
 describe("SkillControlPlanePage", () => {
+  it("uses named Agent delivery states on cards and keeps the full package revision in details", async () => {
+    const view = await renderPage();
+    const first = view.host.querySelector(".resource-skill")!;
+    expect(first.textContent).toContain("Claude Code");
+    expect(first.textContent).not.toContain(snapshot.skills[0].package_revision.slice(0,8));
+    expect(first.querySelector('[title="Claude Code · 目录可见"]')?.getAttribute("data-status")).toBe("visible");
+    expect(view.host.querySelector('[title="Claude Code · 未分发"]')?.getAttribute("data-status")).toBe("idle");
+    expect(view.host.querySelector('[title="Pi · 跟随全局 · 外部观察"]')?.getAttribute("data-status")).toBe("idle");
+    click(view.host, snapshot.skills[0].name);
+    const drawer = view.host.querySelector('dialog[aria-label="Skill 详情"]')!;
+    expect(drawer.textContent).toContain(snapshot.skills[0].package_revision);
+    expect(drawer.querySelectorAll(".agent-projections details")).toHaveLength(snapshot.targets.length);
+    expect(apiMock.applySkillPlan).not.toHaveBeenCalled();
+    act(() => view.root.unmount());
+    view.host.remove();
+  });
+
   it("loads the real catalog and filters without inventing records", async () => {
     const view = await renderPage();
     expect(view.host.textContent).toContain("database-query");

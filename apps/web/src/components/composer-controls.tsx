@@ -17,6 +17,7 @@ import {
   FolderOpen,
   Gauge,
   Paperclip,
+  Boxes, FolderPlus, ShieldCheck,
   Plus,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
@@ -29,16 +30,21 @@ export function ComposerActions({ hasWorkspace, onFiles, onPickDirectory, onWork
   onPickDirectory: () => void;
   onWorkspaceContext: () => void;
 }) {
-  return <Popover>
+  const [open, setOpen] = useState(false);
+  function pick(action: () => void) {
+    setOpen(false);
+    action();
+  }
+  return <Popover open={open} onOpenChange={setOpen}>
     <PopoverTrigger asChild>
       <Button aria-label="Composer actions" className="size-8 px-0" size="icon" title="添加内容" variant="ghost">
         <Plus className="size-4" />
       </Button>
     </PopoverTrigger>
     <PopoverContent align="start" className="grid w-64 gap-1 border-line-strong p-1.5 text-ink-soft shadow-panel" side="top" surface="frosted">
-      <ActionButton icon={<Paperclip className="size-3.5" />} label="添加文件" onClick={onFiles} />
-      <ActionButton disabled={!hasWorkspace} icon={<FolderOpen className="size-3.5" />} label="插入 Workspace 上下文" onClick={onWorkspaceContext} />
-      <ActionButton icon={<Plus className="size-3.5" />} label="添加 Workspace" onClick={onPickDirectory} />
+      <ActionButton icon={<Paperclip className="size-3.5" />} label="添加文件" onClick={()=>pick(onFiles)} />
+      <ActionButton disabled={!hasWorkspace} icon={<FolderOpen className="size-3.5" />} label="插入 Workspace 上下文" onClick={()=>pick(onWorkspaceContext)} />
+      <ActionButton icon={<FolderPlus className="size-3.5" />} label="添加 Workspace" onClick={()=>pick(onPickDirectory)} />
 
     </PopoverContent>
   </Popover>;
@@ -65,7 +71,7 @@ export function PermissionControl({ onValue, option, value }: {
   value: string;
   onValue: (value: string) => void;
 }) {
-  if (!option) return null;
+  if (!option) return value ? <span className="cb-preference" title={"会话权限偏好 · "+value}><ShieldCheck size={14}/>{value}</span> : null;
   return <SessionConfigSelect ariaLabel="Permission" label="Agent 默认" onValue={onValue} option={option} value={value} />;
 }
 
@@ -81,15 +87,21 @@ export function ModelControls({ configOverrides, effort, model, modelOption, onC
   onConfigOverride: (option: ConfigOption, value: string) => void;
 }) {
   if (!modelOption && !thoughtLevelOption && !speedOption) {
-    return <span className="inline-flex h-8 max-w-44 items-center rounded-md px-2 text-xs text-muted">Agent 默认</span>;
+    const preference=[model,effort].filter(Boolean).join(" · ");
+    return <span className="cb-preference" title={preference ? "会话偏好 · " + preference : "由 Agent 决定"}>
+      <Boxes size={14}/><span className="truncate">{preference || "Agent 默认"}</span>
+    </span>;
   }
   const effectiveModel = model || modelOption?.currentValue || "";
+  const effortId = effort || thoughtLevelOption?.currentValue;
+  const level = thoughtLevelOption?.values.find(v=>v.value === effortId);
+  const intensity = level?.name || level?.value;
   const selectedModel = modelOption?.values.find((candidate) => candidate.value === effectiveModel);
   const modelLabel = selectedModel?.name || selectedModel?.value || (modelOption ? defaultModelLabel(modelOption) : "Agent 默认");
   return <Popover>
     <PopoverTrigger asChild>
-      <Button aria-label="Model and reasoning" className="h-8 max-w-52 gap-1.5 px-2 text-xs" title={modelLabel} variant="ghost">
-        <span className="truncate">{modelLabel}</span><ChevronDown className="size-3 opacity-60" />
+      <Button aria-label="Model and reasoning" className="cb-model h-8 min-w-0 gap-1.5 px-2 text-xs" title={[modelLabel,intensity].filter(Boolean).join(" · ")} variant="ghost">
+        <Boxes className="size-3.5 shrink-0"/><span className="truncate">{modelLabel}</span>{intensity && <span className="cb-intensity"><Gauge size={13}/> {intensity}</span>}<ChevronDown className="size-3 opacity-60" />
       </Button>
     </PopoverTrigger>
     <PopoverContent align="end" className="grid w-80 gap-4 border-line-strong text-ink-soft shadow-panel" side="top" surface="frosted">
@@ -223,6 +235,7 @@ function SessionConfigSelect({ ariaLabel, label, onValue, option, value, wide = 
       )}
       title={selected?.description}
     >
+      {ariaLabel === "Permission" && <ShieldCheck size={14}/>}
       <SelectValue>{triggerLabel}</SelectValue>
     </SelectTrigger>
     <SelectContent className="max-w-80 border-line-strong text-ink-soft shadow-panel" surface="frosted">

@@ -156,7 +156,7 @@ describe("Workbench component policy", () => {
     expect(slider).toContain("motion-safe:transition-[width]");
   });
 
-  it("uses the open pixel typography and AGNET product mark", () => {
+  it("shares CodeBridge’s display type, folded link mark and monospace code face", () => {
     // FE-TYPE-001
     const source = readSource();
     const mark = readFileSync(new URL("./pixel-mark.tsx", import.meta.url), "utf8");
@@ -164,8 +164,8 @@ describe("Workbench component policy", () => {
 
     expect(source).toContain('import { PixelMark } from "@/components/pixel-mark"');
     expect(source).toContain("<PixelMark");
-    expect(mark).toContain("shapeRendering=\"crispEdges\"");
-    expect(styles).toContain("Departure Mono");
+    expect(mark).toContain("viewBox=\"0 0 32 32\"");
+    expect(styles).toContain("--font-brand:");
     expect(styles).toContain("Commit Mono");
     expect(source).toContain('<h1 className={cn("font-brand text-2xl font-normal leading-none tracking-normal", "text-ink")}>');
     expect(source).not.toContain('<GitBranch className="size-4"');
@@ -178,7 +178,7 @@ describe("Workbench component policy", () => {
     expect(existsSync(mark)).toBe(true);
     expect(html).toContain('rel="icon"');
     expect(html).toContain("/workbench/brand/agnet-mark.svg");
-    expect(html).toContain("AGNET · CodeBridge Workbench");
+    expect(html).toContain("CodeBridge · 工作台");
   });
 
   it("keeps page-level titles on the brand display font", () => {
