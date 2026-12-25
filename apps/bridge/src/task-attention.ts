@@ -13,6 +13,7 @@ export class TaskAttentionService {
     approvals: Pick<ApprovalService, "listForRun">;
     tasks: AgentTaskStore;
     pendingPermissions: () => Promise<PendingAgentPermission[]>;
+    missedMentionIssues?: () => string[];
     now?: () => Date;
   }) {}
   async list(input: { offset: number; limit: number; kind?: TaskAttentionItem["kind"] }) {
@@ -20,7 +21,7 @@ export class TaskAttentionService {
     const sessions = new Map(this.options.catalog.listSessions().filter((session) => session.status !== "closed").map((session) => [session.id, session]));
     const runs = this.options.workItems.listRunsByStatus(["queued", "running", "waiting", "failed", "interrupted", "succeeded", "cancelled"])
       .filter((run) => run.sessionId && sessions.has(run.sessionId));
-    const items: TaskAttentionItem[] = [], issues: string[] = [];
+    const items: TaskAttentionItem[] = [], issues = this.options.missedMentionIssues?.() ?? [];
     let permissions: PendingAgentPermission[] = [];
     try { permissions = await this.options.pendingPermissions(); }
     catch { issues.push("暂时无法读取Agent权限请求；其他待处理项仍可查看，请检查Runner后刷新"); }
@@ -65,6 +66,15 @@ export class TaskAttentionService {
       }
     }
     for (const task of this.options.tasks.list()) {
+      if (task.watchState?.failures && !task.enabled && task.pendingReviewAttemptId === undefined &&
+          (!task.followup || task.followup.status === "blocked")) {
+        const attempt = this.options.tasks.latestAttempt(task.id);
+        if (attempt?.status === "failed" && !items.some(item => item.kind === "failed_run" && item.attemptId === attempt.id)) {
+          items.push({ id: `monitor:${task.id}`, kind: "failed_run", title: task.name,
+            summary: attempt.reason ?? task.pausedReason ?? "监控已暂停，请核对检查记录", sessionId: attempt.runId ? attempt.sessionId : null,
+            agentId: task.agentId, runId: attempt.runId, taskId: task.id, attemptId: attempt.id, updatedAt: attempt.finishedAt ?? task.updatedAt });
+        }
+      }
       if (task.pendingReviewAttemptId === undefined) continue;
       const attempt = task.pendingReviewAttemptId ? this.options.tasks.getAttempt(task.pendingReviewAttemptId) : undefined;
       if (attempt && items.some(item => item.kind === "failed_run" && item.attemptId === attempt.id)) continue;

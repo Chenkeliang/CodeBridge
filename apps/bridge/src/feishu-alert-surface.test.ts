@@ -93,6 +93,25 @@ function fixture() {
 }
 
 describe("alert polling through the active Feishu adapter", () => {
+  it("only skips legacy CardKit conversion for the exact acknowledged group post", async () => {
+    const f = fixture();
+    const convert = (f.internal.channel as { rawClient: { cardkit: { v1: { card: { idConvert: unknown } } } } }).rawClient.cardkit.v1.card.idConvert;
+    const delivery = { turnId: "turn_example", conversationId: "oc_alerts|om_alert", replyToMessageId: "om_alert" };
+    const surfaceMessageId = await f.internal.cardHost().sendGroupResult!({ ...delivery,
+      replyContext: { deliveryMode: "group_post", threadId: "om_alert", alert: true } } as never, "示例结果");
+    const clear = () => f.bridge.clearAlertOwnerNotice("oc_alerts", "om_alert");
+    f.deliveries.mockResolvedValue([{ ...delivery, surfaceMessageId }] as never);
+    await clear();
+    expect(convert).not.toHaveBeenCalled();
+    for (const patch of [{ surfaceMessageId: "om_other" }, { turnId: "turn_other" },
+      { replyContext: { deliveryMode: "card_stream" } }]) {
+      f.deliveries.mockResolvedValue([{ ...delivery, surfaceMessageId, ...patch }] as never);
+      await clear();
+    }
+    expect(convert).toHaveBeenCalledTimes(3);
+    expect(f.reply).toHaveBeenCalledTimes(1);
+  });
+
   it("publishes the frozen closure list in the final post and records only Feishu's time", async () => {
     const f = fixture();
     await f.monitor.tick();
@@ -622,4 +641,41 @@ it("projects the existing decision on a reordered Feishu post without another ru
   expect(f.reactionCreate).toHaveBeenCalledWith(expect.objectContaining({
     path: { message_id: "om_example_repeat" }, data: { reaction_type: { emoji_type: "CrossMark" } },
   }));
+});
+
+it("updates one opt-in observation card and never echoes the private checkpoint", async () => {
+  const f = fixture();
+  const raw = (f.internal.channel as any).rawClient;
+  raw.request = vi.fn(async () => ({code:0}));
+  const task = {id:"task_example",target:{channel:"feishu",chatId:"oc_alerts",topicId:"om_alert"}, enabled:true,
+    timezone:"UTC",followup:{origin:{sourceMessageId:"om_alert"},progressCard:true,deadlineAt:"2027-01-01T12:00:00Z",status:"waiting",checkpoint:"private-example"}};
+  await f.bridge.updateObservationCard(task as never, () => false);
+  expect(f.reply).not.toHaveBeenCalled();
+  await f.bridge.updateObservationCard(task as never, () => true);
+  task.followup.status = "completed";
+  await f.bridge.updateObservationCard(task as never, () => true);
+  expect(f.reply).toHaveBeenCalledTimes(1);
+  expect(f.reply.mock.calls[0]![0]!.data.msg_type).toBe("interactive");
+  expect(raw.request).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(raw.request.mock.calls)).toContain("观察结束");
+  expect(JSON.stringify([f.reply.mock.calls,raw.request.mock.calls])).not.toContain("private-example");
+});
+
+it("adds DM preferences at runtime without persisting them into history", async () => {
+  const f = fixture();
+  const { bridge } = f;
+  const internal = bridge as unknown as {options: {isHostOwner: (id:string)=>boolean}; inboundWebSocketState:string};
+  internal.options.isHostOwner = id => id === "ou_owner";
+  internal.inboundWebSocketState = "connected";
+  f.config.interaction = {questions:true, verbosity:"concise"};
+  await f.internal.dispatchInboundMessage({ messageId:"om_private", chatId:"oc_dm", chatType:"p2p", senderId:"ou_owner", senderKind:"user",
+    raw:{sender:{sender_type:"user",sender_id:{open_id:"ou_owner"}}},content:"上次的示例结论" });
+  expect(f.submit).toHaveBeenCalledOnce();
+  expect(JSON.stringify(f.submit.mock.calls)).not.toMatch(/回复偏好|fcb ask/);
+  expect(bridge.privateGuidance("om_private","ou_owner","oc_dm")).toContain("回复偏好");
+  expect(bridge.privateGuidance("om_private","ou_owner","oc_dm")).toContain("fcb ask");
+  expect(bridge.privateGuidance("om_private","ou_other","oc_dm")).toBe("");
+  expect(bridge.privateGuidance("om_private","ou_owner","oc_other")).toBe("");
+  f.config.interaction.questions = false;
+  expect(bridge.privateGuidance("om_private","ou_owner","oc_dm")).not.toContain("fcb ask");
 });

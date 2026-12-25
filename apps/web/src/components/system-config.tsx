@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import {
-  ArrowRight, Bot, Check, ChevronDown, CircleAlert, CircleCheck, Clock3, Cpu, FileDiff,
+  ArrowRight, Bot, CalendarClock, Check, ChevronDown, CircleAlert, CircleCheck, Clock3, Cpu, FileDiff,
   HardDrive, LoaderCircle, LockKeyhole, MessageSquare, RadioTower, RefreshCw,
   RotateCcw, Search, X,
 } from "lucide-react";
@@ -14,7 +14,9 @@ const groups = [
   { id: "session", label: "会话与工作区", icon: MessageSquare, hint: "控制消息排队和新会话的起始位置。" },
   { id: "runner", label: "执行与并发", icon: Cpu, hint: "控制同时运行的任务数量、超时和会话复用。" },
   { id: "models", label: "模型偏好", icon: Bot, hint: "分别设置各个 Agent 的模型与推理选项。" },
-  { id: "channels", label: "消息接收", icon: RadioTower, hint: "调整群消息触发方式与轮询频率。" },
+  { id: "channels", label: "消息与交互", icon: RadioTower, hint: "调整消息接收规则和飞书私聊的回复样式。" },
+  { id: "contextRetrieval", label: "上下文检索", icon: Search, hint: "选择可检索的历史范围和提供给 Agent 的上下文量。" },
+  { id: "automation", label: "自动化调度", icon: CalendarClock, hint: "管理后台任务的运行容量和异常处理。" },
   { id: "alerts", label: "告警策略", icon: Clock3, hint: "管理全局排查节奏、重复告警合并和历史保留。" },
   { id: "host", label: "主机与安全", icon: HardDrive, hint: "以下设置由宿主机维护，凭据仅展示来源。" },
 ] as const;
@@ -24,6 +26,9 @@ type Settings = {
   runnerHost: Record<string, number | boolean>;
   session: { maxQueuedTurns: number; autoRotate: { enabled: boolean; idleHours: number } };
   feishu: { respondToMentionAll: boolean };
+  contextRetrieval?: { enabled: boolean; scope: string; strategy: string; warningPercent: number; autoCompact: boolean };
+  automation?: { enabled: boolean; maxConcurrent: number; reserveInteractive: number; failureThreshold: number; progressCard: boolean };
+  interaction?: { verbosity: string; thinking: string; tools: string; footer: string; questions: boolean; progress: string; checkMissed: boolean };
   telegram: { pollingTimeoutSec: number } | null;
   alertMonitor: (Record<string, unknown> & { statusReactions: Reactions | null }) | null;
   backends: Record<string, { model: string; effort: string; strictModel: boolean }>;
@@ -59,6 +64,8 @@ type Field = {
   agent?: string;
   piModel?: boolean;
   piEffort?: boolean;
+  section?: string;
+  choices?: Record<string,string>;
 };
 const backendNames: Record<string,string> = { claude: "Claude Code", codex: "Codex", cursor: "Cursor", pi: "Pi", opencode: "OpenCode" };
 const agentName = (id: string) => backendNames[id] || id;
@@ -89,6 +96,29 @@ function fieldsFor({ settings: s, maintenance }: Snapshot): Field[] {
     { group:"channels", path:["feishu","respondToMentionAll"], label:"飞书响应 @所有人", hint:"允许机器人处理同时提及所有人的消息。" },
   ];
   if (s.telegram) fields.push({ group:"channels", path:["telegram","pollingTimeoutSec"], label:"Telegram 长轮询超时", hint:"单次等待新消息的时间，范围 1 到 50 秒。", unit:"秒", min:1, max:50 });
+  if (s.interaction) fields.push(
+    { group:"channels", path:["interaction","checkMissed"], label:"断线后检查漏收的 @", hint:"仅检查已纳管的飞书告警群和协作群。在待处理中提示，不显示正文或自动补发。" },
+    { group:"channels", section:"飞书私聊 · 回复内容", path:["interaction","verbosity"], label:"回复详略", hint:"向 Agent 提出回复长度偏好。", choices:{inherit:"沿用原设置",concise:"简洁",detailed:"详细"} },
+    { group:"channels", section:"飞书私聊 · 回复内容", path:["interaction","footer"], label:"消息页脚", hint:"仅调整成功回复的页脚。错误和审批提示仍保留。", choices:{standard:"标准",compact:"精简",hidden:"隐藏"} },
+    { group:"channels", section:"飞书私聊 · 执行过程", path:["interaction","thinking"], label:"思考摘要", hint:"仅在 Agent 提供摘要时可见。", choices:{inherit:"沿用原设置",show:"显示",hide:"隐藏"} },
+    { group:"channels", section:"飞书私聊 · 执行过程", path:["interaction","tools"], label:"工具调用", choices:{inherit:"沿用原设置",hide:"隐藏"} },
+    { group:"channels", section:"飞书私聊 · 执行过程", path:["interaction","progress"], label:"进度更新", choices:{inherit:"沿用原设置",quiet:"精简进度"} },
+    { group:"channels", section:"飞书私聊 · 交互实验", path:["interaction","questions"], label:"选项问答", hint:"以飞书按钮回答 Agent 的问题，选择答案不会授予操作权限。" },
+  );
+  if (s.contextRetrieval) fields.push(
+    { group:"contextRetrieval", path:["contextRetrieval","enabled"], label:"启用历史检索", hint:"仅在已有访问权限内检索。" },
+    { group:"contextRetrieval", section:"查找历史", path:["contextRetrieval","scope"], label:"检索范围", choices:{session:"当前会话",related:"关联会话",project:"同一项目"} },
+    { group:"contextRetrieval", section:"查找历史", path:["contextRetrieval","strategy"], label:"检索策略", choices:{compact:"精简",smart:"智能",deep:"深入"} },
+    { group:"contextRetrieval", section:"上下文容量", path:["contextRetrieval","warningPercent"], label:"容量提醒阈值", hint:"检索历史时，若当前会话已上报的上下文使用率达到阈值，则提醒 Agent。可设为 50% 至 100%。", unit:"%", min:50, max:100 },
+    { group:"contextRetrieval", section:"上下文容量", path:["contextRetrieval","autoCompact"], label:"自动精简摘录", hint:"达到阈值时缩短本轮检索摘录，保留会话原文。" },
+  );
+  if (s.automation) fields.push(
+    { group:"automation", path:["automation","enabled"], label:"启用后台调度", hint:"关闭后暂停自动触发、手动运行和新跟进，保留已有计划。" },
+    { group:"automation", section:"后台资源", path:["automation","maxConcurrent"], label:"后台并发上限", hint:"设为 0 时沿用 Runner 并发上限。", unit:"项", min:0, max:100 },
+    { group:"automation", section:"后台资源", path:["automation","reserveInteractive"], label:"为交互会话预留", hint:"调度时至少保留一个后台执行名额。", unit:"项", min:0, max:100 },
+    { group:"automation", section:"条件监控", path:["automation","failureThreshold"], label:"连续检查失败上限", hint:"普通监控任务达到上限后暂停，范围 1 到 20 次。", unit:"次", min:1, max:20 },
+    { group:"automation", section:"条件监控", path:["automation","progressCard"], label:"飞书观察进度卡", hint:"实验功能，仅用于有截止时间的飞书跟进任务。" },
+  );
   if (s.alertMonitor) fields.push(
     alert("enabled","全局告警监控","关闭后暂停所有已配置的告警群监控。"),
     alert("pollIntervalMs","巡检间隔","每次扫描之间等待 5 到 300 秒。",5000,300000),
@@ -136,6 +166,7 @@ const presets: Record<string, [number, number, number, number]> = {
 };
 const timeScale = (value: number) => times.find(([n]) => value > 0 && value % n === 0) ?? times[4];
 function format(f: Field, v: Value) {
+  if (typeof v==="string" && f.choices) return f.choices[v] ?? v;
   if (v === null) return "已关闭";
   if (typeof v === "boolean") return v ? "开启" : "关闭";
   if (typeof v === "object") return reactionKeys.map(key => reactionLabels[key]+" "+v[key]).join(" · ");
@@ -169,6 +200,10 @@ function Toggle({label,checked,change}:{label:string;checked:boolean;change:()=>
 
 function Editor({field:f, value, set, paths, errorId}:{field:Field; value:Value; set:(v:Value)=>void; paths:string[]; errorId?:string}) {
   const [ms,setMs] = useState<number>(f.unit === "ms" && typeof value === "number" ? timeScale(value)[0] : 1);
+  if (f.choices) return <div className="sys-choices" role="group" aria-label={f.label}>
+    {Object.entries(f.choices).map(([key,label])=><button type="button" key={key}
+      aria-pressed={value===key} onClick={()=>set(key)}>{label}</button>)}
+  </div>;
   if (typeof value === "boolean") return <Toggle label={f.label} checked={value} change={()=>set(!value)}/>;
   if (f.unit) {
     const entry = <div className="sys-number">
@@ -220,6 +255,25 @@ function Editor({field:f, value, set, paths, errorId}:{field:Field; value:Value;
     <Toggle label={f.label} checked={!!value} change={()=>set(value ? null : { investigating:"OnIt",waiting:"OneSecond",resolved:"DONE",no_action:"CrossMark",blocked:"Sigh" })}/>
     {value&&reactionKeys.map(key=><label key={key}>{reactionLabels[key]}<input className="sys-text" value={value[key]} maxLength={32} onChange={e=>set({...value,[key]:e.target.value})}/></label>)}
   </div>;
+}
+
+function MessagePreview({saved,edits}:{saved:NonNullable<Settings["interaction"]>; edits:Edits}) {
+  const preference = (key:keyof typeof saved) => edits["interaction."+key] ?? saved[key];
+  const verbosity = preference("verbosity");
+  return <aside className="sys-preview" aria-label="飞书私聊预览" aria-live="polite">
+    <h3>飞书私聊预览</h3>
+    <p>仅本机模拟。偏好用于主机所有者的新一轮普通私聊，实际显示取决于 Agent 和渠道。</p>
+    <div>
+      <small>{preference("progress")==="quiet"?"执行中":"执行中 · 正在核对测试报告…"}</small>
+      {preference("thinking")==="show"&&<small>思考摘要 · 先核对失败用例</small>}
+      {preference("tools")!=="hide"&&<small>读取文件 · report.json</small>}
+      <strong>12 项测试全部通过。</strong>
+      {verbosity!=="concise"&&<span>本轮没有新增失败用例。</span>}
+      {verbosity==="detailed"&&<span>其中 8 项检查消息接收，4 项检查任务调度。</span>}
+      {preference("questions")&&<span>接下来查看哪部分？<span className="sys-sample"><span>消息接收</span><span>任务调度</span></span></span>}
+      {preference("footer")!=="hidden"&&<footer>{preference("footer")==="compact"?"本轮回复已结束":"本轮回复已结束 · 用时 12 秒"}</footer>}
+    </div>
+  </aside>;
 }
 
 function HostInfo({meta}:{meta:Snapshot["maintenance"]}) {
@@ -319,7 +373,7 @@ export function SystemConfig({initialGroup="session",onDirtyChange,onSaved}:Prop
   const activeAgent=agents.includes(agent)?agent:agents[0];
   const needle=query.trim().toLowerCase();
   const matches=fields.filter(f=> needle
-    ? [fieldTitle(f), fieldId(f), f.hint, groups.find(g=>g.id===f.group)?.label].join(" ").toLowerCase().includes(needle)
+    ? [fieldTitle(f), fieldId(f), f.section, f.hint, groups.find(g=>g.id===f.group)?.label].join(" ").toLowerCase().includes(needle)
     : f.group===group && (!f.agent||f.agent===activeAgent));
   const changed=(f:Field)=>Object.hasOwn(edits,fieldId(f));
   const value=(f:Field)=>changed(f)? edits[fieldId(f)] : get(saved.settings,f);
@@ -329,11 +383,14 @@ export function SystemConfig({initialGroup="session",onDirtyChange,onSaved}:Prop
   const Icon=review?FileDiff:replacement?CircleAlert:needle?Search:current.icon;
   const restart=(review??replacement??saved).restartRequired;
   const config=saved.settings;
+  const sections=needle?[]:[...new Set(matches.flatMap(f=>f.section?[f.section]:[]))];
   const summary: Record<GroupId,string> = {
     session: "队列上限 "+config.session.maxQueuedTurns+" 条",
     runner: "并发 "+config.runnerHost.maxConcurrentRuns+" 项",
     models: agents.length+" 个 Agent",
     channels: config.telegram?"飞书和 Telegram":"飞书",
+    contextRetrieval: !config.contextRetrieval?"暂不可用":config.contextRetrieval.enabled?"检索已开启":"检索已关闭",
+    automation: !config.automation?"暂不可用":config.automation.enabled?"调度已开启":"调度已关闭",
     alerts: !config.alertMonitor?"尚未配置":config.alertMonitor.enabled?"监控已开启":"监控已关闭",
     host: saved.maintenance.runnerLocal?"本机 Runner":"远程 Runner",
   };
@@ -472,8 +529,19 @@ export function SystemConfig({initialGroup="session",onDirtyChange,onSaved}:Prop
               {group==="models"&&!needle&&<div className="sys-tabs">{agents.map(id=><button type="button" key={id}
                 data-changed={updated.some(field=>field.agent===id)} aria-pressed={id===activeAgent} onClick={()=>setAgent(id)}>{agentName(id)}</button>)}</div>}
               {group==="host"&&!needle?<HostInfo meta={saved.maintenance}/>:<>
-                {matches.filter(f=>!f.advanced||needle).map(renderField)}
-                {!matches.length&&<div className="sys-empty">{needle?"没有匹配的配置，请尝试更短的关键词。":group==="alerts"?"请先在告警监控中配置告警群。":"暂无可用的 Agent。"}</div>}
+                {matches.filter(f=>needle||(!f.advanced&&!f.section)).map(renderField)}
+                {sections.length>0&&<div className="sys-scenes">
+                  <div>{sections.map((name,index)=>{
+                    const entries=matches.filter(f=>f.section===name);
+                    const count=entries.filter(changed).length;
+                    return <details key={name} open={index===0}>
+                      <summary><ChevronDown size={16}/>{name}{count>0&&<small>{count} 项未保存</small>}</summary>
+                      {entries.map(renderField)}
+                    </details>;
+                  })}</div>
+                  {group==="channels"&&config.interaction&&<MessagePreview saved={config.interaction} edits={edits}/>}
+                </div>}
+                {!matches.length&&<div className="sys-empty">{needle?"没有匹配的配置，请尝试更短的关键词。":group==="alerts"?"请先在告警监控中配置告警群。":group==="models"?"暂无可用的 Agent。":"当前 Bridge 尚未提供此组设置。"}</div>}
                 {!needle&&matches.some(f=>f.advanced)&&<>
                   <button type="button" className="sys-expand" data-changed={!advanced&&matches.some(f=>f.advanced&&changed(f))}
                     aria-expanded={!!advanced} onClick={()=>expand(!advanced)}>

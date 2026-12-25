@@ -70,6 +70,49 @@ it("previews without saving and clears stale preview when its inputs change", as
   await click("检查并预览"); expect(host.textContent).toContain("接下来3次计划时间"); expect(api.saveAgentTask).not.toHaveBeenCalled();
   await fill("执行时间", "每天10:00"); expect(host.textContent).not.toContain("运行前检查通过");
 });
+it("keeps separate schedules when switching to conditional monitoring and never submits watch state", async () => {
+  await act(async () => root.render(<AgentTaskEditor onCancel={vi.fn()} onSaved={vi.fn()} options={options} revision="fixture-revision" task={task} />));
+  await click("条件监控");
+  await click("每15分钟");
+  await fill("最大检查间隔","120");
+  await act(async()=>host.querySelector<HTMLInputElement>('[aria-label="首次仅记录基线"]')!.click());
+  await click("检查并预览");
+  const watch = { source:"git_head",maxIntervalMinutes:120,skipInitial:true };
+  expect(api.preflightAgentTask).toHaveBeenCalledWith({...draft,watch,schedule:"每15分钟"},"fixture-revision",task.id);
+  expect(host.textContent).toContain("动态间隔");
+  await click("按时执行");
+  expect(host.querySelector('[aria-label="运行前检查"]')).toBeNull();
+  expect(host.querySelector<HTMLInputElement>('[aria-label="执行时间"]')!.value).toBe(draft.schedule);
+  await click("条件监控");
+  await submit();
+  expect(vi.mocked(api.saveAgentTask).mock.calls[0][0]).toEqual({...draft,watch,schedule:"每15分钟"});
+  expect(api.agentTaskAction).not.toHaveBeenCalled();
+});
+it("shows the observation interval, trigger counts and coverage gaps by source", async () => {
+  const value:AgentTaskDefinition = {...task,watch:{source:"feishu_topic",maxIntervalMinutes:60},
+    watchState:{lastCheckedAt:task.createdAt,intervalMinutes:30,failures:0},followup};
+  vi.mocked(api.agentTask).mockResolvedValue({revision:detail.revision,task:value,runs:[],total:0,nextOffset:null,
+    coverage:{planned:4,observed:1,skipped:2,failed:1,gaps:[],probes:{changed:1,unchanged:2,errors:1},
+      sources:[{source:"示例来源",observed:1,gaps:[{from:task.createdAt,through:"2026-10-15T01:00:00Z"}]}]}});
+  await act(async()=>root.render(<AgentTasksPage initial={{taskId:task.id}} onNotify={vi.fn()} onOpenSession={vi.fn()}/>));
+  expect(host.textContent).toContain("当前间隔 30 分钟");
+  expect(host.textContent).toContain("触发分析 1 次 · 未触发分析 2 次 · 读取失败 1 次");
+  expect(host.textContent).toContain("示例来源");
+  expect(host.textContent).toContain("缺口 1 段");
+  expect(button("编辑任务").disabled).toBe(true);
+});
+it("does not advertise future runs as active when scheduling is globally disabled", async () => {
+  vi.mocked(api.agentTasks).mockResolvedValue({revision:detail.revision,tasks:[{...task,enabled:true,nextRunAt:"2031-01-01T01:00:00Z"}],
+    scheduler:{running:true,enabled:false,active:1,maxConcurrent:2,lastCheckAt:null,lastError:null,maintenance:false}});
+  await act(async()=>root.render(<AgentTasksPage onNotify={vi.fn()} onOpenSession={vi.fn()}/>));
+  expect(host.querySelector('[aria-label="下次执行时间线"]')).toBeNull();
+  expect(host.textContent).toContain("后台调度已关闭");
+  expect(host.textContent).toContain("运行中 1 项 · 后台并发上限 2 项");
+  expect(host.querySelector(".resource-list .resource-state")?.textContent).toBe("调度已关闭");
+  await act(async()=>host.querySelector<HTMLButtonElement>(".resource-list button")!.click());
+  expect(button("运行一次").disabled).toBe(true);
+  expect(button("编辑任务").disabled).toBe(false);
+});
 it("preflights configured dependencies and clears the preview after removing a dependency", async () => {
   const configured = { ...task, dependencies: { cli: ["git"], mcp: ["fixture"] } };
   vi.mocked(api.preflightAgentTask).mockResolvedValueOnce({ valid: false, schedule: task.parsedSchedule, checks: [{ name: "MCP · fixture", ok: false, message: "未注册" }], nextRuns: [] });

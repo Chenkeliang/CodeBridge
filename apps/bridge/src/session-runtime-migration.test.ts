@@ -4,6 +4,9 @@ import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { afterEach, describe, expect, it } from "vitest";
 import { SessionCatalogStore } from "@codebridge/session-catalog";
+import { SessionCoordinator } from "@codebridge/session-coordinator";
+import { defaultConfig } from "@codebridge/core";
+import { followupSource } from "./task-followup.js";
 import { SqliteEventStore } from "@codebridge/work-items";
 import { SessionRuntimeMigration } from "./session-runtime-migration.js";
 
@@ -105,6 +108,74 @@ function insertDomainEvents(
 }
 
 describe("Session runtime migration", () => {
+  it.each(["feishu", "telegram"] as const)("keeps the original %s turn across two startups", channel => {
+    const catalog = new SessionCatalogStore(":memory:");
+    const dbPath = path.join(createDataDir(), "turns.sqlite");
+    const store = new SqliteEventStore(dbPath);
+    try {
+      const coordinator = new SessionCoordinator(store, { maxQueuedTurns: 5 });
+      const session = catalog.createSession({ agentId: "codex", cwd: "/example" });
+      const conversationId = channel === "feishu" ? "oc_example|om_root" : "telegram:1234|9";
+      const submitted = coordinator.submitTurn({
+        sessionId: session.id, idempotencyKey: "om_root:message",
+        message: { text: "核查示例", attachmentIds: [], model: "example", effort: "high", permissionMode: null,
+          executionKind: "agent", plan: null, actorRef: { channel, id: channel === "feishu" ? "ou_example" : "1234" },
+          ...(channel === "feishu" ? { replyContext: { deliveryMode: "group_post" as const, threadId: "omt_demo", alert: true as const } } : {}) },
+        workItem: { title: "Example", mode: "auto", agentId: "codex", conversationId, workspaceScope: ["/example"], riskLevel: "read_only" },
+        delivery: { channel, conversationId, replyToMessageId: "om_root", showThinking: false },
+      });
+      const runId = submitted.run!.id, turnId = submitted.turn.turnId;
+      catalog.updateSession(session.id, { taskRecordId: submitted.workItemId });
+      store.updateRunStatus(runId, "running");
+      coordinator.finishRun({ sessionId: session.id, runId, status: "succeeded" });
+      store.withSessionTransaction(tx => {
+        expect(tx.claimDelivery(turnId, "worker", "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z")).toBe(true);
+        expect(tx.ackDelivery(turnId, "worker", "om_sent")).toBe(true);
+        expect(tx.completeDelivery(turnId, "worker")).toBe(true);
+      });
+      const before = store.getTurn(turnId)!;
+      for (let i = 0; i < 2; i++) {
+        new SessionRuntimeMigration(catalog, store).run({ batchSize: 1000 });
+        expect(store.getTurn(turnId)).toEqual(before);
+        expect(store.listDeliveries(channel)).toHaveLength(0);
+        if (channel === "feishu") {
+          expect(followupSource(store, catalog, defaultConfig(), runId, "om_root").origin.creatorId).toBe("ou_example");
+          expect(() => followupSource(store, catalog, defaultConfig(), runId, "om_sent")).toThrow();
+        }
+      }
+      if (channel === "feishu") {
+        const db = new DatabaseSync(dbPath);
+        try {
+          db.prepare("UPDATE session_turns SET message_json=json_remove(message_json,'$.actorRef','$.replyContext') WHERE turn_id=?").run(turnId);
+          const read = () => followupSource(store, catalog, defaultConfig(), runId, "om_root");
+          expect(read().origin).toMatchObject({ creatorId: "ou_example", isGroup: true });
+          expect(store.getTurn(turnId)!.message.actorRef).toBeUndefined();
+          expect(() => followupSource(store, catalog, defaultConfig(), runId)).toThrow();
+          const receipt = JSON.stringify(submitted);
+          for (const field of ["turn.turnId", "turn.sessionId", "turn.dispatchedRunId", "workItemId", "run.id"]) {
+            db.prepare("UPDATE idempotency_responses SET response=json_set(?, ?, 'other')").run(receipt, "$." + field);
+            expect(read).toThrow();
+          }
+          db.exec("DELETE FROM idempotency_responses");
+          expect(read).toThrow();
+        } finally { db.close(); }
+      }
+    } finally { store.close(); catalog.close(); }
+  });
+
+  it("does not claim an unrelated cancelled turn at the same queue position", () => {
+    const f = createFixture();
+    const db = new DatabaseSync(path.join(f.dataDir, "orchestration.sqlite"));
+    try {
+      const value = JSON.stringify({ executionKind: "agent", text: "cancelled" });
+      db.prepare(`INSERT INTO session_turns (turn_id, session_id, queue_position, status, message_json, version, created_at)
+        VALUES ('turn_cancelled', ?, 1, 'cancelled', ?, 1, ?)`).run(f.session.id, value, f.run.createdAt);
+      f.store.backfillRunTurns(f.session.id, f.workItem.id);
+      expect(f.store.getTurn("turn_cancelled")).toMatchObject({ status: "cancelled", dispatchedRunId: null, message: { text: "cancelled" } });
+      expect(f.store.getTurn(f.store.getRun(f.run.id)!.turnId!)?.queuePosition).toBe(2);
+    } finally { db.close(); f.store.close(); f.catalog.close(); }
+  });
+
   it("backfills Session bindings, Turns, runtime and projections", () => {
     const fixture = createFixture();
     const turnId = "turn_legacy";

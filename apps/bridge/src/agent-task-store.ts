@@ -9,13 +9,25 @@ const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof
 const terminal = new Set(["succeeded", "failed", "cancelled", "interrupted", "skipped"]);
 type StoredTask = AgentTaskDefinition & { pendingProjection?: { version: number; attemptId?: string } };
 
+// Older schedulers must see a paused task instead of dispatching every watch interval.
+function encodeTask(task: StoredTask): string {
+  return JSON.stringify(task.watch ? { ...task, enabled: false, watchEnabled: task.enabled } : task);
+}
+function decodeTask(data: string): StoredTask {
+  const task: StoredTask & { watchEnabled?: boolean } = JSON.parse(data);
+  if (task.watch) task.enabled = task.watchEnabled === true && task.pendingReviewAttemptId === undefined &&
+    (!task.followup || task.followup.status === "waiting");
+  delete task.watchEnabled;
+  return task;
+}
+
 export class TaskConflictError extends Error {
   readonly status = 409;
 }
 export function taskDraft(task: AgentTaskDraft): AgentTaskDraft {
   const { name, prompt, agentId, cwd, skills, model, effort, permissionMode, schedule, timezone, catchUp, notification, target, enabled } = task;
   return structuredClone({ name, prompt, agentId, cwd, skills, model, effort, permissionMode, schedule, timezone, catchUp, notification, target, enabled, dependencies: task.dependencies,
-    ...(task.followup ? { followup: task.followup } : {}) });
+    ...(task.watch ? { watch: task.watch } : {}), ...(task.followup ? { followup: task.followup } : {}) });
 }
 
 /** Definitions and dispatch identity are durable; Agent execution remains in the existing Run store. */
@@ -54,10 +66,10 @@ export class AgentTaskStore {
   }
   get(id: string): AgentTaskDefinition | undefined {
     const row = this.db.prepare("SELECT data FROM agent_tasks WHERE id=?").get(id) as { data: string } | undefined;
-    return row ? JSON.parse(row.data) : undefined;
+    return row ? decodeTask(row.data) : undefined;
   }
   list(): AgentTaskDefinition[] {
-    return (this.db.prepare("SELECT data FROM agent_tasks ORDER BY rowid DESC").all() as Array<{ data: string }>).map((row) => JSON.parse(row.data));
+    return (this.db.prepare("SELECT data FROM agent_tasks ORDER BY rowid DESC").all() as Array<{ data: string }>).map((row) => decodeTask(row.data));
   }
   creation(commandKey: string, requestHash: string): AgentTaskDefinition | undefined {
     const prior = this.db.prepare("SELECT request_hash,task_id FROM agent_task_creations WHERE command_key=?").get(commandKey) as { request_hash: string; task_id: string } | undefined;
@@ -81,7 +93,7 @@ export class AgentTaskStore {
         activeAttemptId: null, lastRunAt: null, pausedReason: draft.enabled ? null : "新任务尚未启用",
         createdAt: now.toISOString(), updatedAt: now.toISOString() };
       if (task.followup) task.pendingProjection = { version: task.version };
-      this.db.prepare("INSERT INTO agent_tasks(id,version,data) VALUES(?,?,?)").run(task.id, task.version, JSON.stringify(task));
+      this.db.prepare("INSERT INTO agent_tasks(id,version,data) VALUES(?,?,?)").run(task.id, task.version, encodeTask(task));
       if (commandKey) this.db.prepare("INSERT INTO agent_task_creations(command_key,request_hash,task_id) VALUES(?,?,?)").run(commandKey, hash, task.id);
       return task;
     });
@@ -93,17 +105,20 @@ export class AgentTaskStore {
     return task;
   }
   private write(task: AgentTaskDefinition): void {
-    this.db.prepare("UPDATE agent_tasks SET version=?,data=? WHERE id=?").run(task.version, JSON.stringify(task), task.id);
+    this.db.prepare("UPDATE agent_tasks SET version=?,data=? WHERE id=?").run(task.version, encodeTask(task), task.id);
   }
   update(id: string, expectedVersion: number, draft: AgentTaskDraft, schedule: AgentTaskSchedule, now: Date): AgentTaskDefinition {
     return this.transaction(() => {
       const task = this.require(id, expectedVersion);
       if (task.followup) throw new TaskConflictError("跟进来源、期限及通知范围固定；请停止后在原会话重新发起");
       if (draft.enabled && task.pendingReviewAttemptId !== undefined) throw new TaskConflictError("请先核对上次执行结果，再明确恢复调度");
-      const changedSchedule = task.schedule !== draft.schedule || task.timezone !== draft.timezone;
+      const resetWatch = Boolean(task.watch || draft.watch) && JSON.stringify(taskDraft(task)) !== JSON.stringify(taskDraft(draft));
+      const changedSchedule = resetWatch || task.schedule !== draft.schedule || task.timezone !== draft.timezone;
       const next = { ...task, ...taskDraft(draft), schedule: schedule.kind === "once" ? schedule.at : draft.schedule, parsedSchedule: schedule, version: task.version + 1, updatedAt: now.toISOString(),
         nextRunAt: !draft.enabled ? null : changedSchedule || !task.enabled ? nextTaskRun(schedule, draft.timezone, now) : task.nextRunAt,
         pausedReason: draft.enabled ? null : task.pausedReason ?? "已暂停未来触发" };
+      if (!draft.watch) delete next.watch;
+      if (resetWatch) delete next.watchState;
       this.write(next); return next;
     });
   }
@@ -118,12 +133,15 @@ export class AgentTaskStore {
       if (enabled && !nextRunAt) throw new Error("一次性计划时间已过，请先调整计划；运行一次仍可显式触发");
       const next: StoredTask = { ...task, enabled, nextRunAt, pausedReason: enabled ? null : "已暂停未来触发，进行中的任务继续运行", version: task.version + 1, updatedAt: now.toISOString() };
       if (task.followup && enabled) next.pendingProjection = { version: next.version };
+      if (enabled && next.watchState && task.parsedSchedule.kind === "interval") {
+        next.watchState = { ...next.watchState, failures: 0, intervalMinutes: task.parsedSchedule.minutes };
+      }
       if (enabled) delete next.pendingReviewAttemptId;
       this.write(next); return next;
     });
   }
   claim(id: string, input: { key: string; trigger: AgentTaskAttempt["trigger"]; scheduledAt: string; now: Date; expectedVersion?: number;
-    retryOf?: string; definition?: AgentTaskDraft; skipReason?: string; acknowledgedAttemptId?: string }): AgentTaskAttempt | null {
+    retryOf?: string; definition?: AgentTaskDraft; skipReason?: string; acknowledgedAttemptId?: string; maxConcurrent?: number }): AgentTaskAttempt | null {
     return this.transaction(() => {
       const previous = this.db.prepare("SELECT data FROM agent_task_attempts WHERE trigger_key=?").get(`${id}:${input.key}`) as { data: string } | undefined;
       if (previous) return JSON.parse(previous.data);
@@ -140,6 +158,10 @@ export class AgentTaskStore {
       }
       if (task.activeAttemptId && input.trigger !== "scheduled") throw new TaskConflictError("此任务仍有一轮运行或等待审批，请结束后重试");
       const skipped = input.skipReason ?? (task.activeAttemptId ? "上一轮尚未结束，本次重叠计划已跳过" : null);
+      if (!skipped && input.maxConcurrent && this.activeCount() >= input.maxConcurrent) {
+        if (input.trigger === "scheduled") return null;
+        throw new TaskConflictError("后台任务已达并发上限，请稍后再试");
+      }
       const attempt = this.insertAttempt(task, input, skipped);
       const reviewed = task.pendingReviewAttemptId !== undefined;
       const next = { ...task, ...(reviewed ? { pausedReason: "已核对上次执行结果，未来调度仍暂停", version: task.version + 1 } : {}), updatedAt: input.now.toISOString(), activeAttemptId: skipped ? task.activeAttemptId : attempt.id,
@@ -185,17 +207,42 @@ export class AgentTaskStore {
     return (this.db.prepare("SELECT data FROM agent_task_attempts WHERE state IN ('claimed','queued','running','waiting') OR json_extract(data,'$.deliveryState')='pending'")
       .all() as Array<{ data: string }>).map((row) => JSON.parse(row.data));
   }
-  updateAttempt(id: string, patch: Partial<Pick<AgentTaskAttempt, "status" | "reason" | "finishedAt" | "runId" | "turnId" | "workItemId" | "result" | "deliveryState" | "outcomeUncertain" | "observation">>): AgentTaskAttempt {
+  activeCount(): number {
+    return Number(this.db.prepare("SELECT count(*) AS total FROM agent_tasks WHERE json_extract(data,'$.activeAttemptId') IS NOT NULL").get()!.total);
+  }
+  updateAttempt(id: string, patch: Partial<Pick<AgentTaskAttempt, "status" | "reason" | "finishedAt" | "runId" | "turnId" | "workItemId" | "result" | "deliveryState" | "outcomeUncertain" | "observation" | "probe">>, failureThreshold = 3): AgentTaskAttempt {
     return this.transaction(() => {
       const current = this.getAttempt(id);
       if (!current) throw new Error("运行记录不存在");
       if (terminal.has(current.status) && patch.status && patch.status !== current.status) throw new TaskConflictError("已结束的运行状态不可改写");
       const next = { ...current, ...patch, outcomeUncertain: current.outcomeUncertain || patch.outcomeUncertain === true || patch.status === "interrupted" };
-      this.db.prepare("UPDATE agent_task_attempts SET run_id=?,state=?,data=? WHERE id=?").run(next.runId, next.status, JSON.stringify(next), id);
       if (terminal.has(next.status)) {
         const task: StoredTask = this.require(next.taskId);
         if (task.activeAttemptId === id) {
           task.activeAttemptId = null;
+          if (next.probe && task.watch && task.enabled && !next.outcomeUncertain && task.parsedSchedule.kind === "interval" &&
+              (task.followup || JSON.stringify(taskDraft(task)) === JSON.stringify(next.definition))) {
+            const base = task.parsedSchedule.minutes;
+            const quiet = next.probe.status === "unchanged" && next.status === "skipped";
+            const analyzed = next.status === "succeeded" && !!next.result.trim() && (!task.followup || !!next.observation);
+            const failures = quiet || analyzed ? 0 : (task.watchState?.failures ?? 0) + 1;
+            const intervalMinutes = quiet && task.watchState?.fingerprint
+              ? Math.min(task.watch.maxIntervalMinutes ?? base, 2 * task.watchState.intervalMinutes) : base;
+            // Advance the baseline only with the settled analysis, never with an in-flight sample.
+            task.watchState = { failures, intervalMinutes, lastCheckedAt: next.probe.checkedAt,
+              fingerprint: quiet || analyzed ? next.probe.fingerprint : task.watchState?.fingerprint,
+              pendingFingerprint: quiet || analyzed ? undefined : task.watchState?.pendingFingerprint ?? next.probe.fingerprint };
+            if (quiet && intervalMinutes > base) {
+              const at = new Date(Date.parse(next.probe.checkedAt) + intervalMinutes * 60_000).toISOString();
+              task.nextRunAt = task.followup && at >= task.followup.deadlineAt ? null : at;
+            }
+            if (failures && failures < failureThreshold && next.deliveryState === "pending") next.deliveryState = "suppressed";
+            if (failures >= failureThreshold && !task.followup) {
+              task.enabled = false; task.nextRunAt = null; task.version++;
+              task.pausedReason = `监控连续失败 ${failures} 次，已暂停，请核对运行记录后恢复`;
+              next.reason = [next.reason, task.pausedReason].filter(Boolean).join("。");
+            }
+          }
           if (next.outcomeUncertain && (!task.followup || task.followup.status === "waiting")) {
             task.enabled = false; task.nextRunAt = null; task.pendingReviewAttemptId = id;
             task.pausedReason = "执行结果不明：本次已中断，请核对实际结果后再恢复或重新执行"; task.version++;
@@ -204,6 +251,7 @@ export class AgentTaskStore {
           this.write(task);
         }
       }
+      this.db.prepare("UPDATE agent_task_attempts SET run_id=?,state=?,data=? WHERE id=?").run(next.runId, next.status, JSON.stringify(next), id);
       return next;
     });
   }
@@ -213,10 +261,13 @@ export class AgentTaskStore {
       CASE WHEN json_extract(data,'$.followupApplied')=1 AND length(trim(json_extract(data,'$.result')))>0
         THEN json_extract(data,'$.observation.status') END AS observationStatus,
       json_extract(data,'$.observation.coveredFrom') AS coveredFrom,
-      json_extract(data,'$.observation.coveredThrough') AS coveredThrough
+      json_extract(data,'$.observation.coveredThrough') AS coveredThrough,
+      json_extract(data,'$.observation.evidence') AS evidence,
+      json_extract(data,'$.probe.status') AS probe
       FROM agent_task_attempts WHERE task_id=? AND trigger_key != (task_id || ':followup:expiry') ORDER BY created_at`).all(taskId) as Array<{
         status: AgentTaskAttempt["status"]; trigger: string; finishedAt: string | null;
         observationStatus: string | null; coveredFrom: string | null; coveredThrough: string | null;
+        evidence: string | null; probe: "changed" | "unchanged" | "error" | null;
       }>;
   }
   deliveryIssues(): AgentTaskAttempt[] {

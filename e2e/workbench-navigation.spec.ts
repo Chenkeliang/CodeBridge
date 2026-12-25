@@ -163,6 +163,88 @@ test("common searches land on the requested tab, even after manual tab changes",
   }
 });
 
+for (const width of [1440, 375]) {
+  test(`previews private replies, conditional tasks and runtime diagnostics offline at ${width}px`, async ({page}) => {
+    await page.setViewportSize({width, height:850});
+    await page.emulateMedia({colorScheme:width === 375 ? "dark" : "light",reducedMotion:"reduce"});
+    const actions: string[] = [];
+    page.on("request", request => {
+      if (request.method() !== "GET" && !request.url().endsWith("/sessions/import")) actions.push(new URL(request.url()).pathname);
+    });
+    await page.route("**/v1/management/system", route => route.fulfill({json:{
+      revision:"demo",restartRequired:[],maintenance:{runnerLocal:true,workspaceOptions:[],backendTypes:{codex:"codex"}},
+      settings:{
+        session:{maxQueuedTurns:100,autoRotate:{enabled:true,idleHours:12}},runnerHost:{maxConcurrentRuns:4},
+        workspaces:{default:""},backends:{codex:{model:"",effort:"",strictModel:false}},feishu:{respondToMentionAll:false},
+        telegram:null,alertMonitor:null,
+        interaction:{verbosity:"inherit",thinking:"inherit",tools:"inherit",footer:"standard",questions:false,progress:"inherit",checkMissed:false},
+        contextRetrieval:{enabled:false,scope:"related",strategy:"smart",warningPercent:80,autoCompact:false},
+        automation:{enabled:true,maxConcurrent:0,reserveInteractive:0,failureThreshold:3,progressCard:false},
+      },
+    }}));
+    await page.route("**/v1/management/agent-tasks", route => route.fulfill({json:{
+      revision:"demo",tasks:[],scheduler:{running:true,enabled:true,active:0,maxConcurrent:4},
+    }}));
+    await page.route("**/v1/management/agent-tasks/options", route => route.fulfill({json:{
+      agents:[{id:"codex",name:"Codex",ready:true}],skills:[],targets:[{label:"本地",target:{channel:"local"}}],
+      defaultCwd:"/workspace",timezone:"Asia/Shanghai",
+    }}));
+    await page.route("**/v1/management/agent-tasks/preflight", route => {
+      expect(route.request().postDataJSON()).toMatchObject({enabled:false,watch:{source:"git_head",maxIntervalMinutes:120,skipInitial:true}});
+      return route.fulfill({json:{valid:true,checks:[],nextRuns:[now],schedule:{kind:"interval",minutes:30,label:"每30分钟"}}});
+    });
+    await page.route("**/v1/providers", route => route.fulfill({json:{providers:{}}}));
+    await page.route("**/v1/providers/presets", route => route.fulfill({json:{presets:[]}}));
+    await page.route("**/v1/skills", route => route.fulfill({json:{skills:[]}}));
+    await page.route("**/v1/management/runtime-check", route => {
+      expect(route.request().headers()["if-match"]).toBe("demo");
+      expect(route.request().postDataJSON()).toEqual({agentId:"codex",cli:["git"],mcp:[],skills:[]});
+      return route.fulfill({json:{checkedAt:now,checks:[
+        {name:"CLI · git",state:"pass",message:"已安装"},{name:"模型",state:"unknown",message:"当前未验证"},
+      ]}});
+    });
+    await page.goto("/workbench/");
+    const button = (name:string) => page.getByRole("button",{name,exact:true});
+    const openSettings = async (name:string) => {
+      if (width === 375) await button("更多").click();
+      await button(name).click();
+    };
+    await openSettings("配置中心");
+    await page.getByRole("tab",{name:"上下文检索"}).click();
+    await expect(page.getByRole("switch",{name:"启用历史检索"})).toHaveAttribute("aria-checked","false");
+    await page.getByRole("tab",{name:"自动化调度"}).click();
+    await expect(page.getByLabel("后台并发上限")).toHaveValue("0");
+    await page.getByRole("tab",{name:"消息与交互"}).click();
+    await button("详细").click();
+    const preview = page.getByLabel("飞书私聊预览");
+    await expect(preview).toContainText("8 项检查");
+    await page.getByText("飞书私聊 · 交互实验").click();
+    await page.getByRole("switch",{name:"选项问答"}).click();
+    await expect(preview).toContainText("接下来查看哪部分");
+    await button("放弃修改").click();
+    await expect(preview).not.toContainText("接下来查看哪部分");
+    expect(actions).toEqual([]);
+    await page.locator('button[aria-label="自动化任务"]').click();
+    await button("新建定时任务").click();
+    await button("条件监控").click();
+    await page.getByLabel("任务名称").fill("观察项目");
+    await page.getByLabel("执行指令").fill("汇总提交变更");
+    await page.getByLabel("最大检查间隔",{exact:true}).fill("120");
+    await page.getByLabel("首次仅记录基线",{exact:true}).check();
+    await button("检查并预览").click();
+    await expect(page.getByText("运行前检查通过")).toBeVisible();
+    await button("取消").click();
+    await openSettings("Agent 与模型");
+    await button("运行环境").click();
+    await page.getByLabel("诊断 CLI").fill("git");
+    await button("检查运行环境").click();
+    await expect(page.getByText("已验证",{exact:true})).toBeVisible();
+    await expect(page.getByText("未知",{exact:true})).toBeVisible();
+    expect(actions).toEqual(["/v1/management/agent-tasks/preflight","/v1/management/runtime-check"]);
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+  });
+}
+
 test("session toolbar actions line up with both edges of the conversation", async ({ page }) => {
   await page.goto("/workbench/?session=example_session");
   const column = page.getByRole("region", { name: "Session conversation" }).locator(":scope > div");

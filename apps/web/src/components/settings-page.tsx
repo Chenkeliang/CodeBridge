@@ -3,8 +3,10 @@ import "./resource-pages.css";
 import "./agent-distribution.css";
 import { BrandAgentIcon } from "@/components/brand-agent-icon";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { BookOpen, Boxes, Check, ChevronDown, CircleAlert, RefreshCw, LoaderCircle, Pencil, Plug, Plus, Trash2, X, Zap } from "lucide-react";
-import { api } from "@/lib/api";
+import { BookOpen, Boxes, Check, ChevronDown, CircleAlert, RefreshCw, LoaderCircle, Pencil, Plug, Plus, Stethoscope, Trash2, X, Zap } from "lucide-react";
+import { api, request } from "@/lib/api";
+import { Button } from "@/components/ui/button";
+import { TaskError, TaskField, TaskSelect, taskDate, taskInputClass, useTaskResource } from "@/components/task-ui";
 import type { AgentProfile, AgentSetupManifest, PiProvider, PiProviderModel, PiProviderPreset } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { type Density } from "@/components/workbench-shared";
@@ -50,6 +52,86 @@ async function checkConnection(provider: PiProvider | ProviderDraft) {
   return { ...result, duration: Math.round(performance.now() - start) };
 }
 
+type RuntimeReport = {
+  checkedAt: string;
+  checks: Array<{ name: string; state: "pass" | "fail" | "unknown"; message: string }>;
+};
+
+function RuntimeDiagnostics({ agents, preferred }: { agents: AgentProfile[]; preferred: string | null }) {
+  const catalog = useTaskResource(api.skills, false);
+  const [selected, select] = useState(preferred ?? agents[0]?.agent_id);
+  const [skills, setSkills] = useState<string[]>([]);
+  const [report, setReport] = useState<RuntimeReport>();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const agent = agents.find(item => item.agent_id === selected);
+  const available = catalog.data?.skills.filter(skill => !["disabled","split_brain","invalid"].includes(skill.global_state)
+    && skill.targets.some(target => target.agent_id === selected && ["linked","follows_global"].includes(target.state))) ?? [];
+  function clearReport() { setReport(undefined); setError(""); }
+  async function inspect(form: HTMLFormElement) {
+    if (busy || !agent) return;
+    clearReport();
+    const data = new FormData(form);
+    const names = (key: string) => [...new Set(String(data.get(key) ?? "").split(/[,，]/).map(value => value.trim()).filter(Boolean))];
+    const cli = names("cli"), mcp = names("mcp");
+    if (Math.max(cli.length, mcp.length, skills.length) > 20) { setError("CLI、MCP 和 Skill 各最多检查 20 项。"); return; }
+    setBusy(true);
+    try {
+      const { revision } = await api.agentTasks();
+      setReport(await request<RuntimeReport>("/v1/management/runtime-check", {
+        method: "POST", headers: { "If-Match": revision }, body: JSON.stringify({ agentId: agent.agent_id, cli, mcp, skills }),
+      }));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "运行环境检查未完成，请重试。");
+    } finally { setBusy(false); }
+  }
+  return <section className="resource-pane" aria-label="运行环境诊断">
+    <form className="resource-panel resource-panel-body grid min-w-0 gap-4" onChange={clearReport}
+      onSubmit={event => { event.preventDefault(); void inspect(event.currentTarget); }}>
+      <div>
+        <h2 className="font-medium text-ink">运行环境诊断</h2>
+        <p className="mt-1 text-sm leading-6 text-muted">核对 Agent、模型配置和可选依赖。静态检查无法确认账号登录状态或模型实际调用权限。</p>
+      </div>
+      {!agents.length ? <TaskError message="没有可检查的 Agent，请先检查 Runner 连接。"/> : <>
+          <div className="grid min-w-0 gap-4 sm:grid-cols-3">
+            <TaskField label="Agent"><TaskSelect label="诊断 Agent" disabled={busy} value={agent?.agent_id ?? ""}
+              onChange={id => { select(id); setSkills([]); clearReport(); }}
+              options={agents.map(item => ({ value:item.agent_id, label:item.display_name }))}/></TaskField>
+            <TaskField label="CLI 命令"><input name="cli" aria-label="诊断 CLI" className={taskInputClass} disabled={busy} placeholder="git, node" spellCheck={false}/></TaskField>
+            <TaskField label="MCP 服务"><input name="mcp" aria-label="诊断 MCP" className={taskInputClass} disabled={busy} placeholder="codebridge-internal" spellCheck={false}/></TaskField>
+          </div>
+          <p className="text-xs leading-5 text-muted">只填名称，多个用逗号分隔。每类最多 20 项，请勿填写参数或凭据。</p>
+          {catalog.error ? <div className="flex flex-wrap items-center gap-2">
+            <TaskError message={"未读到 Skill 列表，仍可检查其他项目。"+catalog.error}/>
+            <Button type="button" disabled={busy||catalog.loading} onClick={() => void catalog.reload()}>重新加载 Skill</Button>
+          </div> : catalog.loading ? <p role="status">正在读取 Skill…</p> : <details className="resource-disclosure">
+            <summary>已分配的 Skill<span>已选 {skills.length} / {available.length}</span></summary>
+            <div className="grid max-h-56 gap-2 overflow-y-auto text-sm sm:grid-cols-2">
+              {available.length ? available.map(skill => <label key={skill.id} className="flex min-h-9 items-center gap-2 break-all">
+                <input type="checkbox" disabled={busy} checked={skills.includes(skill.id)} onChange={event =>
+                  setSkills(event.target.checked ? [...skills, skill.id] : skills.filter(id => id !== skill.id))}/>
+                {skill.name}</label>) : <p className="text-muted">该 Agent 暂未分配 Skill。</p>}
+            </div>
+          </details>}
+          <Button className="justify-self-start" type="submit" variant="secondary" disabled={busy||!agent}>
+            {busy ? <LoaderCircle className="size-4 motion-safe:animate-spin"/> : <Stethoscope className="size-4"/>}
+            {busy ? "正在检查…" : "检查运行环境"}
+          </Button>
+        </>}
+      <TaskError message={error}/>
+    </form>
+    {report&&<section className="resource-report" aria-label="诊断结果" aria-live="polite">
+      <div className="resource-section-title"><h2>诊断结果</h2><span>{taskDate(report.checkedAt)}</span></div>
+      {!report.checks.length&&<p className="text-sm text-muted">未返回检查项，当前环境尚未验证。</p>}
+      <ul className="divide-y divide-line">{report.checks.map((check,index)=><li key={index} className="flex items-start gap-4 py-3 text-sm">
+        <span className="resource-state mt-0.5" data-state={{pass:"connected",fail:"error",unknown:"pending"}[check.state]}>
+          {{pass:"已验证",fail:"未通过",unknown:"未知"}[check.state]}
+        </span><div className="min-w-0 break-words"><strong>{check.name}</strong><p className="mt-1 leading-6 text-muted">{check.message}</p></div>
+      </li>)}</ul>
+    </section>}
+  </section>;
+}
+
 export function SettingsPage({ density, reading, onDensity, onReading, onNotify, agents, defaultAgentId, effectiveDefaultAgentId, onAgentsChanged, onProvidersChanged }: {
   density: Density;
   reading: boolean;
@@ -63,7 +145,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
   onProvidersChanged: () => void;
 }) {
   const [ask, decision] = useDecision();
-  const [section, setSection] = useState<"agents" | "providers" | "display">("agents");
+  const [section, setSection] = useState<"agents" | "providers" | "diagnostics" | "display">("agents");
   const [providers, setProviders] = useState<Record<string, PiProvider> | null>(null);
   const [presets, setPresets] = useState<PiProviderPreset[]>([]);
   const [editing, setEditing] = useState<ProviderDraft | null>(null);
@@ -303,11 +385,13 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
     <nav className="resource-tabs" aria-label="设置分类">
       <button type="button" aria-pressed={section === "agents"} onClick={() => setSection("agents")}><Boxes size={16}/>Agent 列表<span>{agentCards.length}</span></button>
       <button type="button" aria-pressed={section === "providers"} onClick={() => setSection("providers")}><Plug size={16}/>模型供应商{providers && <span>{Object.keys(providers).length}</span>}</button>
+      <button type="button" aria-pressed={section === "diagnostics"} onClick={() => setSection("diagnostics")}><Stethoscope size={16}/>运行环境</button>
       <button type="button" aria-pressed={section === "display"} onClick={() => setSection("display")}><BookOpen size={16}/>阅读偏好</button>
     </nav>
 
     {error && <div className={cn("mt-4 flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs", "bg-danger-soft", "text-danger", "border-line-strong")} role="alert"><X className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 flex-1">{error}</span></div>}
 
+    {section === "diagnostics" && <RuntimeDiagnostics preferred={effectiveDefaultAgentId} agents={agents}/>}
     <section className="resource-pane" hidden={section !== "agents"}>
       <div className="agent-overview">
         <div className="flex flex-wrap items-center gap-3">

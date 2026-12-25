@@ -354,6 +354,18 @@ export class SessionCatalogStore {
     return row ? toSession(row) : undefined;
   }
 
+  /** Bound the index walk before filtering by directory. A default or missing cwd is not a project. */
+  recentProjectSessionIds(session: AgentSession): string[] {
+    if (!session.cwd || !path.isAbsolute(session.cwd)) return [];
+    const rows = this.database.prepare(`
+      SELECT id FROM (
+        SELECT id, cwd, archived_at, status, updated_at FROM agent_sessions
+        WHERE agent_id = ? ORDER BY updated_at DESC LIMIT 128
+      ) WHERE cwd = ? AND id <> ? AND archived_at IS NULL AND status IN ('active', 'idle')
+      ORDER BY updated_at DESC LIMIT 6`).all(session.agentId, session.cwd, session.id);
+    return rows.map(row => String(row.id));
+  }
+
   getByProviderSession(agentId: string, providerSessionId: string): AgentSession | undefined {
     const row = this.database
       .prepare("SELECT * FROM agent_sessions WHERE agent_id = ? AND provider_session_id = ?")

@@ -7,9 +7,10 @@ import { SettingsPage } from "./settings-page";
 
 const api = vi.hoisted(() => ({
   providers: vi.fn(), providerPresets: vi.fn(), testProvider: vi.fn(), saveProviders: vi.fn(),
-  setDefaultAgent: vi.fn(), detectAgent: vi.fn(), installAgent: vi.fn(),
+  setDefaultAgent: vi.fn(), detectAgent: vi.fn(), installAgent: vi.fn(), skills: vi.fn(), agentTasks: vi.fn(),
 }));
-vi.mock("@/lib/api", () => ({ api }));
+const request = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/api", () => ({ api, request }));
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 function agent(id: string, available: boolean): AgentProfile {
@@ -59,6 +60,35 @@ it("distinguishes readiness from default eligibility and refreshes only after an
   await click(button("重新检测 offline"));
   expect(api.detectAgent).toHaveBeenCalledWith("offline");
   expect(api.installAgent).not.toHaveBeenCalled();
+});
+
+it("checks selected dependencies on demand and distinguishes verified, failed and unknown results", async () => {
+  api.skills.mockResolvedValueOnce({
+    skills:[{id:"fixture", name:"Fixture", targets:[{ agent_id:"primary", state:"linked" }]}],
+  });
+  api.agentTasks.mockResolvedValueOnce({revision:"r1"});
+  request.mockResolvedValueOnce({checkedAt:"2026-10-15T00:00:00Z",checks:[
+    {name:"git", state:"pass", message:"已安装"},
+    {name:"MCP", state:"fail", message:"尚未注册"},
+    {name:"模型", state:"unknown", message:"无法确认登录"},
+  ]});
+  expect(api.skills).not.toHaveBeenCalled();
+  await click([...host.querySelectorAll<HTMLButtonElement>("nav button")].find(node => node.textContent==="运行环境")!);
+  const panel = host.querySelector('[aria-label="运行环境诊断"]')!;
+  const cli = panel.querySelector<HTMLInputElement>('input[name="cli"]')!;
+  cli.value = "git，node, git";
+  panel.querySelector<HTMLInputElement>('input[name="mcp"]')!.value = "fixture-mcp";
+  await act(async()=>panel.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+  expect(request).not.toHaveBeenCalled();
+  await click(panel.querySelector<HTMLButtonElement>('button[type="submit"]')!);
+  expect(request).toHaveBeenCalledWith("/v1/management/runtime-check", {
+    method:"POST",headers:{"If-Match":"r1"},body:JSON.stringify({agentId:"primary",cli:["git","node"],mcp:["fixture-mcp"],skills:["fixture"]}),
+  });
+  expect([...panel.querySelectorAll(".resource-state")].map(node=>node.textContent)).toEqual(["已验证","未通过","未知"]);
+  await act(async()=>panel.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+  expect(panel.querySelector('[aria-label="诊断结果"]')).toBeNull();
+  expect(api.installAgent).not.toHaveBeenCalled();
+  expect(api.testProvider).not.toHaveBeenCalled();
 });
 
 it("tests the selected provider on demand and leaves suggested changes for review", async () => {

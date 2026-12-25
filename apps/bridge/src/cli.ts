@@ -3,6 +3,8 @@ import { readAlertIncidents } from "./alert-incidents.js";
 import { AgentTaskStore } from "./agent-task-store.js";
 import { followupAlertStatus, followupSource } from "./task-followup.js";
 import { AgentTaskService } from "./agent-tasks.js";
+import { withRetrievedContext } from "./context-retrieval.js";
+import { PrivateQuestions } from "./private-questions.js";
 import { TaskAttentionService } from "./task-attention.js";
 import { runTaskCommand, TASK_COMMAND_HELP } from "@codebridge/core/task-cli";
 import { ChannelConnections, type ManagedChannelAdapter } from "./channel-connections.js";
@@ -142,6 +144,7 @@ program
       routeOwner: (m,topic)=>groups.routeOwner(m,topic),
       proposalButtons: (m,reply)=>groups.buttons(m,reply),
       handleCard: event=>{
+        if (questions.handle(event)) return Promise.resolve(undefined);
         directory.catalog.audit("card.action.trigger","",{appId:current.feishu.appId});
         return groups.handleCardAction(event);
       },
@@ -179,6 +182,7 @@ program
     let telegram: TelegramBridge | undefined = surfaces.telegram ? createTelegram(config) : undefined;
     const orchestrationPath = path.join(dataDir, "orchestration.sqlite");
     const workItemStore = new SqliteEventStore(orchestrationPath);
+    const questions = new PrivateQuestions(workItemStore, () => bridge);
     const taskStore = new AgentTaskStore(path.join(dataDir, "agent-tasks.sqlite"));
     const sessionCatalog = new SessionCatalogStore(
       path.join(dataDir, "sessions.sqlite"),
@@ -431,7 +435,13 @@ program
         };
         if (temporary) return { ...request, prompt: turn!.text, additionalDirectories: undefined };
         const prepared = tasks ? await tasks.prepareRunRequest(run, request) : request;
-        return prepared === request ? request : { ...prepared, prompt: deploymentGuidance ? `${prepared.prompt}\n\n${deploymentGuidance}` : prepared.prompt };
+        if (prepared === request) {
+          const retrieved = withRetrievedContext({ request, run, config: store.get(), workItems: workItemStore, catalog: sessionCatalog, taskStore, isHostOwner });
+          const preference = actor?.channel === "feishu" && delivery && !turn?.replyContext
+            ? bridge?.privateGuidance(delivery.replyToMessageId, actor.id, delivery.conversationId.split("|")[0]!) : "";
+          return preference ? { ...retrieved, prompt: retrieved.prompt + "\n\n" + preference } : retrieved;
+        }
+        return { ...prepared, prompt: deploymentGuidance ? `${prepared.prompt}\n\n${deploymentGuidance}` : prepared.prompt };
       },
     });
     const eventLoopLagMonitor = startEventLoopLagMonitor();
@@ -645,6 +655,11 @@ program
     connections.bindIngress(channelSessionIngress);
     store.onChange(() => connections!.syncConfig());
 
+    const updateObservationCard = async (task: import("@codebridge/core").AgentTaskDefinition) => {
+      if (!task.followup?.progressCard || !bridge || !tasks.canProjectFollowup(task)) return;
+      const activeBridge = bridge;
+      await activeBridge.updateObservationCard(task, () => bridge === activeBridge && tasks.canProjectFollowup(task));
+    };
     tasks = new AgentTaskService({
       isHostOwner, mcpRegistry,
       store: taskStore, workItems: workItemStore, catalog: sessionCatalog, coordinator: sessionCoordinator, executor: runExecutor,
@@ -653,6 +668,12 @@ program
       feishuChats: () => bridge ? bridge.listManagedChats() : Promise.reject(new Error("飞书尚未连接")),
       pendingPermissions: () => runnerClient.listPendingPermissions(),
       followupRecipients: (chatId, topicId) => bridge ? bridge.listFollowupRecipients(chatId, topicId) : Promise.reject(new Error("飞书未连接")),
+      readFollowupTopic: async (scope, current) => {
+        if (!bridge) throw new Error("飞书未连接");
+        const page = await bridge.readFollowupThread(["im", "+chat-messages-list", "--page-size", "50"], scope, current, true);
+        return page.data.messages;
+      },
+      onFollowupObservation: updateObservationCard,
       followupOptions: (target) => {
         if (!bridge || !target.chatId) throw new Error("原飞书会话不可用");
         return bridge.taskRunOptions(target.chatId, target.topicId);
@@ -667,6 +688,9 @@ program
         return alertMonitor.listIncidents(target.chatId).some(i => i.sourceMessageIds.includes(target.topicId!) && i.status === "dismissed");
       },
       onFollowupState: async (task, observation) => {
+        if (task.followup?.progressCard) {
+          void updateObservationCard(task).catch(() => console.error("观察进度卡未确认更新，业务通知独立投递"));
+        }
         if (!task.target.chatId || !task.target.topicId) return;
         const monitor = store.get().feishu.alertMonitor;
         if (!alertMonitor) {
@@ -690,9 +714,11 @@ program
       }, log: (message) => console.error(message),
     });
     const attention = new TaskAttentionService({ catalog: sessionCatalog, workItems: workItemStore, approvals: approvalService, tasks: taskStore,
+      missedMentionIssues: () => bridge?.missedMentionIssues ?? [],
       pendingPermissions: () => runnerClient.listPendingPermissions() });
 
     const shutdown = async () => {
+      questions.cancelAll();
       await tasks.stop();
       await alertMonitor?.stop();
       await bridge?.disconnect();
@@ -789,7 +815,7 @@ skillApp,
     const target = tasks.followupReadTarget(runId);
     const origin = taskStore.forRun(runId)?.definition.followup?.origin;
     if (!target || !origin?.isGroup || !target.chatId || !target.topicId) return;
-    const source = followupSource(workItemStore, sessionCatalog, store.get(), origin.runId);
+    const source = followupSource(workItemStore, sessionCatalog, store.get(), origin.runId, origin.sourceMessageId);
     if (source.target.chatId !== target.chatId || source.target.topicId !== target.topicId ||
         source.origin.creatorId !== origin.creatorId || source.origin.sourceMessageId !== origin.sourceMessageId) {
       throw new Error("原跟进来源已变化，不能读取话题");
@@ -797,11 +823,13 @@ skillApp,
     return { chatId: target.chatId, topicId: target.topicId, sourceMessageId: origin.sourceMessageId, creatorId: origin.creatorId };
   }, taskTarget: (runId) => tasks.targetForRun(runId), taskFile: (runId, source) => tasks.prepareOutboundFile(runId, source) }
 );
+    questions.mount(apiApp);
     apiApp.route("/", createManagementApp({
       groups, isHostOwner,
       store, dataDir, token: config.runner.token,
       local: new LocalTaskManager({ dataDir }), runbooks: new ManagedRunbooks(dataDir),
       connections, tasks, attention,
+      runtime: { agents: () => registry.list(), runner: runnerClient, mcpRegistry },
       incidents: (chatId) => readAlertIncidents(alertMonitor, workItemStore, sessionCatalog, chatId),
       members: (chatId) => bridge ? bridge.listManagedChatMembers(chatId) : Promise.reject(new Error("飞书尚未连接")),
       chats: () => bridge ? bridge.listManagedChats() : Promise.reject(new Error("飞书尚未连接")),

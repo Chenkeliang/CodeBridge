@@ -4,6 +4,9 @@
 
 Not published to npm. Source metadata still reports 0.1.0; record the Git commit as well. See [release availability](docs/release-status.md).
 
+- Preserve native channel turns during startup migration. Check completed follow-up sources against original delivery receipts and skip CardKit conversion for verified group posts.
+- Add scoped, opt-in context retrieval, local runtime diagnostics, change-triggered monitoring, per-source coverage and background capacity controls. Add optional Feishu private reply preferences, clarification buttons, observation cards and read-only reconnect checks.
+
 - Check scheduled Agent dependencies, preserve bounded observation checkpoints, surface coverage gaps and allow reviewed recovery without replaying uncertain work.
 - Use horizontal navigation, a projected 3D network view with motion controls, and an on-demand session picker. Add direct navigation to pending items, return to the original list position, a mobile management sheet, task category shortcuts and connection summaries.
 - Redesign the Web Workbench with a channel and Agent overview, searchable navigation, responsive session and management views, and a [configuration center](docs/zh-CN/system-settings.md) with revision checks and change previews. Preserve independent Feishu group restrictions and paused alert monitoring when other settings change.

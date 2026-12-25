@@ -1169,3 +1169,26 @@ describe("FeishuRunCard", () => {
     card.abort();
   });
 });
+
+it.each(["compact","hidden","standard"] as const)("only changes optional successful DM footer (%s)", async footer => {
+  const {host,contents} = makeHost();
+  const card = new FeishuRunCard(host, "chat", "src", "run_example", false, undefined, {footer,tools:"hide",progress:"quiet"});
+  await card.open();
+  await card.onAgentEvent({type:"tool_start",name:"hidden-tool-name"});
+  await card.onAgentEvent({type:"text_delta",phase:"final_answer",text:"示例结论"});
+  await card.finalize("succeeded");
+  expect(contents.join(" ")).not.toContain("hidden-tool-name");
+  expect(contents.at(-1)).toContain("示例结论");
+  expect(contents.at(-1)?.includes("本轮回复已结束")).toBe(footer !== "hidden");
+  expect(contents.at(-1)?.includes("用时")).toBe(footer === "standard");
+});
+
+it("keeps failure and permission signals when the success footer is hidden", async () => {
+  const {host,contents} = makeHost();
+  const card = new FeishuRunCard(host,"chat","src","run_example",false,undefined,{footer:"hidden",progress:"quiet"});
+  await card.open();
+  await card.onAgentEvent({type:"permission_request",title:"示例请求"} as never);
+  await card.finalize("failed");
+  expect(host.sendMarkdown).toHaveBeenCalledWith("chat",expect.stringContaining("示例请求"),"src");
+  expect(contents.at(-1)).toContain("失败");
+});

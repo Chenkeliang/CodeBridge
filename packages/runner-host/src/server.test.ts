@@ -1175,6 +1175,32 @@ it("keeps the candidate path when macOS denies directory access", async () => {
     host.shutdown();
   });
 
+it("runs only the fixed Git HEAD probe in an authorized repository root", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "runner-watch-"));
+  tmpDirs.push(dataDir);
+  const host = new RunnerHost({ token: "token", config: defaultConfig(), dataDir });
+  const app = createRunnerApp(host, "token");
+  const client = new RunnerClient({ baseUrl: "http://runner", token: "token" });
+  const cwd = path.join(dataDir, "repository with spaces");
+  const head = "a".repeat(40);
+  for (const folder of ["refs", "objects"]) fs.mkdirSync(path.join(cwd, ".git", folder), { recursive: true });
+  fs.writeFileSync(path.join(cwd, ".git", "HEAD"), head + "\n");
+  vi.stubGlobal("fetch", (url: string, init: RequestInit) => app.request(url, init));
+  try {
+    expect((await app.request("/tasks/git-head", { method: "POST" })).status).toBe(401);
+    expect((await app.request("/tasks/git-head", { method: "POST", headers: { authorization: "Bearer token" },
+      body: JSON.stringify({ cwd, args: ["log"] }) })).status).toBe(400);
+    await expect(client.readTaskGitHead(".")).rejects.toMatchObject({ status: 400 });
+    await expect(client.readTaskGitHead(dataDir)).rejects.toMatchObject({ status: 422 });
+    await expect(client.readTaskGitHead(cwd)).resolves.toEqual({ head });
+    vi.spyOn(host, "authorizeDirectory").mockResolvedValueOnce({ ok: false });
+    await expect(client.readTaskGitHead(cwd)).rejects.toMatchObject({ status: 403 });
+  } finally {
+    vi.unstubAllGlobals();
+    host.shutdown();
+  }
+});
+
 it("checks only named executables and selected Skill declarations without running or exposing paths", async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "runner-dependencies-"));
   tmpDirs.push(dataDir);
@@ -1253,4 +1279,25 @@ it("rejects background observations before entering an unrestricted Pi session",
       type:"error",message:expect.stringContaining("Pi SDK"),fatal:true,
     });
   } finally { host.shutdown(); }
+});
+
+it("reserves configured capacity for interactive work without cancelling a scheduled wait", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "scheduled-capacity-"));
+  tmpDirs.push(dataDir);
+  const config = defaultConfig();
+  config.automation = {reserveInteractive:1};
+  const host = new RunnerHost({token:"fixture", config, dataDir,maxConcurrentRuns:2});
+  const active = (host as unknown as {active: Map<string,unknown>}).active;
+  active.set("other",{runId:"other"});
+  const execute = vi.spyOn(host as unknown as {
+    executeAcpRun(runId:string):AsyncGenerator<AgentEvent>;
+  }, "executeAcpRun").mockImplementation(async function* () { yield {type:"done",exitCode:0}; });
+  try {
+    const scheduled=collect(host.executeRun({...request(dataDir),scheduledTask:true,runId:"background"}));
+    await collect(host.executeRun({...request(dataDir),runId:"interactive"}));
+    expect(execute.mock.calls.map(([run])=>run)).toEqual(["interactive"]);
+    active.delete("other");
+    await scheduled;
+    expect(execute.mock.calls.map(([run])=>run)).toEqual(["interactive","background"]);
+  } finally { active.delete("other"); host.shutdown(); }
 });

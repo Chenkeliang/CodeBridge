@@ -568,3 +568,23 @@ it("requires the current revision before applying a local group restriction", as
   expect((await revoke((await f.snapshot()).revision)).status).toBe(200);
   expect(restrict).toHaveBeenCalledWith("oc_example", "ou_example_member");
 });
+
+it("keeps interaction opt-ins off and validates scoped system patches before writing", async () => {
+  const f = fixture();
+  const before = await (await f.request("/system")).json() as any;
+  expect(before.settings).toMatchObject({ interaction: { questions: false, checkMissed: false, thinking: "inherit" },
+    contextRetrieval: { enabled: false }, automation: { progressCard: false, enabled: true } });
+  expect(f.store.get().interaction).toBeUndefined();
+  for (const changes of [
+    { automation: { reserveInteractive: 4 } }, { automation: { command: "git status" } },
+    { interaction: { footer: "unsafe" } }, { contextRetrieval: { scope: "global" } },
+  ]) expect((await f.request("/system/validate", "POST", changes, before.revision)).status).toBe(400);
+  const changes = { interaction:{ questions:true, footer:"compact" }, contextRetrieval:{ enabled:true, scope:"related" },
+    automation:{ reserveInteractive:1, maxConcurrent:2, progressCard:true } };
+  const preview = await f.request("/system/validate", "POST", changes, before.revision);
+  expect(await preview.json()).toMatchObject({ settings:changes, restartRequired:["runner"] });
+  expect(f.store.get().automation).toBeUndefined();
+  expect((await f.request("/system", "PATCH", changes, before.revision)).status).toBe(200);
+  expect(f.store.reload()).toMatchObject(changes);
+  expect((await f.request("/runtime-check", "POST", {}, before.revision)).status).toBe(409);
+});

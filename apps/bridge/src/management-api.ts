@@ -1,5 +1,6 @@
 import { registerTaskManagementRoutes } from "./task-management-api.js";
 import { registerSystemSettings } from "./system-settings.js";
+import { diagnoseTaskRuntime } from "./runtime-diagnostics.js";
 import type { AgentTaskService } from "./agent-tasks.js";
 import type { TaskAttentionService } from "./task-attention.js";
 import type { AlertIncidentView, AppConfig } from "@codebridge/core";
@@ -34,6 +35,7 @@ export interface AlertSettings {
   name?: string; enabled: boolean; groupEnabled?: boolean; pollIntervalMs: number;
 }
 export interface ManagementOptions {
+  runtime?: Parameters<typeof diagnoseTaskRuntime>[1];
   groups?: Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"summary"|"restrict"|"management"|"grantVersions">;
   isHostOwner?: (id: string) => boolean;
   store: ConfigStore; dataDir: string; token: string; local: LocalTaskManager; runbooks: ManagedRunbooks;
@@ -127,6 +129,12 @@ export function createManagementApp(options: ManagementOptions): Hono {
   app.onError((error, c) => c.json({ error: "management_action_failed", message: error.message }, error instanceof HTTPException ? error.status : "status" in error && error.status === 409 ? 409 : 400));
   app.get("/v1/management", (c) => c.json(snapshot()));
   registerSystemSettings(app, options.store, revision, checkRevision, options.isHostOwner);
+  app.post("/v1/management/runtime-check", async c => {
+    c.header("Cache-Control", "no-store");
+    if (c.req.header("x-codebridge-run-id")) return c.json({ error: "local_management_only" }, 403);
+    if (!options.runtime) return c.json({ error: "诊断服务尚未就绪" }, 503);
+    return c.json(await diagnoseTaskRuntime(await c.req.json().catch(() => null), options.runtime));
+  });
   app.post("/v1/management/groups/:chat/restrict", async c => {
     const body = record(await c.req.json());
     if (!options.groups || typeof body.user !== "string") throw Error("群策略不可用");

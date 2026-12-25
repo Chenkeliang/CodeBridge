@@ -29,6 +29,7 @@
 
 - **npm 已发布**：初始化向导、主配置密钥引用、Web 可选入口、会话自动轮换，以及每个 Session 默认最多100条排队消息。
 - **源码已有，尚未发布到 npm**：飞书普通群消息独立会话、引用机器人回复续聊及 @ 当前提问者；群聊回复保留闲置会话、Codex 归档恢复、启动超时和回复投递等后续修复。
+- [配置中心](docs/zh-CN/system-settings.md)可选开启原文检索、飞书私聊偏好与交互式问答。[自动化任务](docs/zh-CN/agent-tasks.md)支持本地 Git 提交和飞书原话题变化监控。可在“Agent 与模型”检查本机运行环境。
 - Agent 定时任务可预检 Skill、CLI 与 MCP 依赖。飞书后台跟进可续用检查点，在工作台核对观察缺口和中断结果。
 - **本地候选，尚未发布或部署**：工作台新增“渠道”“任务”两个入口，管理渠道访问、Agent定时任务、已有本地计划、推送目标和飞书告警规则，并提供任务详情与恢复、待处理和案件查看。实际支持范围与后续工作见[渠道自动化规划](https://github.com/Chenkeliang/CodeBridge/blob/main/docs/zh-CN/channel-automation-roadmap.md)。
 

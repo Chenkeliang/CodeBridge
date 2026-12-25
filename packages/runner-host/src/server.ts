@@ -974,7 +974,8 @@ export class RunnerHost {
       yield { type: "done", exitCode: 1 };
       return;
     }
-    while (this.active.size >= this.maxConcurrent) {
+    const reserved = request.scheduledTask ? this.options.config.automation?.reserveInteractive ?? 0 : 0;
+    while (this.active.size >= Math.max(1, this.maxConcurrent - reserved)) {
       if (lifecycle.cancelRequested) return;
       await new Promise((r) => setTimeout(r, 100));
     }
@@ -1108,6 +1109,11 @@ export class RunnerHost {
               RUNNER_TOKEN: "", FEISHU_APP_SECRET: "", TELEGRAM_BOT_TOKEN: "" }
           : await this.buildAgentEnv(request),
       };
+      // Another run may have taken a slot while we acquired the lease or prepared files.
+      while (this.active.size >= Math.max(1, this.maxConcurrent - reserved)) {
+        if (lifecycle.cancelRequested) return;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
       if (lifecycle.cancelRequested) return;
       if (profile.type === "pi-sdk") {
         yield* this.executePiRun(request.runId, ctx);
@@ -1408,6 +1414,29 @@ export function createRunnerApp(host: RunnerHost, token: string) {
       return c.json(await host.checkTaskDependencies(input.data));
     } catch {
       return c.json({ error: "dependency_check_failed" }, 422);
+    }
+  });
+
+  app.post("/tasks/git-head", async (c) => {
+    const body = await c.req.json().catch(() => null) as { cwd?: unknown } | null;
+    if (!body || Object.keys(body).length !== 1 || typeof body.cwd !== "string" || body.cwd.length > 4096 ||
+        !path.isAbsolute(body.cwd)) return c.json({ error: "invalid_git_probe" }, 400);
+    try {
+      const directory = await host.authorizeDirectory(body.cwd);
+      if (!directory.ok || !directory.path) return c.json({ error: "directory_unavailable" }, 403);
+      // No parent discovery, worktree indirection, user-selected arguments, shell or inherited Git environment.
+      if (!(await fs.promises.lstat(path.join(directory.path, ".git"))).isDirectory()) throw new Error("missing_repository");
+      const { stdout } = await execFileAsync("/usr/bin/git", [
+        "--no-pager", "--no-optional-locks", "--git-dir=.git", "rev-parse", "--verify", "HEAD",
+      ], {
+        cwd: directory.path, timeout: 5000, maxBuffer: 1024, shell: false,
+        env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" },
+      });
+      const head = stdout.trim();
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)) throw new Error("invalid_head");
+      return c.json({ head });
+    } catch {
+      return c.json({ error: "git_head_unavailable" }, 422);
     }
   });
 

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentTaskDraft } from "@codebridge/core";
 import { AgentTaskStore } from "./agent-task-store.js";
@@ -17,6 +18,33 @@ function fixture() {
   return { root, file, store, task };
 }
 describe("durable Agent task ledger", () => {
+  it("keeps watches disabled for legacy readers and preserves pause, review and edit semantics after restart", () => {
+    const f = fixture(), schedule = f.task.parsedSchedule;
+    const watch = f.store.create({ ...draft, watch: { source: "git_head" } }, schedule, now);
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    const db = new DatabaseSync(f.file, { readOnly: true });
+    const raw = (id: string) => JSON.parse(String(db.prepare("SELECT data FROM agent_tasks WHERE id=?").get(id)!.data));
+    try {
+      expect(raw(f.task.id)).toEqual(f.task);
+      expect(raw(watch.id)).toMatchObject({ enabled: false, watchEnabled: true });
+      const other = new AgentTaskStore(f.file); stores.push(other);
+      expect(other.list().find(t => t.id === watch.id)).toEqual(watch);
+      const run = other.claim(watch.id, { key: "slot", trigger: "scheduled", scheduledAt: watch.nextRunAt!, now: new Date(watch.nextRunAt!) })!;
+      expect(run.definition.watch).toEqual(watch.watch);
+      expect(raw(watch.id).enabled).toBe(false);
+      other.updateAttempt(run.id, { status: "interrupted", finishedAt: watch.nextRunAt! });
+      const paused = f.store.get(watch.id)!;
+      expect(paused).toMatchObject({ enabled: false, pendingReviewAttemptId: run.id });
+      expect(raw(watch.id).watchEnabled).toBe(false);
+      expect(() => f.store.setEnabled(watch.id, paused.version, true, now)).toThrow("核对");
+      const resumed = f.store.setEnabled(watch.id, paused.version, true, now, run.id);
+      expect(other.get(watch.id)?.enabled).toBe(true);
+      expect(raw(watch.id).enabled).toBe(false);
+      const edited = f.store.update(watch.id, resumed.version, draft, schedule, now);
+      expect(raw(watch.id)).toEqual(edited);
+      expect(raw(watch.id).watchEnabled).toBeUndefined();
+    } finally { db.close(); }
+  });
   it("shares occurrence identity across store instances and preserves it across restart", () => {
     const f = fixture(), other = new AgentTaskStore(f.file); stores.push(other);
     const input = { key: `schedule:${f.task.nextRunAt}`, trigger: "scheduled" as const, scheduledAt: f.task.nextRunAt!, now: new Date(f.task.nextRunAt!) };

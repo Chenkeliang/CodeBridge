@@ -172,6 +172,29 @@ export const OrchestrationConfigSchema = z.object({
 });
 
 export const ConfigSchema = z.object({
+  contextRetrieval: z.object({
+    enabled: z.boolean().optional(),
+    scope: z.enum(["session", "related", "project"]).optional(),
+    strategy: z.enum(["compact", "smart", "deep"]).optional(),
+    warningPercent: z.number().int().min(50).max(100).optional(),
+    autoCompact: z.boolean().optional(),
+  }).strict().optional(),
+  automation: z.object({
+    enabled: z.boolean().optional(),
+    maxConcurrent: z.number().int().min(0).max(100).optional(),
+    reserveInteractive: z.number().int().min(0).max(100).optional(),
+    failureThreshold: z.number().int().min(1).max(20).optional(),
+    progressCard: z.boolean().optional(),
+  }).strict().optional(),
+  interaction: z.object({
+    verbosity: z.enum(["inherit", "concise", "detailed"]).optional(),
+    thinking: z.enum(["inherit", "show", "hide"]).optional(),
+    tools: z.enum(["inherit", "hide"]).optional(),
+    footer: z.enum(["standard", "compact", "hidden"]).optional(),
+    progress: z.enum(["inherit", "quiet"]).optional(),
+    questions: z.boolean().optional(),
+    checkMissed: z.boolean().optional(),
+  }).strict().optional(),
   feishu: z.object({
     domain: z.string().url().default("https://open.feishu.cn"),
     appId: z.string().min(1),

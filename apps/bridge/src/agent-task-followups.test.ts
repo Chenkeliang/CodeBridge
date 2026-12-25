@@ -69,6 +69,67 @@ function fixture() {
 }
 
 describe("bounded followup runtime", () => {
+  it("tracks evidence by source, requiring actual overlaps for shared coverage", async () => {
+    const f = fixture();
+    const task = await f.service.createFollowup(f.original.run!.id, { ...f.request, sources: ["ledger", "history"] });
+    f.advance(1);
+    const middle = f.options.now().toISOString();
+    f.observe({ status: "waiting", summary: "仅台账", evidence: [{ source: "ledger", coveredFrom: task.createdAt, coveredThrough: middle }] });
+    await f.service.tick(); await f.settle();
+    expect(taskCoverage(task, f.tasks, f.options.now())).toMatchObject({
+      gaps: [{ from: task.createdAt, through: middle }],
+      sources: [{ source: "ledger", observed: 1, gaps: [] }, { source: "history", observed: 0, gaps: [{ from: task.createdAt, through: middle }] }],
+    });
+    f.advance(1);
+    const last = f.options.now().toISOString(), from = "2026-10-28T00:00:30.000Z";
+    f.observe({ status: "waiting", summary: "核对历史", evidence: [
+      { source: "history", coveredFrom: from, coveredThrough: last },
+      { source: "history", coveredFrom: middle, coveredThrough: last },
+    ] });
+    await f.service.tick(); await f.settle();
+    expect(taskCoverage(task, f.tasks, f.options.now())).toMatchObject({
+      coveredThrough: middle, gaps: [{ from: task.createdAt, through: from }, { from: middle, through: last }],
+      sources: [{ observed: 1, coveredThrough: middle }, { observed: 1, coveredThrough: last }],
+    });
+    f.advance(1); await f.service.tick();
+    expect(f.sendFollowup.mock.calls[0]?.[1]).toContain("history 核验 1 次");
+  });
+  it("monitors only the original topic, quietly skips unchanged data and never stores message content", async () => {
+    const f = fixture();
+    const readFollowupTopic = vi.fn().mockResolvedValue([{ content: "private sample" }]);
+    const onFollowupObservation = vi.fn().mockRejectedValue(new Error("card unavailable"));
+    f.config.automation = { progressCard: true };
+    Object.assign(f.options, { readFollowupTopic, onFollowupObservation });
+    await expect(f.service.createFollowup(f.original.run!.id, { ...f.request, watch: { source: "git_head" } })).rejects.toThrow();
+    const task = await f.service.createFollowup(f.original.run!.id, { ...f.request, timeoutMinutes: 6, condition: "等待最终确认",
+      watch: { source: "feishu_topic", maxIntervalMinutes: 2 } });
+    f.advance(1); await f.service.tick(); await f.settle();
+    expect(readFollowupTopic).toHaveBeenCalledWith({ runId: f.original.run!.id, chatId: "oc_example", topicId: "om_example",
+      sourceMessageId: "om_source_ou_example_a", creatorId: "ou_example_a" }, expect.any(Function));
+    expect(f.executor.execute).toHaveBeenCalledTimes(1);
+    f.advance(1); await f.service.tick();
+    expect(f.tasks.get(task.id)?.nextRunAt).toBe("2026-10-28T00:04:00.000Z");
+    expect(f.executor.execute).toHaveBeenCalledTimes(1);
+    expect(onFollowupObservation).toHaveBeenCalledTimes(2);
+    expect(f.sendFollowup).not.toHaveBeenCalled();
+    expect(JSON.stringify(f.tasks.attempts(task.id))).not.toContain("private sample");
+    readFollowupTopic.mockResolvedValue([{ content: "updated" }]);
+    f.advance(2); await f.service.tick(); await f.settle();
+    expect(f.executor.execute).toHaveBeenCalledTimes(2);
+    expect(f.tasks.get(task.id)?.nextRunAt).toBe("2026-10-28T00:05:00.000Z");
+    f.advance(2); await new AgentTaskService(f.options).tick();
+    expect(readFollowupTopic).toHaveBeenCalledTimes(3);
+    expect(f.sendFollowup).toHaveBeenCalledTimes(1);
+    expect(f.sendFollowup.mock.calls[0]?.[1]).toContain("监控触发 2 次，未触发 1 次");
+  });
+  it("does not admit a read-only analysis when the source closes during the sample", async () => {
+    const f = fixture();
+    Object.assign(f.options, { readFollowupTopic: async () => { f.control.closed = true; return []; } });
+    const task = await f.service.createFollowup(f.original.run!.id, { ...f.request, watch: { source: "feishu_topic" } });
+    f.advance(1); await f.service.tick(); await f.service.tick();
+    expect(f.tasks.get(task.id)?.followup?.status).toBe("cancelled");
+    expect(f.executor.execute).not.toHaveBeenCalled(); expect(f.sendFollowup).not.toHaveBeenCalled();
+  });
   it("recovers the expiry summary once after maintenance without accepting any late evidence", async () => {
     const f = fixture(), task = await f.service.createFollowup(f.original.run!.id, { ...f.request, condition: "已核验结果" });
     f.advance(1);

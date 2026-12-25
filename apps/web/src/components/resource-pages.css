@@ -313,6 +313,11 @@
 .resource-facts dt { color: var(--agnet-muted); font-size: 12px; }
 .resource-facts dd { color: var(--agnet-ink); font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .resource-report { gap: 12px; }
+.resource-trace li { position: relative; padding: 0 0 14px 22px; overflow-wrap: anywhere; }
+.resource-trace li::before { content: ""; position: absolute; inset: 12px auto -8px 5px; width: 1px; background: var(--agnet-line-strong); }
+.resource-trace li:last-child::before { display: none; }
+.resource-trace li::after { content: ""; position: absolute; top: 6px; left: 2px; width: 7px; height: 7px; border-radius: 50%; background: var(--agnet-muted); }
+.resource-trace li[data-tool=true]::after { background: var(--res-accent); }
 .resource-history > button::before {
   content: ""; width: 9px; height: 9px; border-radius: 50%;
   color: var(--agnet-muted); background: currentColor; box-shadow: 0 0 0 4px color-mix(in srgb,currentColor 12%,transparent);

@@ -24,6 +24,17 @@ function fixture() {
   return { root, items, catalog, tasks, coordinator, approvals, pending, service, session, submit };
 }
 describe("task attention read projection", () => {
+  it("includes reconnect warnings without scheduling an item or changing permission counts", async () => {
+    const f = fixture();
+    const missedMentionIssues = vi.fn(() => ["断线期间疑似漏收 1 条 @ 消息"]);
+    const service = new TaskAttentionService({ catalog: f.catalog, workItems: f.items, tasks: f.tasks, approvals: f.approvals,
+      pendingPermissions: f.pending, missedMentionIssues });
+    const before = f.items.countAllChanges();
+    const page = await service.list({ offset: 0, limit: 30 });
+    expect(page).toMatchObject({ items: [], total: 0, issues: ["断线期间疑似漏收 1 条 @ 消息"] });
+    expect(f.items.countAllChanges()).toBe(before);
+  });
+
   it("shows only the actionable FIFO permission head and never resolves it while listing", async () => {
     const f = fixture(), submitted = f.submit("first"); f.items.updateRunControl(submitted.run!.id, { status: "running" });
     f.pending.mockResolvedValue([{ runId: submitted.run!.id, requestId: "first", title: "Read fixture" }, { runId: submitted.run!.id, requestId: "second", title: "Write fixture" }]);

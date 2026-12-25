@@ -61,6 +61,53 @@ afterEach(async()=>{
 });
 
 describe("system configuration",()=>{
+  it("previews private messages locally and preserves unchanged channel and automation defaults",async()=>{
+    const data=snapshot();
+    const settings={...data.settings,
+      interaction:{verbosity:"inherit",thinking:"inherit",tools:"inherit",footer:"standard",questions:false,progress:"inherit",checkMissed:false},
+      contextRetrieval:{enabled:false,scope:"related",strategy:"smart",warningPercent:80,autoCompact:false},
+      automation:{enabled:true,maxConcurrent:0,reserveInteractive:0,failureThreshold:3,progressCard:false},
+    };
+    respond({...data,settings});
+    await mount();
+    await click("消息与交互");
+    const sample=()=>container.querySelector('[aria-label="飞书私聊预览"]')!.textContent;
+    expect(sample()).toContain("本轮回复已结束");
+    expect(sample()).not.toContain("接下来查看");
+    await click("详细");
+    expect(sample()).toContain("8 项");
+    await click("隐藏");
+    expect(sample()).not.toContain("本轮回复已结束");
+    const toggle=async(label:string)=>act(async()=>container.querySelector<HTMLButtonElement>('[role="switch"][aria-label="'+label+'"]')!.click());
+    await toggle("选项问答");
+    expect(sample()).toContain("接下来查看");
+    await click("上下文检索");
+    await click("当前会话");
+    await fill("容量提醒阈值","49");
+    expect(button("核对变更").disabled).toBe(true);
+    await fill("容量提醒阈值","80");
+    await click("自动化调度");
+    await fill("后台并发上限","2");
+    expect(send).toHaveBeenCalledTimes(1);
+    const patch={interaction:{verbosity:"detailed",footer:"hidden",questions:true},contextRetrieval:{scope:"session"},automation:{maxConcurrent:2}};
+    respond({...data,settings:{...settings,interaction:{...settings.interaction,...patch.interaction},
+      contextRetrieval:{...settings.contextRetrieval,...patch.contextRetrieval},automation:{...settings.automation,...patch.automation}}});
+    await click("核对变更");
+    expect(JSON.parse(send.mock.calls[1][1]?.body as string)).toEqual(patch);
+    expect(container.textContent).toContain("新值 · 详细");
+    expect(container.textContent).toContain("原值 · 关联会话");
+  });
+
+  it("keeps legacy snapshots editable without advertising absent settings as active",async()=>{
+    respond(snapshot());
+    await mount();
+    await click("自动化调度");
+    expect(container.textContent).toContain("当前 Bridge 尚未提供");
+    await click("消息与交互");
+    expect(container.querySelector('[aria-label="飞书私聊预览"]')).toBeNull();
+    expect(container.querySelector('[aria-label="飞书响应 @所有人"]')).not.toBeNull();
+  });
+
   it("moves focus across horizontal groups and keeps edits while navigating",async()=>{
     respond(snapshot());
     await mount();

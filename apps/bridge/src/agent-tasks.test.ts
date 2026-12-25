@@ -49,6 +49,96 @@ function fixture(target: AgentTaskTarget = { channel: "local" }) {
   return { root, config, tasks, items, catalog, coordinator, executor, requests, control, agents, runner, send, sendFile, service, options, draft, save, finish, setNow: (value: string) => { clock = new Date(value); } };
 }
 describe("Agent scheduled task runtime", () => {
+  it("only advances the watch baseline after successful analysis and restores it across restarts", async () => {
+    const f = fixture();
+    const readTaskGitHead = vi.fn(async () => ({ head: "a".repeat(40) }));
+    Object.assign(f.runner, { readTaskGitHead });
+    f.draft.enabled = true;
+    f.draft.watch = { source: "git_head", maxIntervalMinutes: 25, skipInitial: true };
+    const { task } = await f.save();
+    expect(readTaskGitHead).not.toHaveBeenCalled();
+    f.setNow(task.nextRunAt!); await f.service.tick();
+    expect(f.tasks.get(task.id)?.watchState).toMatchObject({ fingerprint: "a".repeat(40), intervalMinutes: 10 });
+    const restored = new AgentTaskService(f.options);
+    f.setNow("2026-10-15T00:20:00Z"); await restored.tick();
+    expect(f.tasks.get(task.id)?.nextRunAt).toBe("2026-10-15T00:40:00.000Z");
+    f.setNow("2026-10-15T00:40:00Z"); await restored.tick();
+    expect(f.tasks.get(task.id)?.nextRunAt).toBe("2026-10-15T01:05:00.000Z");
+    expect(f.requests).toHaveLength(0); expect(f.catalog.listSessions()).toHaveLength(0);
+    readTaskGitHead.mockResolvedValue({ head: "b".repeat(40) });
+    f.control.fail = true;
+    f.setNow("2026-10-15T01:05:00Z"); await restored.tick();
+    const failed = await f.finish(f.tasks.latestAttempt(task.id)!.id);
+    expect(failed).toMatchObject({ status: "failed", probe: { status: "changed" } });
+    expect(f.tasks.get(task.id)?.watchState).toMatchObject({ fingerprint: "a".repeat(40), pendingFingerprint: "b".repeat(40), intervalMinutes: 10, failures: 1 });
+    f.control.fail = false;
+    f.setNow("2026-10-15T01:15:00Z"); await restored.tick();
+    await f.finish(f.tasks.latestAttempt(task.id)!.id);
+    expect(f.tasks.get(task.id)?.watchState).toMatchObject({ fingerprint: "b".repeat(40), failures: 0 });
+    expect(f.tasks.get(task.id)?.watchState?.pendingFingerprint).toBeUndefined();
+    f.setNow("2026-10-15T01:25:00Z"); await restored.tick();
+    expect(f.requests).toHaveLength(2); expect(f.requests[0]?.scheduledTask).toBe(true);
+    expect(f.tasks.attempts(task.id).items[0]).toMatchObject({ status: "skipped", runId: null, probe: { status: "unchanged" } });
+    const manual = await f.service.runNow(task.id, task.version, "force");
+    await f.finish(manual.id);
+    expect(f.requests).toHaveLength(3); expect(readTaskGitHead).toHaveBeenCalledTimes(6);
+    const edited = await f.service.save({ ...f.draft, watch: undefined }, () => {}, task.id, task.version);
+    expect(edited.task.watch).toBeUndefined(); expect(edited.task.watchState).toBeUndefined();
+  });
+  it("does not treat recovery from a probe error as a change", async () => {
+    const f = fixture();
+    const readTaskGitHead = vi.fn(async () => ({ head: "a".repeat(40) }));
+    Object.assign(f.runner, { readTaskGitHead });
+    f.draft.enabled = true; f.draft.watch = { source: "git_head", skipInitial: true };
+    const { task } = await f.save();
+    f.setNow(task.nextRunAt!); await f.service.tick();
+    readTaskGitHead.mockRejectedValueOnce(new Error("sample unavailable"));
+    f.setNow("2026-10-15T00:20:00Z"); await f.service.tick();
+    f.setNow("2026-10-15T00:30:00Z"); await f.service.tick();
+    expect(f.tasks.get(task.id)?.watchState?.failures).toBe(0);
+    expect(f.requests).toHaveLength(0);
+  });
+  it("rejects untrusted monitors and pauses a watch at its configured failure threshold", async () => {
+    const f = fixture({ channel: "feishu", chatId: "oc_fixture" });
+    f.config.automation = { failureThreshold: 2 };
+    for (const watch of [{ source: "feishu_topic" }, { source: "git_head", args: ["status"] }, { source: "git_head", maxIntervalMinutes: 5 }]) {
+      await expect(f.service.save({ ...f.draft, watch }, () => {})).rejects.toThrow();
+    }
+    const readTaskGitHead = vi.fn().mockRejectedValue(new Error("private details"));
+    Object.assign(f.runner, { readTaskGitHead });
+    f.draft.enabled = true; f.draft.watch = { source: "git_head" };
+    const { task } = await f.save();
+    f.setNow(task.nextRunAt!); await f.service.tick();
+    expect(f.tasks.latestAttempt(task.id)).toMatchObject({ status: "failed", probe: { status: "error" } });
+    expect(f.send).not.toHaveBeenCalled();
+    f.setNow("2026-10-15T00:20:00Z"); await f.service.tick();
+    expect(f.tasks.get(task.id)).toMatchObject({ enabled: false, nextRunAt: null, watchState: { failures: 2 } });
+    expect(f.send).toHaveBeenCalledTimes(1); expect(JSON.stringify(f.send.mock.calls)).not.toContain("private details");
+    expect(f.requests).toHaveLength(0);
+  });
+  it("defers excess tasks without losing the slot and settles a running task while disabled", async () => {
+    const f = fixture();
+    f.config.automation = { maxConcurrent: 1 };
+    let release!: () => void;
+    f.control.hold = new Promise<void>(resolve => { release = resolve; });
+    f.draft.enabled = true;
+    const { task: first } = await f.save(), { task: second } = await f.save();
+    f.setNow(first.nextRunAt!);
+    try {
+      await f.service.tick();
+      await vi.waitFor(() => expect(f.requests).toHaveLength(1));
+      expect(f.service.schedulerStatus()).toMatchObject({ active: 1, maxConcurrent: 1 });
+      expect(f.tasks.get(first.id)?.nextRunAt).toBe(first.nextRunAt);
+      await expect(f.service.runNow(first.id, first.version, "at_capacity")).rejects.toThrow("并发上限");
+      f.config.automation.enabled = false;
+      await expect(f.service.runNow(first.id, first.version, "disabled")).rejects.toThrow("已关闭");
+    } finally { release(); }
+    await f.finish(f.tasks.latestAttempt(second.id)!.id);
+    expect(f.tasks.activeCount()).toBe(0); expect(f.tasks.latestAttempt(first.id)).toBeUndefined();
+    f.config.automation.enabled = true;
+    await f.service.tick(); await f.finish(f.tasks.latestAttempt(first.id)!.id);
+    expect(f.requests).toHaveLength(2);
+  });
   it("schedules other tasks during a slow notification across multiple ticks", async () => {
     const f = fixture({ channel: "feishu", chatId: "oc_fixture" });
     f.draft.enabled = true;

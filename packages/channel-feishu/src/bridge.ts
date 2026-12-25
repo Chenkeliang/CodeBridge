@@ -23,6 +23,7 @@ import {
   type ManagedAlertSource,
   type ManagedAlertSourcePage,
   type FollowupRecipient,
+  type AgentTaskDefinition,
 } from "@codebridge/core";
 import {
   BOT_MENU_EVENT_KEYS,
@@ -42,6 +43,7 @@ import path from "node:path";
 import { CardKitWriter } from "./cardkit-writer.js";
 import { CoalescingCardWriter } from "./coalescing-card-writer.js";
 import { FeishuDeliveryReconciler } from "./delivery-reconciler.js";
+import { MissedMentions } from "./missed-mentions.js";
 import { durableMarkdownCard } from "./durable-markdown-card.js";
 import { registerFeishuExtraEvents } from "./feishu-extra-events.js";
 import { feishuHttpClient } from "./feishu-http.js";
@@ -269,8 +271,29 @@ export class FeishuBridge {
   private readonly activeAborts = new Set<AbortController>();
   /** 每 Session 一个持久事件订阅，单订阅路由 Turn/Run/Delivery */
   private readonly sessionWatchers = new Map<string, FeishuSessionWatcher>();
+  private readonly privateTurns = new Map<string, { actor: string; chat: string; preferences: NonNullable<AppConfig["interaction"]> }>();
+
+  privateGuidance(source: string, actor: string, chat: string): string {
+    const bound = this.privateTurns.get(source);
+    if (!bound || bound.actor !== actor || bound.chat !== chat || !this.options.isHostOwner?.(actor)) return "";
+    const { verbosity } = bound.preferences;
+    return [
+      verbosity === "concise" ? "回复偏好：先给结论，简明列出必要依据与下一步，保留风险和审批信息。" : "",
+      verbosity === "detailed" ? "回复偏好：展开说明依据、步骤、已验证与未验证事项。" : "",
+      this.canAsk(source, actor, chat) ? '需要澄清偏好时可执行 fcb ask "问题" "选项一" "选项二"（2–4个选项，2分钟有效）。只供选择方向，不能索取凭据或作为执行、审批、外发授权。超时或不可用改用文字追问。' : "",
+    ].filter(Boolean).join("\n");
+  }
+
+  canAsk(source: string, actor: string, chat: string): boolean {
+    const bound = this.privateTurns.get(source);
+    return !!this.config.interaction?.questions && this.isConnected && !this.options.isMaintenance?.()
+      && !!bound?.preferences.questions && bound.actor === actor && bound.chat === chat && !!this.options.isHostOwner?.(actor)
+      && checkAccess(this.config, chat, actor, true);
+  }
   private readonly instanceId = randomUUID();
   private readonly deliveryReconciler: FeishuDeliveryReconciler;
+  private readonly missedMentions = new MissedMentions();
+  get missedMentionIssues(): string[] { return this.missedMentions.issues(this.config); }
   private inboundWebSocketState: FeishuConnectionState = "unavailable";
   private disconnecting = false;
   private sessionIngress?: ChannelSessionIngress;
@@ -332,6 +355,7 @@ export class FeishuBridge {
   }
 
   updateConfig(config: AppConfig) {
+    if (!config.interaction?.checkMissed || config.feishu.appId !== this.config.feishu.appId) this.missedMentions.reset();
     this.config = config;
     this.orchestrator.updateConfig(config);
     this.applyPolicyToChannel();
@@ -378,6 +402,7 @@ export class FeishuBridge {
     });
 
     this.channel.on("message", (msg) => {
+      if (this.config.interaction?.checkMissed && msg.chatType === "group") this.missedMentions.receivedMessage(msg.chatId, msg.messageId);
       void this.dispatchInboundMessage(msg).catch((err) => {
         const message = err instanceof Error ? err.message : String(err);
         this.options.onLog?.(`处理入站消息失败: ${message}`);
@@ -408,6 +433,8 @@ export class FeishuBridge {
     });
 
     this.channel.on("reconnecting", () => {
+      if (this.channel !== approvalChannel || this.disconnecting) return;
+      this.missedMentions.reconnecting(this.config);
       this.inboundWebSocketState = "reconnecting";
       for (const watcher of this.sessionWatchers.values()) {
         void watcher.setInboundWebSocketState("reconnecting").catch(() => {});
@@ -416,11 +443,27 @@ export class FeishuBridge {
     });
 
     this.channel.on("reconnected", () => {
+      if (this.channel !== approvalChannel || this.disconnecting) return;
       this.inboundWebSocketState = "connected";
       for (const watcher of this.sessionWatchers.values()) {
         void watcher.setInboundWebSocketState("connected").catch(() => {});
       }
       void this.deliveryReconciler.trigger();
+      let known: Set<string> | undefined;
+      void this.missedMentions.reconnected({
+        channel: approvalChannel,
+        current: () => this.isConnected && this.channel === approvalChannel && !this.options.isMaintenance?.() ? this.config : undefined,
+        handled: async (chat, id) => {
+          known ??= new Set([
+            ...Object.keys(this.collaborationReplies.read()),
+            ...Object.entries(this.lastInboundMessageId.read()).map(([key, message]) => this.chatKey(key.split("|")[0], message)),
+          ]);
+          if (known.has(this.chatKey(chat, id))) return true;
+          if (!this.sessionIngress) throw new Error("delivery_history_unavailable");
+          const rows = await this.sessionIngress.listDeliveries("feishu", undefined, id);
+          return rows.some(row => row.channel === "feishu" && row.replyToMessageId === id && row.conversationId.startsWith(`${chat}|`));
+        },
+      });
       this.options.onLog?.("飞书 WebSocket 已重连");
     });
 
@@ -464,6 +507,8 @@ export class FeishuBridge {
   }
 
   async disconnect(): Promise<void> {
+    this.missedMentions.reset();
+    this.privateTurns.clear();
     this.disconnecting = true;
     this.deliveryReconciler.stop();
     this.inboundWebSocketState = "unavailable";
@@ -1343,7 +1388,15 @@ export class FeishuBridge {
           ...(!isAlert && !referenceOnly && msg.senderKind === "user" ? { senderId: msg.senderId } : {}) }
       : undefined;
     const binding = this.orchestrator.router.getBinding(msg.chatId, topicId);
-    const showThinking = temporary ? false : binding.showThinking ?? FEISHU_DEFAULT_SHOW_THINKING;
+    const personal = msg.chatType === "p2p" && !temporary && !referenceOnly && !isAlert &&
+      msg.senderKind === "user" && this.options.isHostOwner?.(msg.senderId);
+    const preferences = personal && this.config.interaction ? { ...this.config.interaction } : undefined;
+    const showThinking = temporary ? false : preferences?.thinking === "hide" ? false :
+      preferences?.thinking === "show" ? true : binding.showThinking ?? FEISHU_DEFAULT_SHOW_THINKING;
+    if (preferences && (preferences.questions || preferences.verbosity && preferences.verbosity !== "inherit")) {
+      if (this.privateTurns.size >= 256) this.privateTurns.delete(this.privateTurns.keys().next().value!);
+      this.privateTurns.set(msg.messageId, { actor: msg.senderId, chat: msg.chatId, preferences });
+    }
     const slot = this.orchestrator.router.buildSlot(msg.chatId, topicId);
     const receipt = await this.sessionIngress.submit({
       channel: "feishu",
@@ -1367,6 +1420,7 @@ export class FeishuBridge {
       chatId: msg.chatId,
       sourceMessageId: msg.messageId,
       showThinking,
+      ...(preferences ? { preferences } : {}),
       ...(replyContext ? { replyContext } : {}),
     };
     const watcher = this.ensureSessionWatcher(receipt.sessionId);
@@ -1782,7 +1836,7 @@ export class FeishuBridge {
   }
 
   /** Native identities from this app only; no organization-wide search or role inference. */
-  async sendCaseChoices(actor:string,heading:string,choices:{label:string;value:{kind:"case_choice";token:string}}[],view?:DecisionView){
+  async sendCaseChoices(actor:string,heading:string,choices:{label:string;value:{kind:"case_choice" | "question";token:string}}[],view?:DecisionView){
     if(!this.channel||!/^ou_\w+$/.test(actor)||!choices.length||choices.length>5)throw Error("Invalid case choice");
     const content = choiceCard(heading, choices, view);
     const res=await this.channel.rawClient.im.v1.message.create({params:{receive_id_type:"open_id"},data:{receive_id:actor,msg_type:"interactive",content,uuid:groupPostUuid(content)}});
@@ -2108,6 +2162,11 @@ export class FeishuBridge {
       return;
     }
     if (!delivery?.surfaceMessageId) return;
+    // Old migrations could strip replyContext. A post receipt proves the surface type only.
+    if (!delivery.surfaceCardId && !delivery.replyContext?.deliveryMode) {
+      const key = groupPostUuid(`result:${delivery.turnId}:${delivery.replyToMessageId}`);
+      if (this.groupPostReceipts.read()[key]?.messageId === delivery.surfaceMessageId) return;
+    }
     const cardId = delivery.surfaceCardId ?? await this.cardHost().resolveCardId!(delivery.surfaceMessageId);
     this.getCardKitWriter().clearNotice(cardId);
   }
@@ -2185,6 +2244,49 @@ export class FeishuBridge {
     const bots = this.mentionRegistry.list({ chatId, topicId }).filter(target => target.kind === "bot" && target.name);
     return [...people.map(person => ({ ...person, kind: "user" as const })),
       ...bots.map(bot => ({ id: bot.id, kind: "bot" as const, name: bot.name! }))];
+  }
+
+  /** A separate status surface; never mark the business notification as delivered here. */
+  async updateObservationCard(task: AgentTaskDefinition, current: () => boolean) {
+    const { followup, target } = task;
+    const channel = this.channel;
+    if (!channel || !target.chatId || target.channel !== "feishu" || !followup?.progressCard || !current()) return;
+    const chatId = target.chatId;
+    const source = followup.origin.sourceMessageId;
+    const key = groupPostUuid(`watch:${this.config.feishu.appId}:${chatId}:${task.id}:${source}`);
+    await this.withGroupPostWrite(key, async () => {
+      if (this.channel !== channel || !current()) return;
+      const receipt = this.groupPostReceipts.read()[key];
+      if (!receipt && (followup.status !== "waiting" || !task.enabled)) return;
+      const options = await this.outboundSendOptions(chatId, target.topicId, source);
+      if (!options?.replyTo || this.channel !== channel || !current()) return;
+      const status = followup.status === "waiting" ? (task.enabled ? "观察中" : "已暂停")
+        : followup.status === "blocked" ? "需要处理" : followup.status === "cancelled" ? "已停止" : "观察结束";
+      const stamp = (value?: string | null) => value
+        ? new Date(value).toLocaleString("zh-CN", { timeZone: task.timezone, hour12: false }) : "—";
+      // Only operational metadata; never place a prompt, checkpoint or private tool result in the group.
+      const content = JSON.stringify({
+        config: { wide_screen_mode: true, update_multi: true },
+        header: { template: status === "观察中" ? "blue" : status === "需要处理" ? "orange" : "grey",
+          title: { tag: "plain_text", content: "持续观察 · " + status } },
+        elements: [{ tag: "div", text: { tag: "plain_text", content: [
+          "上次检查  " + stamp(task.watchState?.lastCheckedAt ?? followup.lastObservedAt),
+          "下次计划  " + stamp(task.nextRunAt),
+          "截止时间  " + stamp(followup.deadlineAt) + " · " + task.timezone,
+        ].join("\n") } }],
+      });
+      if (receipt) {
+        const response = await channel.rawClient.request<{code:number}>({
+          method: "PATCH", url: "open-apis/im/v1/messages/" + encodeURIComponent(receipt.messageId),
+          data: { content }, timeout: 5000,
+        });
+        if (response.code !== 0) throw new Error("进度卡更新未确认");
+      } else {
+        const sent = await this.sendGroupPost(source, !!options.replyInThread, key, content, "interactive");
+        this.groupPostReceipts.update(all => ({ ...all, [key]: sent }));
+        this.clearGroupPostAttempt(key);
+      }
+    });
   }
 
   async sendFollowupNotification(chatId: string, topicId: string | undefined, text: string, context: { sourceMessageId: string; recipients: Pick<FollowupRecipient, "id" | "kind">[]; isCurrent: () => boolean }): Promise<{ messageId: string } | false> {
@@ -2277,7 +2379,7 @@ export class FeishuBridge {
   }
 
   /** A scheduled run can only inspect its pinned thread, never the full chat or member list. */
-  async readFollowupThread(args: string[], scope: { chatId: string; topicId: string; sourceMessageId: string; creatorId: string }, isCurrent: () => boolean) {
+  async readFollowupThread(args: string[], scope: { chatId: string; topicId: string; sourceMessageId: string; creatorId: string }, isCurrent: () => boolean, probe = false) {
     const channel = this.channel;
     if (!channel || !isCurrent()) throw new Error("跟进不可用");
     const { chatId, topicId, sourceMessageId } = scope;
@@ -2312,6 +2414,7 @@ export class FeishuBridge {
         original.chat_id !== chatId || ![original.message_id, original.root_id, original.thread_id].includes(topicId) ||
         !isCurrent() || this.channel !== channel) throw new Error("无法核实原话题");
     const thread = original.thread_id;
+    if (probe && !thread) throw new Error("变化监控需要独立话题，不能用群消息列表替代");
     const page = await api.list({ params: {
       container_id_type: thread ? "thread" : "chat", container_id: thread || chatId, page_size:size,
       sort_type: order==="asc" ? "ByCreateTimeAsc" : "ByCreateTimeDesc",
@@ -2320,6 +2423,7 @@ export class FeishuBridge {
     if (page.code !== 0 || !page.data || this.channel !== channel || !isCurrent()) throw new Error("原话题查询失败或已失效");
     const root = original.root_id || original.message_id;
     const messages = (page.data.items ?? []).filter(m => !m.deleted && m.chat_id === chatId && m.message_id &&
+      (!probe || (m.sender?.sender_type === "user" && m.sender.id !== channel.botIdentity?.openId)) &&
       (!m.thread_id || !thread || m.thread_id === thread) &&
       (m.message_id === root || m.root_id === root || (thread && m.thread_id === thread))).map(m => ({
       message_id:m.message_id, create_time:m.create_time, sender_type:m.sender?.sender_type,

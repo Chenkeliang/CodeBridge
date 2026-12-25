@@ -29,7 +29,8 @@ const statuses = ["investigating", "waiting", "resolved", "no_action", "blocked"
 const name = /^[a-zA-Z0-9][a-zA-Z0-9._+:/@\[\]-]{0,199}$/;
 const safeId = (id: string) => name.test(id) && !id.includes("://") &&
   !/^(?:env:|keychain:|sk-[\w-]{12,})/i.test(id) && !Object.hasOwn(Object.prototype, id);
-const sectionNames = ["runnerHost", "session", "alertMonitor", "feishu", "telegram", "backends", "workspaces"];
+const preferences = ["contextRetrieval", "automation", "interaction"] as const;
+const sectionNames = ["runnerHost", "session", "alertMonitor", "feishu", "telegram", "backends", "workspaces", ...preferences];
 
 function invalid(message: string): never {
   throw new HTTPException(400, { message });
@@ -53,6 +54,9 @@ function editable(config: AppConfig) {
   const rotate = config.orchestration?.session?.autoRotate;
   return {
     runnerHost: runtime.parse(config.runnerHost ?? {}),
+    contextRetrieval: { enabled: false, scope: "related", strategy: "smart", warningPercent: 80, autoCompact: false, ...config.contextRetrieval },
+    automation: { enabled: true, maxConcurrent: 0, reserveInteractive: 0, failureThreshold: 3, progressCard: false, ...config.automation },
+    interaction: { verbosity: "inherit", thinking: "inherit", tools: "inherit", footer: "standard", progress: "inherit", questions: false, checkMissed: false, ...config.interaction },
     session: {
       maxQueuedTurns: config.orchestration?.session?.maxQueuedTurns ?? 100,
       autoRotate: { enabled: rotate?.enabled ?? true, idleHours: rotate?.idleHours ?? 12 },
@@ -72,6 +76,12 @@ function editable(config: AppConfig) {
 function patch(current: AppConfig, input: unknown): AppConfig {
   const changes = fields(input, sectionNames);
   const next = structuredClone(current);
+  for (const key of preferences) {
+    if (!(key in changes)) continue;
+    const parsed = ConfigSchema.shape[key].unwrap().safeParse(changes[key]);
+    if (!parsed.success || !Object.keys(parsed.data).length) invalid("请检查上下文、自动化或消息偏好的字段及范围");
+    Object.assign(next, { [key]: { ...current[key], ...parsed.data } });
+  }
   if ("runnerHost" in changes) {
     if (!next.runnerHost && process.env.RUNNER_LISTEN) invalid("Runner 监听地址由环境管理，请先在主机配置监听地址");
     const parsed = runtime.partial().strict().safeParse(changes.runnerHost);
@@ -155,6 +165,8 @@ function patch(current: AppConfig, input: unknown): AppConfig {
     if (target) next.workspaces.default = target;
     else delete next.workspaces.default;
   }
+  if (("runnerHost" in changes || "automation" in changes) &&
+      (next.automation?.reserveInteractive ?? 0) >= (next.runnerHost?.maxConcurrentRuns ?? 4)) invalid("至少保留一个后台执行位置");
   const validated = ConfigSchema.safeParse(next);
   if (!validated.success) invalid("请检查配置范围和必填项");
   return validated.data;
@@ -179,7 +191,8 @@ export function registerSystemSettings(
     const shared = !isDeepStrictEqual(initial.backends, settings.backends) ||
       settings.workspaces.default !== initial.workspaces.default;
     if (shared || settings.session.maxQueuedTurns !== initial.session.maxQueuedTurns) restartRequired.push("bridge");
-    if (shared || !isDeepStrictEqual(initial.runnerHost, settings.runnerHost)) restartRequired.push("runner");
+    if (shared || !isDeepStrictEqual(initial.runnerHost, settings.runnerHost) ||
+        initial.automation.reserveInteractive !== settings.automation.reserveInteractive) restartRequired.push("runner");
     return {
       revision: revision(), settings, restartRequired,
       maintenance: {

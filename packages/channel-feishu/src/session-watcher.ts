@@ -1,4 +1,5 @@
 import type {
+  AppConfig,
   AgentEvent,
   ChannelReplyContext,
   ChannelDeliveryRow,
@@ -102,6 +103,7 @@ export class FeishuRunCard {
     readonly runId: string,
     showThinking: boolean,
     private readonly replyContext?: ChannelReplyContext,
+    private readonly preferences?: AppConfig["interaction"],
   ) {
     this.projector = createChannelStreamProjector({
       showThinking,
@@ -172,10 +174,19 @@ export class FeishuRunCard {
           );
 
           this.queueRender = (statusOnly: boolean): void => {
-            const status = renderFeishuRunStatus(this.runStatus);
+            let status = renderFeishuRunStatus(this.runStatus);
+            if (this.runStatus.state === "succeeded" && !this.runStatus.modelMismatch) {
+              if (this.preferences?.footer === "hidden") status = "";
+              if (this.preferences?.footer === "compact") status = "本轮回复已结束";
+            }
             const snapshot = this.projector.snapshot();
+            const quiet = this.preferences?.progress === "quiet" && this.runStatus.state === "running";
+            if (quiet && !this.runStatus.modelMismatch && !this.runStatus.verificationError &&
+                this.runStatus.transport.coreEventStream === "connected" && !this.runStatus.phase.includes("等待")) {
+              status = status.split("\n")[0]!;
+            }
             const agentText = this.runStatus.state === "running"
-              ? snapshot.liveText
+              ? quiet ? [snapshot.thinking, snapshot.result].filter(Boolean).join("\n\n") : snapshot.liveText
               : snapshot.finalText;
             const body = (agentText);
             this.writer?.enqueue({
@@ -183,7 +194,7 @@ export class FeishuRunCard {
               parts: {
                 answer: this.runStatus.state === "running" ? snapshot.result : agentText,
                 progress: (this.runStatus.state === "running"
-                    ? [snapshot.thinking, snapshot.progress].filter(Boolean).join("\n\n") : ""),
+                    ? [snapshot.thinking, quiet ? "" : snapshot.progress].filter(Boolean).join("\n\n") : ""),
                 status,
                 terminal: this.runStatus.state !== "running",
                 recipientId: this.replyContext?.senderId,
@@ -213,6 +224,11 @@ export class FeishuRunCard {
     await this.ready;
     if (this.abortController.signal.aborted) return;
     const recorded = recordFeishuRunActivity(this.runStatus, event);
+    if (this.preferences?.tools === "hide" &&
+        (event.type === "tool_start" || event.type === "tool_update" || event.type === "tool_end")) {
+      this.runStatus.phase = "处理中";
+      return;
+    }
     if (event.type === "permission_request") {
       void this.host
         .sendMarkdown(
@@ -285,6 +301,7 @@ export class FeishuRunCard {
 }
 
 export interface PendingTurn {
+  preferences?: AppConfig["interaction"];
   replyContext?: ChannelReplyContext;
   turnId: string;
   chatId: string;
@@ -722,6 +739,7 @@ export class FeishuSessionWatcher {
       runId,
       turn.showThinking,
       turn.replyContext,
+      turn.preferences,
     );
     this.cards.set(runId, card);
     const owner = `feishu:${this.instanceId}:${runId}`;

@@ -1,18 +1,35 @@
 export type TaskNotificationMode = "result" | "errors" | "progress";
 export interface AgentTaskTarget { channel: "local" | "feishu" | "telegram"; chatId?: string; topicId?: string }
 export interface TaskDependencies { cli?: string[]; mcp?: string[] }
+export interface TaskWatch {
+  source: "git_head" | "feishu_topic";
+  maxIntervalMinutes?: number;
+  skipInitial?: boolean;
+}
+export interface TaskProbe {
+  source: TaskWatch["source"];
+  status: "changed" | "unchanged" | "error";
+  checkedAt: string;
+  fingerprint?: string;
+}
+export interface TaskCoverageRange { from: string; through: string }
 export interface TaskCoverage {
   planned: number; observed: number; skipped: number; failed: number;
   coveredThrough?: string;
-  gaps: Array<{ from: string; through: string }>;
+  gaps: TaskCoverageRange[];
+  sources?: Array<{ source: string; observed: number; coveredThrough?: string; gaps: TaskCoverageRange[] }>;
+  probes?: { changed: number; unchanged: number; errors: number };
 }
 export interface FollowupRequest {
+  watch?: TaskWatch;
+  sources?: string[];
   dependencies?: TaskDependencies;
   condition?: string;
   name: string; prompt: string; skills?: string[]; intervalMinutes?: number; timeoutMinutes?: number;
   notifyNames?: string[]; allowedNotifyNames?: string[];
 }
 export interface FollowupObservation {
+  evidence?: Array<{ source: string; coveredFrom: string; coveredThrough: string }>;
   checkpoint?: string;
   coveredFrom?: string;
   coveredThrough?: string;
@@ -22,6 +39,8 @@ export interface FollowupObservation {
 }
 export interface FollowupRecipient { name: string; id: string; kind: "user" | "bot" }
 export interface AgentTaskFollowup {
+  progressCard?: true;
+  sources?: string[];
   deadlineResult?: "window_elapsed" | "timeout";
   condition?: string;
   checkpoint?: string;
@@ -37,6 +56,7 @@ export interface AgentTaskFollowup {
   lastObservationKey?: string;
 }
 export interface AgentTaskDraft {
+  watch?: TaskWatch;
   dependencies?: TaskDependencies;
   name: string;
   prompt: string;
@@ -60,6 +80,7 @@ export type AgentTaskSchedule =
   | { kind: "interval"; minutes: number; label: string }
   | { kind: "cron"; expression: string; label: string };
 export interface AgentTaskDefinition extends AgentTaskDraft {
+  watchState?: { fingerprint?: string; pendingFingerprint?: string; lastCheckedAt: string; intervalMinutes: number; failures: number };
   id: string; version: number; createdAt: string; updatedAt: string;
   parsedSchedule: AgentTaskSchedule;
   nextRunAt: string | null; activeAttemptId: string | null;
@@ -76,6 +97,7 @@ export interface TaskNotice {
   notifyNames?: string[];
 }
 export interface AgentTaskAttempt {
+  probe?: TaskProbe;
   id: string; taskId: string; trigger: "scheduled" | "manual" | "retry";
   scheduledAt: string; startedAt: string; finishedAt: string | null;
   status: AgentTaskAttemptStatus; reason: string | null; outcomeUncertain: boolean;

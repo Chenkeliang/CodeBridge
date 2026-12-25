@@ -43,7 +43,10 @@ async function main() {
     fail("fcb: 缺少 FCB_API/FCB_TOKEN/FCB_RUN_ID（仅在 CodeBridge 任务中可用）");
   }
   const [cmd, ...rest] = process.argv.slice(2);
-  if (cmd === "tasks") {
+  if (cmd === "ask") {
+    if (rest.length < 3 || rest.length > 5) fail("用法：fcb ask 问题 选项一 选项二 [选项三] [选项四]");
+    await post("/v1/agent-question", { runId, question: rest[0], choices: rest.slice(1) });
+  } else if (cmd === "tasks") {
     const { runTaskCommand } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve("@codebridge/core/task-cli")).href)});
     console.log(JSON.stringify(await runTaskCommand(rest, {api, token, runId}), null, 2));
   } else if (cmd === "deploy") {

@@ -17,8 +17,11 @@ export const TASK_COMMAND_HELP = `CodeBridge任务命令（配置检查版本，
   tasks output <文件路径>              仅登记当前正在执行的任务结果，不发送消息
 任务JSON必填：name、prompt、agentId、cwd、schedule、timezone；可选skills、dependencies、model、effort、permissionMode、target、notification、catchUp、enabled。
 任务和跟进可声明 dependencies，例如 {"cli":["git"],"mcp":["codebridge-internal"]}。预检不执行命令，不验证登录或握手。
+间隔任务可加 watch，例如 {"source":"git_head","maxIntervalMinutes":60,"skipInitial":true}。只读项目根目录 Git HEAD。首次默认分析，skipInitial 只留基线；后续无变化跳过 Agent，间隔可翻倍至指定上限，变化后恢复。手动运行直接分析。
+原群话题跟进仅支持 watch.source 为 feishu_topic，按原话题变化触发；还需轮询外部状态时请省略 watch。不可指定命令或参数。
 跟进JSON必填 name、prompt；可选 skills、condition、intervalMinutes（默认1）、timeoutMinutes（默认30，须大于间隔）。截止时只汇总，不再查询。
 观察JSON必填 status、summary，progress 需稳定 key；可附 checkpoint 和实际核验区间 coveredFrom、coveredThrough（成对的带时区 ISO 时间）。
+跟进另可声明 sources 名称数组，观察按 evidence 数组分别提供 source、coveredFrom、coveredThrough，不合并填报；只计入全部来源均实查的时段。
 例：schedule可填“每天09:00”“每30分钟”“30分钟后”或五段Cron。target默认仅本地，通知默认最终结果。
 retry创建新会话重新执行；resend只发送已保存结果。acknowledge只在人核对后标记无需补发，不代表平台已读。结果不明时须先核对，再显式提供--acknowledge-unknown及已核对的运行记录ID。`;
 

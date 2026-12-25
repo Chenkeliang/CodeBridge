@@ -657,6 +657,48 @@ export class SqliteEventStore {
     return row ? toSessionTurn(row) : undefined;
   }
 
+  getTurnDelivery(turnId: string): {
+    channel: string; sessionId: string; runId: string | null; conversationId: string; replyToMessageId: string;
+  } | undefined {
+    return this.database.prepare(`SELECT channel, session_id AS sessionId, run_id AS runId,
+      conversation_id AS conversationId, reply_to_message_id AS replyToMessageId
+      FROM channel_turn_delivery WHERE turn_id = ?`).get(turnId) as ReturnType<SqliteEventStore["getTurnDelivery"]>;
+  }
+
+  /** Only the original request and final answer, never tool output, drafts, thoughts or attachments. */
+  listContextTurns(sessionId: string, source: {
+    channel: string; actorId: string; conversationId: string | null; before?: number; limit: number;
+  }): Array<{ turnId: string; createdAt: string; messageId: string | null; text: string; answer: string | null }> {
+    const rows = this.database.prepare(`
+      SELECT t.turn_id AS turnId, t.created_at AS createdAt, d.reply_to_message_id AS messageId,
+        substr(json_extract(t.message_json, '$.text'), 1, 16385) AS text,
+        (SELECT substr(group_concat(content, ''), 1, 16385) FROM (
+          SELECT content FROM session_output_segments WHERE block_id = (
+            SELECT block_id FROM session_timeline_blocks WHERE turn_id = t.turn_id
+              AND run_id = r.id AND session_id = t.session_id AND kind = 'assistant' AND status = 'completed'
+            ORDER BY block_index DESC LIMIT 1
+          ) ORDER BY segment_index LIMIT 2
+        )) AS answer
+      FROM (
+        SELECT turn_id, session_id, created_at, dispatched_run_id, message_json, queue_position
+        FROM session_turns WHERE session_id = ? AND status = 'dispatched' AND queue_position < ?
+        ORDER BY queue_position DESC LIMIT ?
+      ) t
+      JOIN runs r ON r.id = t.dispatched_run_id AND r.session_id = t.session_id
+        AND r.turn_id = t.turn_id AND r.status = 'succeeded' AND r.execution_kind = 'agent'
+      LEFT JOIN channel_turn_delivery d ON d.turn_id = t.turn_id
+      WHERE json_extract(t.message_json, '$.actorRef.channel') = ?
+        AND json_extract(t.message_json, '$.actorRef.id') = ?
+        AND json_extract(t.message_json, '$.replyContext.temporary') IS NULL
+        AND json_extract(t.message_json, '$.replyContext.alert') IS NULL
+        AND ((? = 'web' AND d.turn_id IS NULL) OR
+          (d.channel = ? AND d.conversation_id = ? AND d.session_id = t.session_id AND d.run_id = r.id))
+      ORDER BY t.queue_position DESC`).all(sessionId, source.before ?? Number.MAX_SAFE_INTEGER,
+        Math.min(80, Math.max(1, Math.floor(source.limit))), source.channel, source.actorId,
+        source.channel, source.channel, source.conversationId);
+    return rows as ReturnType<SqliteEventStore["listContextTurns"]>;
+  }
+
   listQueuedTurns(
     sessionId: string,
     options: { afterPosition?: number; limit: number },
@@ -1204,6 +1246,7 @@ export class SqliteEventStore {
           `SELECT st.turn_id, st.dispatched_run_id
            FROM session_turns st
            WHERE st.session_id = ?
+             AND st.dispatched_run_id IS NOT NULL
              AND NOT EXISTS (
                SELECT 1
                FROM domain_events de
@@ -2391,7 +2434,7 @@ function upsertSessionTurnBinding(
 ): void {
   const existingTurn = database
     .prepare(
-      `SELECT turn_id, queue_position
+      `SELECT turn_id, session_id, dispatched_run_id
        FROM session_turns
        WHERE turn_id = ? OR dispatched_run_id = ? OR (
          session_id = ? AND queue_position = ?
@@ -2412,27 +2455,15 @@ function upsertSessionTurnBinding(
       input.queuePosition,
       input.turnId,
       input.dispatchedRunId,
-    ) as { turn_id?: unknown } | undefined;
-  if (existingTurn?.turn_id) {
-    database
-      .prepare(
-        `UPDATE session_turns
-         SET session_id = ?, status = 'dispatched',
-           message_json = ?, dispatched_run_id = ?, created_at = ?,
-           dispatched_at = ?, cancelled_at = NULL
-         WHERE turn_id = ?`,
-      )
-      .run(
-        input.sessionId,
-        JSON.stringify(input.message),
-        input.dispatchedRunId,
-        input.createdAt,
-        input.dispatchedAt,
-        String(existingTurn.turn_id),
-      );
-    return;
+    ) as { turn_id: string; session_id: string; dispatched_run_id: string | null } | undefined;
+  if (existingTurn && (existingTurn.turn_id === input.turnId || existingTurn.dispatched_run_id === input.dispatchedRunId)) {
+    // Legacy events cannot reconstruct the native actor, reply context or model options.
+    if (existingTurn.session_id === input.sessionId && existingTurn.turn_id === input.turnId &&
+        existingTurn.dispatched_run_id === input.dispatchedRunId) return;
+    throw new Error("Conflicting session turn binding during legacy backfill");
   }
 
+  // A queued or cancelled turn may already occupy the legacy ordinal.
   database
     .prepare(
       `INSERT INTO session_turns (
@@ -2443,7 +2474,7 @@ function upsertSessionTurnBinding(
     .run(
       input.turnId,
       input.sessionId,
-      input.queuePosition,
+      existingTurn ? nextLegacyQueuePosition(database, input.sessionId) : input.queuePosition,
       JSON.stringify(input.message),
       input.dispatchedRunId,
       input.createdAt,

@@ -29,6 +29,7 @@ As of 2026-10-15, the latest npm release is **`@graychennpm/codebridge@0.1.0`**,
 
 - **Released on npm:** initialization wizard, main-config secret references, opt-in Web, automatic session rotation, and a default queue limit of 100 turns per Session.
 - **In source, not yet on npm:** independent Feishu group requests, quoted replies continuing the original conversation and native mentions of the current requester; preserved idle group replies, Codex archive restoration, and later startup/delivery fixes.
+- [Workbench settings](docs/zh-CN/system-settings.md) include optional scoped history retrieval, Feishu reply preferences, and background capacity controls. [Agent tasks](docs/zh-CN/agent-tasks.md) can monitor local Git HEAD or a bound Feishu thread. Agent diagnostics do not run business commands.
 - Agent schedules check declared Skill, CLI and MCP dependencies. Bounded Feishu follow-ups retain checkpoints and show gaps in reported observation windows.
 - **Local candidate, not published or deployed:** two Workbench entries, Channels and Tasks, manage channel access, Agent schedules, existing local schedules, publisher destinations and Feishu alert rules, with run recovery, pending work and incident inspection. The supported scope and remaining work are described in the [channel automation roadmap](https://github.com/Chenkeliang/CodeBridge/blob/main/docs/zh-CN/channel-automation-roadmap.md) (Chinese).
 
