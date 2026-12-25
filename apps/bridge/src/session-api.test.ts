@@ -2893,3 +2893,39 @@ describe("session API", () => {
     workItems.close();
   });
 });
+
+it("restores a trashed session without deleting provider history",async()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"session-trash-"));tempDirs.push(root);
+  const catalog=new SessionCatalogStore(":memory:"),workItems=new SqliteEventStore(":memory:");
+  const session=catalog.createSession({agentId:"codex",cwd:"/example"});
+  const app=createSessionApp({catalog,workItems,agents,trashFile:path.join(root,"trash.json")},TOKEN);
+  const headers={authorization:"Bearer "+TOKEN,"content-type":"application/json"};
+  const patch=(data:object)=>app.request("/v1/sessions/"+session.id,{method:"PATCH",headers,body:JSON.stringify(data)});
+  const list=async()=>await (await app.request("/v1/sessions?include_archived=true",{headers})).json() as {sessions:{trashed?:boolean}[]};
+  try {
+    expect((await patch({archived:true,trashed:true})).status).toBe(200);
+    expect((await list()).sessions[0]?.trashed).toBe(true);
+    expect((await patch({archived:false})).status).toBe(200);
+    expect((await list()).sessions[0]?.trashed).not.toBe(true);
+    expect(catalog.getSession(session.id)?.archivedAt).toBeNull();
+  }finally{catalog.close();workItems.close()}
+});
+
+it("blocks permanent deletion for active, untrashed or stale sessions",async()=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),"session-guard-"));tempDirs.push(root);
+  const catalog=new SessionCatalogStore(":memory:"),workItems=new SqliteEventStore(":memory:");
+  const session=catalog.createSession({agentId:"codex",cwd:"/example"});
+  const app=createSessionApp({catalog,workItems,agents,trashFile:path.join(root,"trash.json")},TOKEN);
+  const headers={authorization:"Bearer "+TOKEN,"content-type":"application/json"};
+  const route="/v1/sessions/"+session.id;
+  const erase=(version:string)=>app.request(route,{method:"DELETE",headers:{...headers,"if-match":version}});
+  try{
+    expect((await erase(session.updatedAt)).status).toBe(409);
+    const response=await app.request(route,{method:"PATCH",headers,body:JSON.stringify({archived:true,trashed:true})});
+    const version=(await response.json() as {updated_at:string}).updated_at;
+    expect((await erase("wrong")).status).toBe(409);
+    vi.spyOn(workItems,"getSessionRuntime").mockReturnValueOnce({activeRunId:"run_test"} as never);
+    expect((await erase(version)).status).toBe(409);
+    expect((await erase(version)).status).toBe(204);
+  }finally{catalog.close();workItems.close();}
+});

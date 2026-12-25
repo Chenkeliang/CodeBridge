@@ -24,10 +24,10 @@ import {
   type PolicyEngine,
 } from "@codebridge/policy";
 
-import { GroupDirectory, allEntries, type GroupGrantRecord } from "./group-grants.js";
+import { GroupDirectory, allEntries, grantEntry, type GroupGrantRecord } from "./group-grants.js";
 import { hasPublishIntent, parseDeploymentCommand } from "./deployment.js";
 import { caseOptions, classifyOwner, hasAnchor, parseIntent, type GroupLine, type Intent } from "./case-router.js";
-import { scaffoldCase } from "./case-draft.js";
+import { scaffoldCase, testPackage } from "./case-draft.js";
 import { caseCredential, casePreview } from "./owner-plan.js";
 import type { CatalogItem } from "./catalog.js";
 type Binding = (ReturnType<typeof groupBindings> extends Map<string, infer B> ? B : never) & {
@@ -511,10 +511,38 @@ export class GroupPolicyRuntime {
   grantVersions() {
     return this.dir?.grants.list().map((g) => [g.chatId, g.grantVersion]);
   }
+  revokeTemporaryAccess(chat:string,user:unknown,expiresAt:unknown){
+    if(!this.dir||!this.policy(chat)||typeof user!=="string"||!/^ou_\w+$/.test(user)||
+      typeof expiresAt!=="number"||this.dir.grants.temporary(chat,user)?.expiresAt!==expiresAt)
+      throw Error("临时授权已变化，请刷新");
+    this.dir.grants.revokeTemporary(chat,user);
+    this.dir.catalog.audit("temporary_cancelled",chat,{actor:"local",user,appId:this.dir.grants.appId});
+  }
+  manageCapability(id:string, action:"test"|"disable",epoch:unknown){
+    const item=this.dir?.catalog.get(id);
+    if(!this.dir||!item||item.epoch!==epoch||this.dir.grants.appId!==this.ctx.config().feishu.appId)
+      throw Error("版本已变化或能力不可用，请刷新核对");
+    if(action==="test"){
+      try{return testPackage(item.dir);}
+      catch{throw Error("离线校验未通过，请在主机核对能力声明和测试用例");}
+    }
+    this.dir.catalog.disable(id);
+    for(const grant of this.dir.grants.list()){
+      if(allEntries(grant).some(entry=>entry.capabilityId===id)) this.invalidate(grant.chatId);
+    }
+    return {disabled:true};
+  }
+
   management() {
     return this.dir?.catalog
       .list()
-      .map((r) => ({ id: r.id, name: r.name, status: r.status, version: r.version, risk: r.risk }));
+      .map(r => {
+        const m = r.item?.manifest;
+        return { id:r.id, epoch:r.epoch,name:r.name, status:r.status, version:r.version, risk:r.risk, visibility:r.visibility,
+          ...(m ? { summary:m.summary, environments:m.environments, confirmation:m.defaultConfirmation,
+            privatePreview:m.requirePrivatePreview, phases:m.supportedPhases, aliases:m.aliases, adapter:m.adapter.kind,
+            parameters:Object.keys((m.inputSchema as { properties?:object }).properties ?? {}) } : {}) };
+      });
   }
   private entries(chat: string) {
     return this.dir?.grants.read(chat);
@@ -543,18 +571,31 @@ export class GroupPolicyRuntime {
     ];
     if (!policies.length) return [];
     const events = Object.values(this.proposals.read());
+    const catalogSnapshot=new Map<string,CatalogItem|undefined>();
     return policies.map((p) => {
+      const grant = this.entries(p.chatId);
       const effective = (id: string) => {
         try {
-          return [...this.available(p, id).keys()];
+          return [...(grant ? this.dir!.effective(grant,id,catalogSnapshot) : this.available(p,id)).keys()];
         } catch {
           return [];
         }
       };
+      const changes = this.dir?.catalog.history(p.chatId,50).flatMap(row=>{
+        if(!["web_grant","restrict","temporary_granted","temporary_cancelled"].includes(row.action)) return [];
+        const detail=row.detail as {actor?:string;action?:string;appId?:string;capability?:string};
+        if(detail.appId && detail.appId!==this.ctx.config().feishu.appId) return [];
+        return [{actor:detail.actor??"local",at:Number((row as {at?:unknown}).at),action:row.action==="web_grant"?"web_"+detail.action:row.action,state:"verified"}];
+      })??[];
       const users = new Set([...Object.keys(p.allow.users ?? {}), ...Object.keys(p.deny?.users ?? {})]);
       return {
         chat: p.chatId,
-        grantVersion: this.entries(p.chatId)?.grantVersion,
+        grantVersion: grant?.grantVersion,
+        temporary: this.dir?.grants.activeTemporary(p.chatId),
+        effectiveRules: grant && Object.fromEntries(["",...users].map(id=>[id,
+          Object.fromEntries([...this.dir!.effective(grant,id,catalogSnapshot)].map(([key,b])=>[key,{readOnly:b.readOnly,confirm:b.confirm}]))])),
+        denied: p.deny?.users,
+        direct: grant && Object.fromEntries(Object.entries(grant.userAllows).map(([id,rows])=>[id,rows.map(r=>r.capabilityId)])),
         environment: p.environment,
         writes: p.writeEnabled === true,
         defaults: effective(""),
@@ -569,7 +610,7 @@ export class GroupPolicyRuntime {
             action: x.escalation ? "escalation" : (x.binding?.id ?? "policy"),
             confirmedBy: x.confirmedBy,
             state: x.state === "pending" && x.expires <= Date.now() ? "expired" : x.state,
-          })),
+          } as {actor:string;at:number;action:string;state:string;confirmedBy?:string})).concat(changes).sort((a,b)=>b.at-a.at).slice(0,20),
       };
     });
   }
@@ -1369,11 +1410,113 @@ export class GroupPolicyRuntime {
         decision === "cancelled" ? "已取消，未授权。" : "原消息、群成员或权限已变化，未授权。" };
   }
 
+  // Workbench requests are drafts. Only a fresh, scoped owner click can commit them.
+  private readonly webReviews = new Map<string, {
+    owner: string; chat: string; dm: string; expires: number; yes: string; no: string;
+    approve: () => Promise<void>;
+  }>();
+
+  async requestAccessChange(chat: string, input: Record<string,unknown>) {
+    const directory = this.dir, owner = this.ctx.ownerId?.(), send = this.ctx.chooseCase;
+    if (!directory || !owner || !this.ctx.owner(owner) || !send || !this.ctx.chatName) throw Error("未连接所有者私聊确认服务");
+    const { action, environment, capability, users, scope } = input;
+    if (!["grant","deny","enable","inherit"].includes(String(action)) || typeof action !== "string" ||
+        typeof environment !== "string" || !environment || !/^oc_\w+$/.test(chat) ||
+        !Array.isArray(users) || users.length > 20 || users.some(u => typeof u !== "string" || !/^ou_\w+$/.test(u) || this.ctx.owner(u)) ||
+        new Set(users).size !== users.length || !(scope === "all" && !users.length || scope === "members" && users.length) ||
+        action === "enable" && scope !== "all" || action === "inherit" && scope !== "members") throw Error("请选择有效范围和最多 20 位不同成员");
+    const targets = [...users] as string[];
+    const plan = async () => {
+      const [name, people] = await Promise.all([this.ctx.chatName!(chat),this.ctx.members(chat)]);
+      const members = new Map(people.map(p=>[p.id,p.name.trim()]));
+      const config = this.ctx.config();
+      if (!name || !members.has(owner) || !this.permittedChat(chat) || config.feishu.appId !== directory.grants.appId ||
+          !this.ctx.owner(owner) || this.ctx.ownerId?.() !== owner || targets.some(id=>!members.has(id) || this.ctx.owner(id)) ||
+          config.access?.feishuGrants?.some(g=>g.chatId===chat)) throw Error("群、成员或所有者身份无法核实");
+      const previous = directory.grants.read(chat);
+      if (previous ? previous.environment !== environment : action !== "grant" || config.access?.groupPolicies?.some(p=>p.chatId===chat))
+        throw Error("该群需先核对环境或迁移旧策略");
+      const next = previous ?? directory.blank(chat,environment);
+      const before=hash(next);
+      const label = (s:string)=>s.replace(/[\r\n\u202a-\u202e\u2066-\u2069]/g," ").slice(0,80);
+      const who = scope==="all" ? "全群默认（含未来成员）" : targets.map(id=>label(members.get(id)!)+" · "+id.slice(-8)).join("、");
+      let change = "";
+      if (action === "enable") {
+        if (next.writeEnabled) throw Error("本群已开启写入");
+        const writes = allEntries(next).filter(e=>!e.readOnly).map(e=>directory.find(next,e)?.manifest.displayName);
+        if (!writes.length || writes.some(x=>!x)) throw Error("缺少有效写入授权，请先添加或重新审核");
+        next.writeEnabled = true;
+        change = "开启群写入，恢复所有有效写权限：" + [...new Set(writes)].join("、");
+      } else if (action === "inherit") {
+        for (const id of targets) { delete next.userDenies[id]; delete next.userAllows[id]; }
+        const defaults = [...directory.effective(next,"")].map(([id,binding]) =>
+          (directory.catalog.get(id)?.manifest.displayName ?? id) + (binding.readOnly ? "（只读）" : "（受控写入）"));
+        change = "清除个人授权和拒绝，恢复群默认权限："+(defaults.join("、")||"无默认能力");
+      } else {
+        const item = typeof capability === "string" && directory.catalog.get(capability);
+        if (!item || item.manifest.visibility!=="group" || !item.manifest.environments.includes(environment)) throw Error("该能力在当前环境不可用");
+        const m = item.manifest;
+        const entry = action==="grant" ? grantEntry(item) : undefined;
+        if(entry && !entry.readOnly && [ ...next.defaultCapabilities, ...targets.flatMap(id=>next.userAllows[id]??[]) ]
+          .some(e=>e.capabilityId===m.id && !e.readOnly && e.confirm!==entry.confirm))
+          throw Error("原审批方式不同，请先在飞书核对审批人和授权范围");
+        change = (entry ? "开通" : "撤销") + " " + m.displayName + " · " + m.version +
+          (entry && !entry.readOnly ? "（受控写入，" + (entry.confirm==="requester"?"发起人":"所有者")+"确认）" : "");
+        const replace = (entries:typeof next.defaultCapabilities) => [
+          ...entries.filter(e=>e.capabilityId!==m.id), ...(entry?[entry]:[])];
+        if (scope==="all") next.defaultCapabilities=replace(next.defaultCapabilities);
+        else for (const id of targets) {
+          const denied = next.userDenies[id] ?? [];
+          if (entry && denied.includes("*")) throw Error("成员已被全量撤权，请先确认恢复默认权限");
+          next.userAllows[id]=replace(next.userAllows[id]??[]);
+          next.userDenies[id]=entry ? denied.filter(x=>x!==m.id) : [...new Set([...denied,m.id])];
+        }
+      }
+      if(hash(next)===before) throw Error("权限没有变化");
+      const text = [label(name)+" · "+chat, "环境："+environment,who,change,
+        "群写入："+(next.writeEnabled?"开启":"关闭")+"，个人拒绝优先。", "仅更改权限，不会执行业务操作。"].join("\n");
+      return { next,text,stamp:hash([directory.version(next),text,[...members.keys()].sort()]) };
+    };
+    const preview = await plan();
+    const now = Date.now();
+    for (const [key,row] of this.webReviews) if (row.expires<=now) this.webReviews.delete(key);
+    if (this.webReviews.size>=30) throw Error("待确认请求过多，请稍后重试");
+    const yes=randomBytes(24).toString("hex"), no=randomBytes(24).toString("hex"), expires=now+300000;
+    const card=await send(owner,preview.text,[
+      {label:"确认变更",value:{kind:"case_choice",token:yes}},
+      {label:"取消",value:{kind:"case_choice",token:no}}
+    ],{kind:"permission",deadline:expires,hint:"仅限所有者本人确认"});
+    this.webReviews.set(card.messageId,{owner,chat,dm:card.chatId,expires,yes:hash(yes),no:hash(no),approve:async()=>{
+      const live=await plan();
+      if(live.stamp!==preview.stamp || Date.now()>=expires) throw Error("stale");
+      directory.grants.save(live.next,owner);
+      this.invalidate(chat);
+      directory.catalog.audit("web_grant",chat,{appId:directory.grants.appId,actor:owner,action,capability:typeof capability==="string"?capability:undefined,scope,targets,version:live.next.grantVersion+1});
+    }});
+    return { pending:true, expires };
+  }
+
+  private async confirmWebReview(event:CardClick, token:unknown):Promise<Outcome|undefined> {
+    const row=this.webReviews.get(event.messageId);
+    if(!row || row.owner!==event.actor || row.dm!==event.chatId || typeof token!=="string" ||
+      !this.ctx.owner(event.actor) || ![row.yes,row.no].includes(hash(token))) return;
+    this.webReviews.delete(event.messageId);
+    let text="已取消，权限未变更。";
+    if(Date.now()>=row.expires) text="已过期，请重新发起。";
+    else if(hash(token)===row.yes) {
+      try { await row.approve(); text="已更新本群授权。"; }
+      catch { text="未能确认权限变更，请刷新工作台核对最新权限。"; }
+    }
+    return {private:true,privateOnly:true,ids:[event.messageId],proposalId:hash(token).slice(0,24),
+      source:event.messageId,thread:false,text};
+  }
+
   async handleCardAction(event: CardClick) {
     if (this.dir && this.ctx.config().feishu.appId !== this.dir.grants.appId) return;
     this.reconcilePending();
     const value = event.value;
     if (isRecord(value) && value.kind === "case_choice") {
+      if (this.webReviews.has(event.messageId)) return this.confirmWebReview(event, value.token);
       const temporary = Object.entries(this.proposals.read()).find(([, row]) =>
         row.temporary?.card?.messageId === event.messageId && !!event.messageId);
       if (temporary && typeof value.token === "string")

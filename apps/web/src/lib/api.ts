@@ -322,7 +322,7 @@ export const api = {
     request<AgentSession>("/v1/sessions", { method: "POST", body: JSON.stringify({ agent_id: agentId }) }),
   updateSession: (id: string, update: Record<string, unknown>) =>
     request<AgentSession>(`/v1/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(update) }),
-  deleteSession: (id: string) => request<void>(`/v1/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  deleteSession: (id: string, version: string) => request<void>(`/v1/sessions/${encodeURIComponent(id)}`, { method: "DELETE", headers:{"If-Match":version} }),
   configOptions: async (id: string) =>
     (await request<{ options?: ConfigOption[] }>(`/v1/sessions/${encodeURIComponent(id)}/config-options`)).options ?? [],
   providers: async () =>

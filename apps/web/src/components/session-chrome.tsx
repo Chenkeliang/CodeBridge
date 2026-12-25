@@ -1,3 +1,4 @@
+import { useDecision } from "./decision-dialog";
 import { BrandAgentIcon } from "@/components/brand-agent-icon";
 import { WorkspaceIcon } from "./workspace-icon";
 import { PixelMark } from "@/components/pixel-mark";
@@ -76,9 +77,9 @@ export function AgentRail({ pending, area, theme, onArea, onTheme, onSearch }: {
     return () => {observer?.disconnect();window.removeEventListener("resize",position)};
   }, [area,pending]);
   const short:Record<PanelArea,string> = {
-    overview:"总览",agents:"会话",tasks:"任务",inbox:"待办",settings:"Agent",channels:"渠道",skills:"Skills",system:"配置",
+    overview:"总览",agents:"会话",tasks:"任务",inbox:"待办",collaboration:"协作",settings:"Agent",channels:"渠道",skills:"Skills",system:"配置",
   };
-  const secondary: PanelArea[] = ["settings","channels","skills","system"];
+  const secondary: PanelArea[] = ["collaboration","settings","channels","skills","system"];
   function link(id:PanelArea) {
     return <button type="button" key={id} className="cb-nav" title={areaLabels[id]}
       aria-label={areaLabels[id]} data-short={short[id]} aria-current={area===id?"page":undefined}
@@ -142,24 +143,26 @@ function SessionRow({ session, selected, onSession, onUpdateSession, onDeleteSes
   return <div className="cb-session-row group relative" ref={menuRef}>
     <button aria-current={selected ? "page" : undefined} className={cn("grid w-full gap-1 rounded-md border border-transparent px-3 py-2.5 pr-10 text-left transition-colors hover:opacity-80", "text-ink", selected && cn("bg-surface", "border-line", "shadow-card"))} onClick={() => { closeMenu(); onSession(session); }} title={title} type="button">
       <span className="truncate text-xs font-medium">{title}</span>
+      {session.source_label&&<span className="truncate text-xs text-muted">{session.source_label}{session.cwd&&" · "+session.cwd.split("/").filter(Boolean).at(-1)}</span>}
       <span className={cn("flex items-center gap-1.5 text-xs", "text-muted")}>{session.pinned_at && <Pin className={cn("size-3", "text-warning")} />}{session.status !== "idle" && <><span>{statusLabel[session.status] ?? session.status}</span><span>·</span></>}<time className="font-mono">{relativeTime(session.updated_at)}</time></span>
     </button>
     <Button aria-label={`管理 ${title}`} className={cn("absolute right-1.5 top-2.5 size-8 px-0", "text-muted", menuOpen ? cn("bg-surface-soft", "text-ink") : "")} onClick={(event) => { event.stopPropagation(); setMenuOpen((current) => !current); setMenuView("actions"); }} size="icon" variant="ghost"><MoreHorizontal className="size-3.5" /></Button>
     {menuOpen && <div className={cn("cb-menu absolute right-1.5 top-10 z-40 w-48 rounded-lg border p-1", "bg-surface", "border-line-strong", "shadow-panel")} onClick={(event) => event.stopPropagation()}>
       {menuView === "rename" ? <div className="space-y-2 p-2"><label className={cn("text-xs", "text-muted")} htmlFor={`session-name-${session.session_id}`}>Session 名称</label><input autoFocus className={cn("h-8 w-full rounded-md border bg-transparent px-2 text-xs outline-none", "text-ink", "border-line-strong", "focus:border-muted focus-visible:ring-line-strong")} id={`session-name-${session.session_id}`} onChange={(event) => setRenameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && renameDraft.trim()) { void onUpdateSession(session, { title: renameDraft.trim() }); closeMenu(); } if (event.key === "Escape") closeMenu(); }} value={renameDraft} /><div className="flex justify-end gap-1"><MenuButton onClick={closeMenu}>取消</MenuButton><MenuButton disabled={!renameDraft.trim()} onClick={() => { void onUpdateSession(session, { title: renameDraft.trim() }); closeMenu(); }}>保存</MenuButton></div></div>
-        : menuView === "delete" ? <div className="space-y-3 p-2"><p className={cn("text-xs leading-5", "text-muted")}>删除后无法恢复这个 Session。</p><div className="flex justify-end gap-1"><MenuButton onClick={() => setMenuView("actions")}>取消</MenuButton><MenuButton danger onClick={() => { void onDeleteSession(session); closeMenu(); }}>删除</MenuButton></div></div>
-          : <><MenuButton onClick={() => { void onUpdateSession(session, { pinned: !session.pinned_at }); closeMenu(); }}><Pin className="size-3.5" />{session.pinned_at ? "取消 PIN" : "PIN Session"}</MenuButton><MenuButton onClick={() => { setRenameDraft(title); setMenuView("rename"); }}><Pencil className="size-3.5" />重命名</MenuButton><MenuButton onClick={() => { void onUpdateSession(session, { archived: !session.archived_at }); closeMenu(); }}><Archive className="size-3.5" />{session.archived_at ? "恢复 Session" : "归档"}</MenuButton><MenuButton danger onClick={() => setMenuView("delete")}><Trash2 className="size-3.5" />删除</MenuButton></>}
+        : menuView === "delete" ? <div className="space-y-3 p-2"><p className={cn("text-xs leading-5", "text-muted")}>{session.trashed?"永久删除可能同时清除本机 Agent 记录，无法恢复。":"将移到回收站，可以恢复。"}</p><div className="flex justify-end gap-1"><MenuButton onClick={() => setMenuView("actions")}>取消</MenuButton><MenuButton danger onClick={() => { void onDeleteSession(session); closeMenu(); }}>{session.trashed?"永久删除":"删除"}</MenuButton></div></div>
+          : <><MenuButton onClick={() => { void onUpdateSession(session, { pinned: !session.pinned_at }); closeMenu(); }}><Pin className="size-3.5" />{session.pinned_at ? "取消 PIN" : "PIN Session"}</MenuButton><MenuButton onClick={() => { setRenameDraft(title); setMenuView("rename"); }}><Pencil className="size-3.5" />重命名</MenuButton><MenuButton onClick={() => { void onUpdateSession(session, { archived: !session.archived_at }); closeMenu(); }}><Archive className="size-3.5" />{session.archived_at ? "恢复会话" : "归档"}</MenuButton><MenuButton danger onClick={() => setMenuView("delete")}><Trash2 className="size-3.5" />{session.trashed?"永久删除":"删除"}</MenuButton></>}
     </div>}
   </div>;
 }
 
-export function SessionPanel({ agent, agents, onAgent, activeSessionCount, area, archivedSessionCount, loading, query, sessions, selectedSessionId, showArchived, onClose, onCreate, onQuery, onRefresh, onSession, onUpdateSession, onDeleteSession, onToggleArchived }: {
+export function SessionPanel({ trashCount=0, agent, agents, onAgent, activeSessionCount, area, archivedSessionCount, loading, query, sessions, selectedSessionId, showArchived, onClose, onCreate, onQuery, onRefresh, onSession, onUpdateSession, onDeleteSession, onToggleArchived }: {
   agent: AgentProfile | null;
   agents?: AgentProfile[];
   onAgent?: (id:string)=>void;
   activeSessionCount: number;
   area: PanelArea;
   archivedSessionCount: number;
+  trashCount?:number;
 
   loading: boolean;
 
@@ -179,6 +182,21 @@ export function SessionPanel({ agent, agents, onAgent, activeSessionCount, area,
   onToggleArchived: () => void;
 }) {
   const drawer = useRef<HTMLDialogElement>(null);
+  const [ask,decision]=useDecision();
+  const [batch,setBatch]=useState(false), [busy,setBusy]=useState(false);
+  const [trash,setTrash]=useState(false), [ids,setIds]=useState<string[]>([]);
+  if(!showArchived&&trash)setTrash(false);
+  const rows=sessions.filter(s=>!showArchived||!!s.trashed===trash);
+  const chosen=rows.filter(s=>ids.includes(s.session_id));
+  async function organize(action:"archive"|"restore"|"trash"|"unpin"){
+    const label={archive:"归档",restore:"恢复",trash:"移到回收站",unpin:"取消置顶"}[action];
+    if(!chosen.length||busy||await ask({title:label+" "+chosen.length+" 个会话？",detail:chosen.map(s=>s.title||"未命名会话").join("、")+"。保留原始聊天记录，不会执行会话中的指令。",confirmLabel:label,danger:action==="trash"})===null)return;
+    setBusy(true);
+    try{
+      for(const s of chosen) await onUpdateSession(s,action==="unpin"?{pinned:false}:action==="trash"?{archived:true,trashed:true}:{archived:action==="archive"});
+      setIds([]);
+    }finally{setBusy(false);}
+  }
   useEffect(() => {
     const dialog = drawer.current;
     dialog?.showModal?.();
@@ -188,11 +206,11 @@ export function SessionPanel({ agent, agents, onAgent, activeSessionCount, area,
   const content = <section id="workbench-session-panel" className={cn("flex h-full min-h-0 min-w-0 flex-col border-r", "bg-sidebar", "border-line")}>
     <header className="flex items-start justify-between gap-3 px-5 pb-4 pt-6">
       <div className="min-w-0">
-        <h1 className="truncate font-brand text-lg tracking-tight text-ink">切换会话</h1>
+        <h1 className="truncate font-brand text-lg tracking-tight text-ink">切换会话</h1>{decision}
         <p className="mt-1 truncate text-xs text-muted">
           {agent?.display_name ?? "选择 Agent"}
           {agent && agent.status !== "healthy" && ` · ${statusLabel[agent.status] ?? agent.status}`}
-          {agent && ` · ${showArchived ? archivedSessionCount : activeSessionCount} 个${showArchived ? "已归档" : ""}会话`}
+          {agent && ` · ${showArchived ? trash?trashCount:archivedSessionCount : activeSessionCount} 个${showArchived ? trash?"已删除":"已归档" : ""}会话`}
         </p>
       </div>
       <div className="flex gap-1">
@@ -211,13 +229,23 @@ export function SessionPanel({ agent, agents, onAgent, activeSessionCount, area,
         </button>)}
       </div>}
     {<>
-      <div className="px-4 pb-3"><label className={cn("flex h-[34px] items-center gap-2 rounded-md border px-2.5", "bg-surface", "border-line")}><Search className={cn("size-3.5", "text-muted")} /><input aria-label="搜索 Session" className={cn("min-w-0 flex-1 bg-transparent text-xs outline-none", "text-ink", "placeholder:text-faint")} onChange={(event) => onQuery(event.target.value)} placeholder="搜索会话" value={query} /></label></div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-4">
-        <div className={cn("px-2.5 py-2 font-brand text-xs font-normal uppercase tracking-[0.1em]", "text-faint")}><span>{showArchived ? "已归档" : "会话"}</span><span className="float-right font-mono">{showArchived ? archivedSessionCount : activeSessionCount}</span></div>
-        {sessions.map((session) => <SessionRow key={session.session_id} onDeleteSession={onDeleteSession} onSession={onSession} onUpdateSession={onUpdateSession} selected={selectedSessionId === session.session_id} session={session} />)}
-        {!loading && !sessions.length && <div className={cn("px-3 py-8 text-center text-xs", "text-muted")}>{query ? "没有匹配的会话" : showArchived ? "暂无已归档会话" : "当前 Agent 暂无会话"}</div>}
+      <div className="px-4 pb-3"><label className={cn("flex h-[34px] items-center gap-2 rounded-md border px-2.5", "bg-surface", "border-line")}><Search className={cn("size-3.5", "text-muted")} /><input aria-label="搜索 Session" className={cn("min-w-0 flex-1 bg-transparent text-xs outline-none", "text-ink", "placeholder:text-faint")} onChange={(event) => onQuery(event.target.value)} placeholder="搜索会话、项目、群名或任务" value={query} /></label></div>
+      <div className="flex flex-wrap items-center gap-1 px-4 pb-2">
+        <Button variant="outline" size="sm" disabled={busy} onClick={()=>{setBatch(!batch);setIds([])}}>{batch?"完成管理":"批量管理"}</Button>
+        <Button variant="ghost" size="sm" disabled={busy} onClick={()=>{setIds([]);setTrash(true);if(!showArchived)onToggleArchived()}}>回收站</Button>
+        {batch&&<><Button variant="ghost" size="sm" onClick={()=>setIds(chosen.length?[]:rows.slice(0,100).map(s=>s.session_id))}>{chosen.length?"取消选择":"全选（最多 100）"}</Button>
+        <Button variant="ghost" size="sm" disabled={!chosen.length||busy} onClick={()=>void organize(showArchived?"restore":"archive")}>{showArchived?"恢复":"归档"}</Button>
+        {!showArchived&&<Button variant="ghost" size="sm" disabled={!chosen.length||busy} onClick={()=>void organize("unpin")}>取消置顶</Button>}
+        {(!showArchived||!trash)&&<Button variant="ghost" size="sm" disabled={!chosen.length||busy} onClick={()=>void organize("trash")}>删除</Button>}</>}
       </div>
-      <footer className={cn("border-t px-3 py-2", "border-line")}><button className={cn("flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-opacity hover:opacity-80", "text-muted")} onClick={onToggleArchived} type="button"><Archive className="size-3.5" /><span className="flex-1">{showArchived ? "返回会话" : "已归档"}</span><span className="font-mono text-xs">{showArchived ? activeSessionCount : archivedSessionCount}</span></button></footer>
+      <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-4">
+        <div className={cn("px-2.5 py-2 font-brand text-xs font-normal uppercase tracking-[0.1em]", "text-faint")}><span>{showArchived ? trash?"回收站":"已归档" : "会话"}</span><span className="float-right font-mono">{rows.length}</span></div>
+        {rows.map(session=><div key={session.session_id} className="flex items-center gap-1">
+        {batch&&<input aria-label={"选择 "+session.title} type="checkbox" disabled={busy} checked={ids.includes(session.session_id)} onChange={e=>setIds(e.target.checked?[...ids,session.session_id]:ids.filter(x=>x!==session.session_id))}/>}
+        <div className="min-w-0 flex-1"><SessionRow key={session.session_id} onDeleteSession={onDeleteSession} onSession={onSession} onUpdateSession={onUpdateSession} selected={selectedSessionId === session.session_id} session={session} /></div></div>)}
+        {!loading && !rows.length && <div className={cn("px-3 py-8 text-center text-xs", "text-muted")}>{query ? "没有匹配的会话" : showArchived ? trash?"回收站为空":"暂无已归档会话" : "当前 Agent 暂无会话"}</div>}
+      </div>
+      <footer className={cn("border-t px-3 py-2", "border-line")}><button className={cn("flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-opacity hover:opacity-80", "text-muted")} onClick={()=>{setTrash(false);setIds([]);if(!showArchived||!trash)onToggleArchived()}} type="button"><Archive className="size-3.5" /><span className="flex-1">{showArchived && !trash ? "返回会话" : "已归档"}</span><span className="font-mono text-xs">{showArchived && !trash ? activeSessionCount : archivedSessionCount}</span></button></footer>
     </>}
   </section>;
   return <dialog aria-label="会话列表" className="cb-session-modal" onCancel={onClose}
@@ -279,12 +307,13 @@ export function SessionHeader({ agent, session, onNew, runState, menuOpen, menuV
     </Button>}
     {session && <div className="relative flex shrink-0 items-center gap-2" ref={menuRef}>
       {runState !== "idle" && <span className={cn("hidden items-center gap-1.5 text-xs sm:flex", "text-muted")}><span className={cn("size-1.5 rounded-full", runState === "running" ? "bg-success" : "bg-warning")} />{runState === "running" ? "运行中" : "已暂停"}</span>}
+      <Button size="sm" variant="ghost" className="hidden md:flex" onClick={onMenu} title="重命名、归档或删除">管理会话</Button>
       <Button aria-label="Session 操作" className={cn("size-8 px-0", "text-muted")} onClick={onMenu} size="icon" variant="ghost"><MoreHorizontal className="size-4" /></Button>
-      {menuOpen && <div className={cn("cb-menu absolute right-0 top-11 z-30 w-56 rounded-lg border p-1", "bg-surface", "border-line-strong", "shadow-panel")}>{menuView === "rename" ? <div className="space-y-2 p-2"><label className={cn("text-xs", "text-muted")} htmlFor="session-name">Session 名称</label><input autoFocus className={cn("h-9 w-full rounded-md border bg-transparent px-2.5 text-sm outline-none", "text-ink", "border-line-strong", "focus:border-muted focus-visible:ring-line-strong")} id="session-name" onChange={(event) => onRenameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && renameDraft.trim()) onUpdate({ title: renameDraft.trim() }); if (event.key === "Escape") onMenuView("actions"); }} value={renameDraft} /><div className="flex justify-end gap-1"><MenuButton onClick={() => onMenuView("actions")}>取消</MenuButton><MenuButton disabled={!renameDraft.trim()} onClick={() => onUpdate({ title: renameDraft.trim() })}>保存</MenuButton></div></div> : menuView === "delete" ? <div className="space-y-3 p-2"><p className={cn("text-xs leading-5", "text-muted")}>删除后无法从 CodeBridge 恢复这个 Session。</p><div className="flex justify-end gap-1"><MenuButton onClick={() => onMenuView("actions")}>取消</MenuButton><MenuButton danger onClick={onDelete}>删除</MenuButton></div></div> : <>
+      {menuOpen && <div className={cn("cb-menu absolute right-0 top-11 z-30 w-56 rounded-lg border p-1", "bg-surface", "border-line-strong", "shadow-panel")}>{menuView === "rename" ? <div className="space-y-2 p-2"><label className={cn("text-xs", "text-muted")} htmlFor="session-name">Session 名称</label><input autoFocus className={cn("h-9 w-full rounded-md border bg-transparent px-2.5 text-sm outline-none", "text-ink", "border-line-strong", "focus:border-muted focus-visible:ring-line-strong")} id="session-name" onChange={(event) => onRenameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && renameDraft.trim()) onUpdate({ title: renameDraft.trim() }); if (event.key === "Escape") onMenuView("actions"); }} value={renameDraft} /><div className="flex justify-end gap-1"><MenuButton onClick={() => onMenuView("actions")}>取消</MenuButton><MenuButton disabled={!renameDraft.trim()} onClick={() => onUpdate({ title: renameDraft.trim() })}>保存</MenuButton></div></div> : menuView === "delete" ? <div className="space-y-3 p-2"><p className={cn("text-xs leading-5", "text-muted")}>{session.trashed?"永久删除可能同时清除本机 Agent 记录，无法恢复。":"将移到回收站，可以恢复。"}</p><div className="flex justify-end gap-1"><MenuButton onClick={() => onMenuView("actions")}>取消</MenuButton><MenuButton danger onClick={onDelete}>{session.trashed?"永久删除":"删除"}</MenuButton></div></div> : <>
         <MenuButton onClick={() => onUpdate({ pinned: !session.pinned_at })}><Pin className="size-3.5" />{session.pinned_at ? "取消 PIN" : "PIN Session"}</MenuButton>
         <MenuButton onClick={() => { onRenameDraft(session.title || ""); onMenuView("rename"); }}><Pencil className="size-3.5" />重命名</MenuButton>
-        <MenuButton onClick={() => onUpdate({ archived: !session.archived_at })}><Archive className="size-3.5" />{session.archived_at ? "恢复 Session" : "归档"}</MenuButton>
-        <MenuButton danger onClick={() => onMenuView("delete")}><Trash2 className="size-3.5" />删除</MenuButton>
+        <MenuButton onClick={() => onUpdate({ archived: !session.archived_at })}><Archive className="size-3.5" />{session.archived_at ? "恢复会话" : "归档"}</MenuButton>
+        <MenuButton danger onClick={() => onMenuView("delete")}><Trash2 className="size-3.5" />{session.trashed?"永久删除":"删除"}</MenuButton>
       </>}</div>}
     </div>}
   </header>;

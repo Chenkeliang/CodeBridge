@@ -65,11 +65,11 @@ export class AgentTaskStore {
     catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   get(id: string): AgentTaskDefinition | undefined {
-    const row = this.db.prepare("SELECT data FROM agent_tasks WHERE id=?").get(id) as { data: string } | undefined;
+    const row = this.db.prepare("SELECT data FROM agent_tasks WHERE id=? AND version>0").get(id) as { data: string } | undefined;
     return row ? decodeTask(row.data) : undefined;
   }
   list(): AgentTaskDefinition[] {
-    return (this.db.prepare("SELECT data FROM agent_tasks ORDER BY rowid DESC").all() as Array<{ data: string }>).map((row) => decodeTask(row.data));
+    return (this.db.prepare("SELECT data FROM agent_tasks WHERE version>0 ORDER BY rowid DESC").all() as Array<{ data: string }>).map((row) => decodeTask(row.data));
   }
   creation(commandKey: string, requestHash: string): AgentTaskDefinition | undefined {
     const prior = this.db.prepare("SELECT request_hash,task_id FROM agent_task_creations WHERE command_key=?").get(commandKey) as { request_hash: string; task_id: string } | undefined;
@@ -98,11 +98,54 @@ export class AgentTaskStore {
       return task;
     });
   }
-  private require(id: string, expectedVersion?: number): AgentTaskDefinition {
+  private require(id: string, expectedVersion?: number, allowStored=false): AgentTaskDefinition {
     const task = this.get(id);
     if (!task) throw new Error("定时任务不存在");
     if (expectedVersion !== undefined && task.version !== expectedVersion) throw new TaskConflictError("任务已被修改，请刷新后核对；当前输入没有覆盖原配置");
+    if (task.lifecycle && expectedVersion !== undefined && !allowStored) throw new TaskConflictError("请先恢复此任务");
     return task;
+  }
+  sessionLinks(){
+    const links=new Map<string,{id:string;name:string;attempt:string}>();
+    for(const row of this.db.prepare(`SELECT a.session_id,a.id,a.task_id,json_extract(t.data,'$.name') name
+      FROM agent_task_attempts a JOIN agent_tasks t ON t.id=a.task_id WHERE t.version>0 AND a.run_id IS NOT NULL`).all()){
+      links.set(String(row.session_id),{id:String(row.task_id),name:String(row.name),attempt:String(row.id)});
+    }
+    return links;
+  }
+  organize(items: Array<{ id:string; version:number }>, action: "archive"|"trash"|"restore"|"purge", now:Date) {
+    return this.transaction(()=>{
+      for(const {id,version} of items){
+        const task=this.require(id,version,true);
+        if(task.activeAttemptId || task.pendingReviewAttemptId!==undefined || task.followup?.status==="waiting" ||
+           this.pendingProjection(task) || this.db.prepare(`SELECT 1 FROM agent_task_attempts WHERE task_id=?
+             AND json_extract(data,'$.deliveryState') IN ('pending','unknown','failed') LIMIT 1`).get(id))
+          throw new TaskConflictError("请先结束运行或跟进，并核对未完成的通知和执行结果");
+        if(this.db.prepare(`SELECT 1 FROM agent_task_notices n JOIN agent_task_attempts a ON n.attempt_id=a.id
+            WHERE a.task_id=? AND json_extract(n.data,'$.state')='sending' LIMIT 1`).get(id))
+          throw new TaskConflictError("通知仍在发送，请稍后重试");
+        if(action==="purge"){
+          if(task.lifecycle!=="trash"||items.length!==1)throw new TaskConflictError("请从回收站逐一确认永久删除");
+          const attempts="SELECT id FROM agent_task_attempts WHERE task_id=?";
+          this.db.prepare("DELETE FROM agent_task_files WHERE attempt_id IN ("+attempts+")").run(id);
+          this.db.prepare("DELETE FROM agent_task_notices WHERE attempt_id IN ("+attempts+")").run(id);
+          this.db.prepare("DELETE FROM agent_task_attempts WHERE task_id=?").run(id);
+          // Keep only a spent creation key: a delayed create must not resurrect the deleted plan.
+          if(this.db.prepare("SELECT 1 FROM agent_task_creations WHERE task_id=?").get(id))
+            this.db.prepare("UPDATE agent_tasks SET version=0,data=? WHERE id=?").run(JSON.stringify({id,version:0,enabled:false,nextRunAt:null}),id);
+          else this.db.prepare("DELETE FROM agent_tasks WHERE id=?").run(id);
+          continue;
+        }
+        if(action==="restore" ? !task.lifecycle : action==="archive" ? !!task.lifecycle : task.lifecycle==="trash")
+          throw new TaskConflictError("任务状态已变化，请刷新");
+        task.enabled=false;
+        task.nextRunAt=null;
+        if(action==="restore") delete task.lifecycle;
+        else task.lifecycle=action==="archive"?"archived":"trash";
+        if(!task.followup) task.pausedReason=action==="restore"?"已恢复，未来调度保持暂停":action==="trash"?"已移入回收站":"已归档";
+        this.write({...task,version:version+1,updatedAt:now.toISOString()});
+      }
+    });
   }
   private write(task: AgentTaskDefinition): void {
     this.db.prepare("UPDATE agent_tasks SET version=?,data=? WHERE id=?").run(task.version, encodeTask(task), task.id);
@@ -146,6 +189,7 @@ export class AgentTaskStore {
       const previous = this.db.prepare("SELECT data FROM agent_task_attempts WHERE trigger_key=?").get(`${id}:${input.key}`) as { data: string } | undefined;
       if (previous) return JSON.parse(previous.data);
       const task = this.require(id, input.expectedVersion);
+      if (task.lifecycle) throw new TaskConflictError("请先恢复此任务");
       if (task.followup && !input.skipReason && (task.followup.status !== "waiting" || new Date(task.followup.deadlineAt) <= input.now)) throw new TaskConflictError("跟进已到期或结束，未调用Agent");
       if (input.trigger === "scheduled" && (!task.enabled || task.nextRunAt !== input.scheduledAt)) return null;
       if (input.trigger === "scheduled" && task.pendingReviewAttemptId !== undefined) return null;

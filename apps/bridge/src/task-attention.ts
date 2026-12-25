@@ -59,13 +59,14 @@ export class TaskAttentionService {
       }
       if (latest && ["failed", "interrupted"].includes(latest.status) && !runtime?.activeRunId) {
         const scheduled = this.options.tasks.forRun(latest.id);
-        if (scheduled && this.options.tasks.latestAttempt(scheduled.taskId)?.id !== scheduled.id) continue;
+        if (scheduled && (this.options.tasks.get(scheduled.taskId)?.lifecycle || this.options.tasks.latestAttempt(scheduled.taskId)?.id !== scheduled.id)) continue;
         items.push({ id: `failure:${latest.id}`, kind: "failed_run", title: session.title ?? "执行未完成",
           summary: latest.status === "interrupted" || latest.replaySafety === "outcome_unknown" ? "运行结果需要核对；不会自动重新执行" : latest.terminalReason ?? "上一轮执行失败，请进入会话查看原因", sessionId: session.id,
           agentId: session.agentId, runId: latest.id, ...(scheduled ? { taskId: scheduled.taskId, attemptId: scheduled.id } : {}), updatedAt: latest.updatedAt });
       }
     }
     for (const task of this.options.tasks.list()) {
+      if (task.lifecycle) continue;
       if (task.watchState?.failures && !task.enabled && task.pendingReviewAttemptId === undefined &&
           (!task.followup || task.followup.status === "blocked")) {
         const attempt = this.options.tasks.latestAttempt(task.id);

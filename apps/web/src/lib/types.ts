@@ -72,6 +72,10 @@ export interface AgentSession {
   status: string;
   pinned_at: string | null;
   archived_at: string | null;
+  trashed?:boolean;
+  channel_source?:{channel:string;chat:string};
+  source_label?:string;
+  related_task?:{id:string;attempt:string;name:string};
   created_at: string;
   updated_at: string;
 }

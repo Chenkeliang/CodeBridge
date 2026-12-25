@@ -296,3 +296,82 @@ test("the horizontal shell keeps conversations in a modal and the 3D map respect
   await page.keyboard.press("Escape");
   await expect(picker).toHaveCount(0);
 });
+
+for (const width of [1440,375]) {
+  test("explains effective access and confirms a draft without sending it at "+width,async({page})=>{
+    await page.setViewportSize({width,height:850});
+    await page.emulateMedia({colorScheme:width===375?"dark":"light",reducedMotion:"reduce"});
+    const writes:string[]=[];
+    page.on("request",r=>{if(r.method()!=="GET"&&r.url().includes("/management/"))writes.push(r.url());});
+    await page.route("**/v1/management",r=>r.fulfill({json:{revision:"demo",alerts:[],local:{tasks:[],issues:[]},channels:[
+      {channel:"feishu",configured:true,superAdmin:"ou_test_owner",catalog:[
+        {id:"demo.lookup",name:"示例查询",status:"published",version:"v1",risk:"read_only",environments:["test"],visibility:"group",summary:"核对示例状态",confirmation:"none",adapter:"cli"}],
+        groupAccess:[{chat:"oc_test",grantVersion:1,environment:"test",writes:false,users:[],defaults:["demo.lookup"],audit:[]}]}
+    ]}}));
+    await page.route("**/v1/management/feishu/chats",r=>r.fulfill({json:{chats:[{id:"oc_test",name:"示例协作群"}]}}));
+    await page.route("**/v1/management/feishu/members/oc_test",r=>r.fulfill({json:{members:[{id:"ou_test_owner",name:"示例负责人"},{id:"ou_test_user",name:"示例成员"}]}}));
+    await page.goto("/workbench/?area=collaboration");
+    await expect(page.getByText(/2 位群成员/)).toBeVisible();
+    await page.getByRole("button",{name:/示例协作群/}).click();
+    await page.getByLabel("选择 示例成员").check();
+    await page.getByLabel("能力",{exact:true}).click();
+    await page.getByRole("option",{name:"示例查询"}).click();
+    await page.getByRole("button",{name:"核对变更"}).click();
+    await expect(page.getByRole("dialog")).toContainText("示例成员");
+    await page.getByRole("button",{name:"取消",exact:true}).click();
+    await page.getByRole("button",{name:"能力目录"}).click();
+    await page.getByRole("button",{name:/示例查询/}).click();
+    await expect(page.getByText("核对示例状态")).toBeVisible();
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+    expect(writes).toEqual([]);
+  });
+}
+
+test("sends a session to trash and cancels permanent deletion before touching the provider",async({page})=>{
+  const writes:string[]=[];
+  let trashed=false;
+  await page.route("**/v1/sessions/example_session",async route=>{
+    if(route.request().method()==="GET")return route.fallback();
+    writes.push(route.request().method());
+    trashed=!!route.request().postDataJSON()?.trashed;
+    return route.fulfill({json:{...session,trashed,archived_at:trashed?now:null}});
+  });
+  await page.route("**/v1/sessions?**",r=>r.fulfill({json:{sessions:[{...session,trashed,archived_at:trashed?now:null}]}}));
+  await page.goto("/workbench/?session=example_session");
+  await page.getByRole("button",{name:"管理会话",exact:true}).click();
+  await page.getByRole("button",{name:"删除",exact:true}).click();
+  await expect(page.getByText("将移到回收站，可以恢复。")).toBeVisible();
+  await page.getByRole("button",{name:"删除",exact:true}).click();
+  await expect.poll(()=>writes).toEqual(["PATCH"]);
+  await page.getByRole("button",{name:"会话列表",exact:true}).click();
+  await page.getByRole("button",{name:"回收站",exact:true}).click();
+  await page.getByRole("button",{name:"管理 示例会话"}).click();
+  await page.getByRole("button",{name:"永久删除",exact:true}).click();
+  await page.getByRole("button",{name:"永久删除",exact:true}).click();
+  await expect(page.getByLabel("输入 删除 确认")).toBeVisible();
+  await page.getByRole("button",{name:"取消",exact:true}).click();
+  expect(writes).toEqual(["PATCH"]);
+});
+
+test("organizes selected mock plans without restarting them",async({page})=>{
+  const actions:string[]=[];
+  const task={id:"task_demo",name:"每日报告",version:1,agentId:"codex",target:{channel:"local"},enabled:false,lifecycle:""};
+  await page.route("**/v1/management/agent-tasks",r=>r.fulfill({json:{revision:"demo",tasks:[task],scheduler:{running:true}}}));
+  await page.route("**/v1/management/agent-tasks/options",r=>r.fulfill({json:{agents:[],skills:[],targets:[]}}));
+  await page.route("**/v1/management/agent-tasks/organize",r=>{
+    const input=r.request().postDataJSON();
+    expect(input.items).toEqual([{id:task.id,version:task.version}]);
+    actions.push(input.action);task.lifecycle=input.action==="trash"?"trash":"";task.version++;
+    return r.fulfill({json:{ok:true}});
+  });
+  await page.goto("/workbench/?area=tasks");
+  await page.getByRole("button",{name:"批量管理"}).click();
+  for(const cmd of ["删除到回收站","恢复"]){
+    await page.getByLabel("选择 每日报告").check();
+    await page.getByRole("button",{name:cmd,exact:true}).click();
+    await page.getByRole("dialog").getByRole("button",{name:cmd,exact:true}).click();
+    await expect(page.getByLabel("选择 每日报告")).toHaveCount(0);
+    if(cmd==="删除到回收站")await page.getByRole("button",{name:"回收站",exact:true}).click();
+  }
+  expect(actions).toEqual(["trash","restore"]);
+});

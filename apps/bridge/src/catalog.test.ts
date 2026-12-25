@@ -1618,3 +1618,57 @@ it("accepts real inline mention positions in a configured group and never grants
   f.config.access.groupPolicies = [];
   expect(f.rt.currentTemporary(chat,a)).toBeUndefined();
 });
+
+it.each(["approve","cancel","changed","departed","republished"] as const)("binds a workbench draft to one live private owner decision (%s)", async variant=>{
+  const f=fixture();
+  f.publish("lookup",false);
+  f.options.chatName=async()=>"示例群";
+  let buttons:{value:unknown}[]=[];
+  f.options.chooseCase=async(actor,_heading,choices)=>{
+    expect(actor).toBe(owner); buttons=choices;
+    return {chatId:"oc_private",messageId:"om_review"};
+  };
+  const draft={environment:"local",action:"grant",capability:"lookup",users:[a,b],scope:"members"};
+  await expect(f.rt.requestAccessChange(chat,{...draft,users:[owner]})).rejects.toThrow();
+  await f.rt.requestAccessChange(chat,draft);
+  const event={messageId:"om_review",chatId:"oc_private",actor:owner,value:buttons[variant==="cancel"?1:0]!.value};
+  for(const bad of [{actor:b},{messageId:"om_wrong"},{chatId:chat}]){
+    await f.rt.handleCardAction({...event,...bad});
+    expect(f.dir.grants.read(chat)).toBeUndefined();
+  }
+  if(variant==="changed") f.dir.grants.save(f.dir.blank(chat),owner);
+  if(variant==="departed") f.people.splice(f.people.indexOf(a),1);
+  if(variant==="republished") {
+    const pkg=f.dir.catalog.get("lookup")!;
+    f.dir.catalog.publish(pkg.dir,pkg.digest);
+  }
+  const answer=await f.rt.handleCardAction(event);
+  expect(answer?.privateOnly).toBe(true);
+  expect(Object.keys(f.dir.grants.read(chat)?.userAllows??{})).toEqual(variant==="approve"?[a,b]:[]);
+  await f.rt.handleCardAction(event);
+  expect(f.dir.grants.read(chat)?.grantVersion??0).toBeLessThanOrEqual(1);
+});
+
+it("previews inherited rights, audits confirmed changes and checks published contracts offline",async()=>{
+ const f=fixture();
+ f.publish("lookup",false);
+ f.publish("repair",true);
+ f.dir.grants.save(f.dir.plan(chat,"全群开通示例查询和示例查询修复",[],f.config),owner);
+ f.dir.grants.revoke(chat,a);
+ f.options.chatName=async()=>"示例群";
+ let button:unknown;
+ f.options.chooseCase=async(_actor,text,choices)=>{
+   expect(text).toContain("示例查询（只读）");
+   expect(text).toContain("示例查询修复（受控写入）");
+   button=choices[0]!.value;
+   return {chatId:"oc_private",messageId:"om_inherit"};
+ };
+ await f.rt.requestAccessChange(chat,{action:"inherit",scope:"members",users:[a],environment:"local"});
+ await f.rt.handleCardAction({messageId:"om_inherit",chatId:"oc_private",actor:owner,value:button});
+ expect(f.rt.summary()?.[0]?.audit.some(x=>x.action==="web_inherit")).toBe(true);
+ const epoch=f.dir.catalog.get("lookup")!.epoch;
+ expect(f.rt.manageCapability("lookup","test",epoch)).toMatchObject({offline:true});
+ expect(()=>f.rt.manageCapability("lookup","disable",epoch+1)).toThrow();
+ expect(f.rt.manageCapability("lookup","disable",epoch)).toMatchObject({disabled:true});
+ expect(f.dir.catalog.get("lookup")).toBeUndefined();
+});

@@ -1,7 +1,7 @@
 import { AgentRegistry, cloneSetupManifest, projectAgentStatus, projectSetupState } from "@codebridge/agent-registry";
 import type { ChannelSlot, ConfigStore, SessionCompactionResult, SessionObservationKind } from "@codebridge/core";
 import { isNativeSessionCommand, readAdvertisedAgentCommands, type NativeCommandUnavailableReason, type NativeSessionCommand } from "@codebridge/core/native-session-command";
-import { canonicalWorkspaceKey, isSupportedAgentId } from "@codebridge/core";
+import { JsonMapStore, canonicalWorkspaceKey, isSupportedAgentId } from "@codebridge/core";
 import type { ApprovalService, CapabilityRegistry } from "@codebridge/policy";
 import type { ProjectDiscovery } from "@codebridge/project-catalog";
 import type { RunExecutor } from "@codebridge/run-executor";
@@ -19,6 +19,8 @@ import { ProviderHistoryImporter } from "./session-history-import.js";
 import { registerSessionRuntimeCommandRoutes, registerSessionRuntimeReadRoutes } from "./session-runtime-api.js";
 
 export interface SessionApiOptions {
+  trashFile?: string;
+  relatedTasks?: ()=>Map<string,{id:string; name:string; attempt:string}>;
   catalog: SessionCatalogStore;
   agents: AgentProfile[] | (() => AgentProfile[]);
   agentRegistry?: AgentRegistry;
@@ -37,6 +39,9 @@ export interface SessionApiOptions {
 
 export function createSessionApp(options: SessionApiOptions, token: string) {
   const app = new Hono();
+  const trash=options.trashFile?new JsonMapStore<string>(options.trashFile):undefined;
+  const isBusy=(id:string)=>!!options.workItems.getSessionRuntime(id)?.activeRunId ||
+    options.workItems.listQueuedTurns(id,{limit:1}).total>0;
   const channelOriginToken = randomUUID();
   const currentAgents = () => options.agentRegistry?.list()
     ?? (typeof options.agents === "function" ? options.agents() : options.agents);
@@ -234,12 +239,16 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
       return c.json({ error: "provider_import_moved" }, 410);
     }
     const agentId = c.req.query("agent_id");
+    const trashDates=trash?.read(),links=options.relatedTasks?.(),sources=options.catalog.sessionSources();
     const profiles = currentProfiles();
     return c.json({
       sessions: options.catalog.listSessions(agentId, {
         includeArchived: c.req.query("include_archived") === "true",
       }).map((session) => ({
         ...toApiSession(session),
+        ...(session.archivedAt && trashDates?.[session.id]===session.archivedAt?{trashed:true}:{}),
+        ...(sources.has(session.id)?{channel_source:sources.get(session.id)}:{}),
+        ...(links?.has(session.id)?{related_task:links.get(session.id)}:{}),
         agent: profiles.get(session.agentId)?.displayName ?? session.agentId,
       })),
       provider_errors: [],
@@ -826,6 +835,10 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     if (!session) return c.json({ error: "session_not_found" }, 404);
     const body = await readJson(c);
     if (!body) return c.json({ error: "invalid_session_update" }, 400);
+    if (body.trashed!==undefined && (!isLocalManagementRequest(c.req.raw)||c.req.header("x-codebridge-run-id"))) return c.json({error:"local_management_only"},403);
+    if (body.trashed !== undefined && (body.trashed!==true || body.archived!==true || !trash || Object.keys(body).length!==2))
+      return c.json({error:"invalid_trash_request"},400);
+    if (body.archived===true && isBusy(session.id)) return c.json({error:"session_busy",message:"请先结束会话运行并处理队列"},409);
     const update: UpdateSessionInput = {};
     if (Object.hasOwn(body, "title")) {
       if (typeof body.title !== "string" || !body.title.trim()) {
@@ -866,7 +879,13 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
       update[field] = body[field];
     }
     if (!Object.keys(update).length) return c.json({ error: "invalid_session_update" }, 400);
-    return c.json(toApiSession(options.catalog.updateSession(session.id, update)!));
+    const updated=options.catalog.updateSession(session.id, update)!;
+    if(trash && body.archived!==undefined) trash.update(rows=>{
+      if(body.trashed===true && updated.archivedAt)rows[session.id]=updated.archivedAt;
+      else delete rows[session.id];
+      return rows;
+    });
+    return c.json({...toApiSession(updated),...(body.archived!==undefined?{trashed:body.trashed===true}:{})});
   });
 
   app.post("/v1/sessions/:session_id/messages", async (c) => {
@@ -1083,11 +1102,16 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
   app.delete("/v1/sessions/:session_id", async (c) => {
     const session = options.catalog.getSession(c.req.param("session_id"));
     if (!session) return c.json({ error: "session_not_found" }, 404);
+    if (trash && (!session.archivedAt || trash.read()[session.id]!==session.archivedAt ||
+        c.req.header("if-match")!==session.updatedAt || !isLocalManagementRequest(c.req.raw) || c.req.header("x-codebridge-run-id")))
+      return c.json({error:"trash_required",message:"请在回收站核对最新会话，再确认永久删除"},409);
+    if (isBusy(session.id)) return c.json({error:"session_busy",message:"会话仍有运行或排队中的消息"},409);
     if (options.runner && session.providerSessionId && session.cwd) {
       const result = await options.runner.deleteSession(session.agentId, session.cwd, session.providerSessionId);
       if (!result.ok) return c.json(result, 409);
     }
     if (!options.catalog.deleteSession(session.id)) return c.json({ error: "session_not_found" }, 404);
+    if(trash?.read()[session.id]) trash.update(rows=>{delete rows[session.id];return rows});
     return c.body(null, 204);
   });
 

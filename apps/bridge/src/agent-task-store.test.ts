@@ -95,3 +95,31 @@ it("keeps the SQLite write-ahead log and shared-memory sidecars private too", ()
   const f = fixture();
   for (const suffix of ["", "-wal", "-shm"]) if (fs.existsSync(f.file + suffix)) expect(fs.statSync(f.file + suffix).mode & 0o777).toBe(0o600);
 });
+
+it("archives and trashes atomically, guards busy tasks and never restarts on restore",()=>{
+  const {store,task}=fixture();
+  const second=store.create({...draft,name:"另一项"},task.parsedSchedule,now);
+  const active=store.claim(second.id,{key:"one",trigger:"manual",scheduledAt:now.toISOString(),now});
+  expect(()=>store.organize([task,second],"trash",now)).toThrow("请先");
+  expect(store.get(task.id)?.enabled).toBe(true);
+  expect(store.get(second.id)?.activeAttemptId).toBe(active?.id);
+  store.organize([task],"archive",now);
+  expect(()=>store.setEnabled(task.id,2,true,now)).toThrow("恢复");
+  expect(()=>store.organize([task],"trash",now)).toThrow("修改");
+  store.organize([store.get(task.id)!],"trash",now);
+  expect(store.get(task.id)).toMatchObject({lifecycle:"trash",enabled:false,nextRunAt:null});
+  store.organize([store.get(task.id)!],"restore",now);
+  expect(store.get(task.id)).not.toHaveProperty("lifecycle");
+  expect(store.get(task.id)?.enabled).toBe(false);
+});
+
+it("permits a permanent removal only from trash and blocks replay of deleted creation keys",()=>{
+ const {store,task}=fixture();
+ const plan=store.create(draft,task.parsedSchedule,now,"original-key");
+ expect(()=>store.organize([plan],"purge",now)).toThrow("回收站");
+ store.organize([plan],"trash",now);
+ store.organize([store.get(plan.id)!],"purge",now);
+ expect(store.get(plan.id)).toBeUndefined();
+ expect(store.list().map(t=>t.id)).toEqual([task.id]);
+ expect(()=>store.create(draft,task.parsedSchedule,now,"original-key")).toThrow();
+});

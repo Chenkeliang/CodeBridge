@@ -479,6 +479,14 @@ export class SessionCatalogStore {
     return binding ? this.getSession(binding.sessionId) : undefined;
   }
 
+  sessionSources() {
+    const result = new Map<string, {channel:string;chat:string}>();
+    for(const row of this.database.prepare("SELECT session_id,channel,conversation_id FROM channel_session_bindings ORDER BY updated_at").all()){
+      result.set(String(row.session_id), {channel:String(row.channel),chat:String(row.conversation_id).split("|")[0]!});
+    }
+    return result;
+  }
+
   listChannelBindings(channel: string, conversationId: string): ChannelSessionBinding[] {
     const rows = this.database
       .prepare(

@@ -3,6 +3,7 @@ import { TaskWorkspace } from "@/components/task-workspace";
 import type { TaskAttentionItem } from "@codebridge/core";
 import { TaskAttentionPage, type AttentionListPosition } from "@/components/task-attention-page";
 import type { TaskLocation } from "@/components/agent-tasks-page";
+import { CollaborationPage } from "./collaboration-page";
 import { ManagementPage } from "@/components/management-page";
 import { BrandAgentIcon } from "@/components/brand-agent-icon";
 import { CommandPalette } from "@/components/command-palette";
@@ -109,6 +110,7 @@ export function Workbench() {
   const [permissionMode, setPermissionMode] = useState("");
   const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
   const [approvalStatusOverrides, setApprovalStatusOverrides] = useState<Record<string, RuntimeApprovalStatus>>({});
+  const [panelOpen, setPanelOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState("");
   const [nativeComposerEpoch, setNativeComposerEpoch] = useState(0);
@@ -122,6 +124,7 @@ export function Workbench() {
   const activeHistoryImportRequest = useRef<{ sessionId: string; requestVersion: number } | null>(null);
   const providerHistoryPreview = useRef<ProviderHistoryPreview | null>(null);
   const [loading, setLoading] = useState(true);
+  const [sessionRetry,retrySession]=useState(0);
   const [loadingSession, setLoadingSession] = useState(false);
   const [pickingDirectory, setPickingDirectory] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -176,14 +179,26 @@ export function Workbench() {
   const selectedAgentManifest = selectedAgent?.setup_manifest ?? null;
   const selectedAgentNeedsSetup = Boolean(selectedAgent && selectedAgent.status === "needs_setup" && !selectedSession);
   const selectedAgentUnavailable = Boolean(selectedAgent && selectedAgent.status === "unavailable" && !selectedSession);
+  const [chatNames,saveNames]=useState<Record<string,string>>({});
+  const showSource=panelOpen&&sessions.some(s=>s.channel_source?.channel==="feishu");
+  useEffect(()=>{
+    if(!showSource)return;
+    let live=true;
+    void api.managementChats().then(r=>{
+      if(live)saveNames(Object.fromEntries(r.chats.map(chat=>[chat.id,chat.name])));
+    }).catch(()=>{if(live)saveNames({})});
+    return ()=>{live=false};
+  },[showSource]);
   const agentSessions = useMemo(
     () => orderSessions(sessions.filter((session) => session.agent_id === selectedAgentId))
       .filter((session) => showArchived ? Boolean(session.archived_at) : !session.archived_at)
-      .filter((session) => (session.title || "未命名 Session").toLowerCase().includes(query.toLowerCase())),
-    [query, selectedAgentId, sessions, showArchived],
+      .map(s=>({...s,source_label:s.related_task?"定时任务 · "+s.related_task.name:s.channel_source?.channel==="feishu"?
+        "飞书"+(chatNames[s.channel_source.chat]?" · "+chatNames[s.channel_source.chat]:""):s.channel_source?.channel==="telegram"?"Telegram":"本地会话"}))
+      .filter(s=>[s.title??"未命名会话",s.source_label,s.cwd].join(" ").toLowerCase().includes(query.trim().toLowerCase())),
+    [query, selectedAgentId, sessions, showArchived,chatNames],
   );
   const activeSessionCount = sessions.filter((session) => session.agent_id === selectedAgentId && !session.archived_at).length;
-  const archivedSessionCount = sessions.filter((session) => session.agent_id === selectedAgentId && session.archived_at).length;
+  const archivedSessionCount = sessions.filter((session) => session.agent_id === selectedAgentId && session.archived_at && !session.trashed).length;
   const observedRunId = sessionView?.snapshot.runtime.active_run?.run_id;
   const observedAgent = selectedSession?.agent_id;
   const observedRun = useMemo(() => observedRunId && observedAgent
@@ -355,6 +370,12 @@ export function Workbench() {
 
     const sessionId = selectedSessionId;
     let active = true;
+    const deadline=window.setTimeout(()=>{
+      if (!active) return;
+      active=false;
+      setLoadingSession(false);
+      setError("会话加载超时，请重试或切换会话。");
+    },20000);
     setLoadingSession(!sessionViewStore.get(sessionId));
     setError(null);
     setMenuOpen(false);
@@ -369,9 +390,10 @@ export function Workbench() {
         if (!active) return;
         sessionViewStore.hydrate(snapshot);
         const { session } = snapshot;
-        setSessions((current) => current.map((value) => value.session_id === session.session_id ? session : value));
+        setSessions((current) => current.map((value) => value.session_id === session.session_id ? {...value,...session} : value));
         const options = await api.configOptions(sessionId);
         if (!active) return;
+        window.clearTimeout(deadline);
         setConfigOptions(options);
         setModel(session.model ?? "");
         setEffort(session.effort ?? "");
@@ -382,16 +404,18 @@ export function Workbench() {
         if (session.provider_session_id) void previewProviderHistory(sessionId);
         await sessionConnection.open(sessionId);
       } catch (caught) {
+        window.clearTimeout(deadline);
         if (active) setError(messageOf(caught));
         if (active) setLoadingSession(false);
       }
     })();
 
     return () => {
+      window.clearTimeout(deadline);
       active = false;
       sessionConnection.close();
     };
-  }, [previewProviderHistory, selectedSessionId, sessionConnection]);
+  }, [previewProviderHistory, selectedSessionId, sessionConnection,sessionRetry]);
 
   const [stuckToBottom, setStuckToBottom] = useState(true);
   const sessionSwitch = useRef(true);
@@ -487,7 +511,6 @@ export function Workbench() {
   }
 
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [panelOpen, setPanelOpen] = useState(false);
   const [density, setDensity] = useState<Density>(() => window.localStorage.getItem("codebridge:web-density") === "comfortable" ? "comfortable" : "compact");
   const [reading, setReading] = useState(() => window.localStorage.getItem("codebridge:web-reading") === "serif");
 
@@ -599,7 +622,7 @@ export function Workbench() {
       const {session} = await api.openSession(id);
       if (current !== navigation.current) return;
       if (session.session_id !== id) throw new Error("关联会话已变化，请返回待处理刷新。");
-      setSessions((all) => [...all.filter(s => s.session_id !== id), session]);
+      setSessions((all) => [...all.filter(s => s.session_id !== id), {...all.find(s=>s.session_id===id),...session}]);
       await selectSession(session);
       if (item && item.sessionId === id) setAttentionItem(item);
       else if (area === "tasks" && taskLocation && attentionItem?.sessionId === id &&
@@ -940,7 +963,7 @@ export function Workbench() {
     setError(null);
     try {
       const updated = await api.updateSession(sessionId, update);
-      setSessions((current) => current.map((session) => session.session_id === updated.session_id ? updated : session));
+      setSessions((current) => current.map((session) => session.session_id === updated.session_id ? {...session,...updated} : session));
       if (selectedSessionId === sessionId) {
         setModel(updated.model ?? "");
         setEffort(updated.effort ?? "");
@@ -959,9 +982,11 @@ export function Workbench() {
         setSelectedSessionId(null);
         setShowArchived(false);
       }
+      if(update.trashed) notify("已移入回收站");
       setMenuOpen(false);
     } catch (caught) {
       setError(messageOf(caught));
+      notify(messageOf(caught),"error");
     }
   }
 
@@ -989,7 +1014,10 @@ export function Workbench() {
 
   async function deleteSessionById(sessionId: string) {
     try {
-      await api.deleteSession(sessionId);
+      const row=sessions.find(s=>s.session_id===sessionId);
+      if(!row?.trashed){await applySessionUpdate(sessionId,{archived:true,trashed:true});return;}
+      if(await ask({title:"永久删除会话？",detail:(row.title||"未命名会话")+" 将无法恢复，可能同时删除本机 Agent 的原始历史。",danger:true,confirmLabel:"永久删除",inputLabel:"输入 删除 确认"})!=="删除")return;
+      await api.deleteSession(sessionId,row.updated_at);
       setSessions((current) => current.filter((session) => session.session_id !== sessionId));
       if (selectedSessionId === sessionId) {
         if (selectedSession) window.localStorage.removeItem(`codebridge:last-session:${selectedSession.agent_id}`);
@@ -1177,6 +1205,7 @@ export function Workbench() {
       />
 
       {panelOpen && area === "agents" && <div className="contents"><SessionPanel
+        trashCount={sessions.filter(s=>s.agent_id===selectedAgentId&&s.trashed).length}
         agent={selectedAgent}
         agents={agents}
         onAgent={selectAgent}
@@ -1207,6 +1236,7 @@ export function Workbench() {
           {approvalTarget && !approvalLoaded && !loadingSession && sessionView &&
             <small role="status">{previousCursor == null ? "未找到原审批，请返回核对" : "审批不在当前记录中，可加载更早对话"}</small>}
         </div>}
+        {area==="agents"&&selectedSession?.related_task&&<button className="px-5 py-2 text-left text-xs text-muted" onClick={()=>void enterArea("tasks",undefined,{task:{taskId:selectedSession.related_task!.id,attemptId:selectedSession.related_task!.attempt}})}>查看关联任务 · {selectedSession.related_task.name} →</button>}
         {area === "agents" && <SessionHeader
           onNew={()=>{ if(selectedAgent) void createSession(selectedAgent.agent_id); }}
           agent={selectedAgent}
@@ -1224,7 +1254,7 @@ export function Workbench() {
           onUpdate={(update) => void updateSession(update)}
         />}
 
-        {error && <div className={cn("mx-8 mt-4 flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs", "bg-danger-soft", "text-danger", "border-line-strong")} role="alert"><X className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 flex-1">{error}</span><button aria-label="关闭错误" onClick={() => setError(null)} type="button"><X className="size-3.5" /></button></div>}
+        {error && <div className={cn("mx-8 mt-4 flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs", "bg-danger-soft", "text-danger", "border-line-strong")} role="alert"><X className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 flex-1">{error}</span>{area==="agents"&&selectedSessionId&&<button onClick={()=>retrySession(x=>x+1)}>重新加载会话</button>}<button aria-label="关闭错误" onClick={() => setError(null)} type="button"><X className="size-3.5" /></button></div>}
 
         {area === "overview" ? (
           <Overview activeRun={observedRun} agents={agents} sessions={sessions} theme={theme} loading={loading} onReload={reload}
@@ -1242,8 +1272,10 @@ export function Workbench() {
           <TaskAttentionPage initialItem={attentionItem} initialPosition={listPosition}
             onLeave={setListPosition} onOpenSession={openTaskSession}
             onOpenTask={(taskId,attemptId,item) => void enterArea("tasks",undefined,{item,task:{taskId,attemptId}})} />
+        ) : area === "collaboration" ? (
+          <CollaborationPage key={editorEpoch} initial={destination.collaboration} navigate={(area,target)=>void enterArea(area,target)} />
         ) : area === "channels" ? (
-          <ManagementPage area="channels" key={[editorEpoch, destination.channel, destination.section].join("/")}
+          <ManagementPage area="channels" onCollaboration={() => void enterArea("collaboration")} key={[editorEpoch, destination.channel, destination.section].join("/")}
             initialChannel={destination.channel} initialSection={destination.section} onDirtyChange={setDirty} onNotify={notify} />
         ) : area === "skills" ? (
           <SkillControlPlanePage onNotify={notify} />

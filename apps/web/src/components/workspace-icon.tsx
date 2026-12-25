@@ -13,6 +13,7 @@ const shapes: Record<PanelArea, [string, string]> = {
   ],
   inbox: ["M3 13h5l2 3h4l2-3h5v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1ZM3 13l3-8h2m8 0h2l3 8", "M12 3v8m-3-3 3 3 3-3"],
   settings: ["M3 10v6l5 3 5-3v-6L8 7Zm0 0 5 3 5-3M8 13v6m6 0 2 1 5-3v-5l-2-1", "M16 3v6m-3-3h6m-5-2 4 4m-4 0 4-4"],
+  collaboration: ["M3 12h6m6 0h6M12 6v4m0 4v4M6 6l3 3m6 6 3 3", "M9 3h6v4H9zM3 10h5v4H3zm13 0h5v4h-5zM9 17h6v4H9z"],
   channels: [
     "M8 7h7a3 3 0 0 1 0 6H9a3 3 0 0 0 0 6h7M4 7a2 2 0 1 1 4 0 2 2 0 1 1-4 0Z",
     "M16 19a2 2 0 1 1 4 0 2 2 0 1 1-4 0ZM10 4h2",

@@ -80,6 +80,7 @@ export type AgentTaskSchedule =
   | { kind: "interval"; minutes: number; label: string }
   | { kind: "cron"; expression: string; label: string };
 export interface AgentTaskDefinition extends AgentTaskDraft {
+  lifecycle?: "archived" | "trash";
   watchState?: { fingerprint?: string; pendingFingerprint?: string; lastCheckedAt: string; intervalMinutes: number; failures: number };
   id: string; version: number; createdAt: string; updatedAt: string;
   parsedSchedule: AgentTaskSchedule;

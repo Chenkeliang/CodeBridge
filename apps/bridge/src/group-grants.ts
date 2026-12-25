@@ -49,6 +49,11 @@ export class GroupGrantStore {
       PRIMARY KEY(appId,chatId,userId))`);
   }
 
+  activeTemporary(chat: string) {
+    return this.db.prepare("SELECT userId, grantedBy, expiresAt FROM temporary_agents WHERE appId=? AND chatId=? AND revokedAt IS NULL AND expiresAt>?")
+      .all(this.appId, chat, Date.now()).map(row => ({ id:String(row.userId), grantedBy:String(row.grantedBy), expiresAt:Number(row.expiresAt) }));
+  }
+
   temporary(chat: string, user: string): TemporaryAgentGrant | undefined {
     const row = this.db.prepare(`SELECT appId, grantId, grantedBy, expiresAt, senderName FROM temporary_agents
       WHERE appId=? AND chatId=? AND userId=? AND revokedAt IS NULL AND expiresAt>?`)

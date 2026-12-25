@@ -36,7 +36,7 @@ export interface AlertSettings {
 }
 export interface ManagementOptions {
   runtime?: Parameters<typeof diagnoseTaskRuntime>[1];
-  groups?: Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"summary"|"restrict"|"management"|"grantVersions">;
+  groups?: Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"summary"|"restrict"|"management"|"grantVersions"> & Partial<Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"requestAccessChange"|"manageCapability"|"revokeTemporaryAccess">>;
   isHostOwner?: (id: string) => boolean;
   store: ConfigStore; dataDir: string; token: string; local: LocalTaskManager; runbooks: ManagedRunbooks;
   connections?: ChannelConnections;
@@ -134,6 +134,29 @@ export function createManagementApp(options: ManagementOptions): Hono {
     if (c.req.header("x-codebridge-run-id")) return c.json({ error: "local_management_only" }, 403);
     if (!options.runtime) return c.json({ error: "诊断服务尚未就绪" }, 503);
     return c.json(await diagnoseTaskRuntime(await c.req.json().catch(() => null), options.runtime));
+  });
+  app.post("/v1/management/catalog/:id/:action", async c=>{
+    const action=c.req.param("action");
+    if(!options.groups?.manageCapability || c.req.header("x-codebridge-run-id") || (action!=="disable"&&action!=="test"))
+      return c.json({error:"local_management_only"},403);
+    const body=record(await c.req.json());
+    checkRevision(c.req.header("if-match"));
+    return c.json(options.groups.manageCapability(c.req.param("id"),action,body.epoch));
+  });
+  app.post("/v1/management/groups/:chat/revoke-temporary", async c=>{
+    if(!options.groups?.revokeTemporaryAccess || c.req.header("x-codebridge-run-id"))return c.json({error:"local_management_only"},403);
+    const body=record(await c.req.json());
+    checkRevision(c.req.header("if-match"));
+    options.groups.revokeTemporaryAccess(c.req.param("chat"),body.user,body.expiresAt);
+    return c.json({ok:true});
+  });
+  app.post("/v1/management/groups/:chat/propose", async c => {
+    const chat = c.req.param("chat");
+    if (!options.groups?.requestAccessChange || c.req.header("x-codebridge-run-id") || !await canReadChat(chat))
+      return c.json({ error:"local_management_only", message:"仅允许从工作台管理已准入的群" },403);
+    const input = record(await c.req.json());
+    checkRevision(c.req.header("if-match"));
+    return c.json(await options.groups.requestAccessChange(chat,input));
   });
   app.post("/v1/management/groups/:chat/restrict", async c => {
     const body = record(await c.req.json());
@@ -330,6 +353,13 @@ export function createManagementApp(options: ManagementOptions): Hono {
   app.post("/v1/management/local/:id/:action", async (c) => {
     const action = c.req.param("action"), body = record(await c.req.json());
     checkRevision(c.req.header("if-match"));
+    if (action === "detach") {
+      const item=options.local.list().tasks.find(t=>t.id===c.req.param("id"));
+      if (!item || item.revision!==body.revision || item.running || c.req.header("x-codebridge-run-id"))
+        throw new HTTPException(409,{message:"计划正在运行或内容已变化，请刷新后核对"});
+      options.local.unregister(item.id);
+      return c.json(snapshot());
+    }
     if (!["run", "enable", "disable"].includes(action) || typeof body.revision !== "string") throw new Error("本地任务操作无效");
     options.local.act(c.req.param("id"), action as "run", body.revision);
     return c.json(snapshot());

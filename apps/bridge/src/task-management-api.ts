@@ -92,6 +92,16 @@ export function registerTaskManagementRoutes(app: Hono, options: {
     const saved = await tasks().save(await c.req.json(), () => options.checkRevision(c.req.header("if-match")), undefined, undefined, actionKey(c.req.header("idempotency-key")));
     return c.json({ revision: options.revision(), ...saved }, 201);
   });
+  app.post("/v1/management/agent-tasks/organize", async c=>{
+    if(c.req.header("x-codebridge-run-id")) throw new HTTPException(403,{message:"仅本机工作台可整理任务"});
+    const {items,action,confirm}=object(await c.req.json());
+    if(!Array.isArray(items)||!items.length||items.length>100||new Set(items.map(x=>x?.id)).size!==items.length||
+        items.some(x=>typeof x?.id!=="string"||!Number.isSafeInteger(x.version))||
+        (action!=="archive"&&action!=="trash"&&action!=="restore"&&!(action==="purge"&&items.length===1&&confirm===items[0].id))) throw new Error("请选择 1 至 100 项任务和有效操作");
+    options.checkRevision(c.req.header("if-match"));
+    tasks().store.organize(items,action,new Date());
+    return c.json({ok:true});
+  });
   app.get("/v1/management/agent-tasks/:id", (c) => {
     const value = task(c.req.param("id")), offset = pageNumber(c.req.query("offset"), 0, 1_000_000), limit = Math.max(1, pageNumber(c.req.query("limit"), 20, 50));
     const runs = tasks().store.attempts(value.id, offset, limit);

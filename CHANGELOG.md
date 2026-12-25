@@ -4,6 +4,7 @@
 
 Not published to npm. Source metadata still reports 0.1.0; record the Git commit as well. See [release availability](docs/release-status.md).
 
+- Add a collaboration workspace with named groups, effective permissions, owner-reviewed changes and capability details. Add recoverable session and scheduled task removal with separate permanent deletion checks.
 - Preserve native channel turns during startup migration. Check completed follow-up sources against original delivery receipts and skip CardKit conversion for verified group posts.
 - Add scoped, opt-in context retrieval, local runtime diagnostics, change-triggered monitoring, per-source coverage and background capacity controls. Add optional Feishu private reply preferences, clarification buttons, observation cards and read-only reconnect checks.
 

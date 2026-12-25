@@ -24,11 +24,20 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 function TextField({ label, value, onValue, hint }: { label: string; value: string; onValue: (text: string) => void; hint?: string }) {
   return <Field hint={hint} label={label}><input aria-label={label} className={inputClass} onChange={(event) => onValue(event.target.value)} value={value} /></Field>;
 }
-function IdList({ label, value, onValue, hint }: { label: string; value: string[]; onValue: (ids: string[]) => void; hint?: string }) {
+function IdList({ options,label, value, onValue, hint }: { options?:ManagedChat[]; label: string; value: string[]; onValue: (ids: string[]) => void; hint?: string }) {
   const ids = value.join("\n");
   const [draft, setDraft] = useState({ ids, text: ids });
   if (draft.ids !== ids) setDraft({ ids, text: ids });
-  return <Field hint={hint} label={label}><textarea aria-label={label} className={cn(inputClass, "min-h-20 resize-y font-mono text-xs leading-5")} onChange={(event) => { const text = event.target.value; const next = split(text); setDraft({ ids: next.join("\n"), text }); onValue(next); }} value={draft.text} /></Field>;
+  const raw=<textarea aria-label={label} className={cn(inputClass, "min-h-20 resize-y font-mono text-xs leading-5")} onChange={(event) => { const text = event.target.value; const next = split(text); setDraft({ ids: next.join("\n"), text }); onValue(next); }} value={draft.text} />;
+  if(!options)return <Field hint={hint} label={label}>{raw}</Field>;
+  const title=(id:string)=>options.find(x=>x.id===id)?.name || "未识别 · 尾号 "+id.slice(-6);
+  return <Field label={label}><div className="grid gap-2">
+    <div className="flex gap-2 flex-wrap">{value.map(id=><Button type="button" title={id} size="sm" variant="outline" key={id}
+      onClick={()=>onValue(value.filter(v=>v!==id))}>{title(id)} <X size={13}/></Button>)}</div>
+    {options.length>0&&<Choice label={"添加"+label} value="__choose" options={[["__choose","选择添加…"],...options.filter(x=>!value.includes(x.id)).map(x=>[x.id,x.name+(options.some(v=>v.name===x.name&&v.id!==x.id)?" · "+x.id.slice(-6):"")] as [string,string])]}
+      onValue={id=>{if(id!=="__choose")onValue([...value,id])}}/>}
+    <details><summary className="cursor-pointer text-xs text-muted">按编号编辑</summary><p className="text-xs text-muted">{hint}</p>{raw}</details>
+  </div></Field>;
 }
 function Choice({ label, value, onValue, options }: { label: string; value: string; onValue: (v: string) => void; options: Array<[string, string]> }) {
   return <Select onValueChange={onValue} value={value}><SelectTrigger aria-label={label} className={cn(inputClass, "h-10 w-full min-w-0")}><SelectValue /></SelectTrigger><SelectContent className="border-line-strong bg-surface text-ink">{options.map(([id, text]) => <SelectItem key={id} value={id}>{text}</SelectItem>)}</SelectContent></Select>;
@@ -47,8 +56,9 @@ export function moveResourceFocus(event: KeyboardEvent<HTMLElement>) {
   buttons[index]?.focus();
 }
 
-export function ManagementPage({ area, taskTab, onCounts, initialChannel = "feishu", initialSection = "connect", onNotify, onOpenSession, onDirtyChange }: {
+export function ManagementPage({ area, onCollaboration, taskTab, onCounts, initialChannel = "feishu", initialSection = "connect", onNotify, onOpenSession, onDirtyChange }: {
   taskTab?: Task["kind"]; onCounts?: (counts: Record<Task["kind"], number>) => void;
+  onCollaboration?: () => void;
   initialChannel?: ManagedChannel["channel"]; initialSection?: ChannelSection; area: "channels" | "tasks";
   onNotify: (text: string, kind?: "info" | "error") => void; onOpenSession?: (id: string) => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
@@ -71,6 +81,13 @@ export function ManagementPage({ area, taskTab, onCounts, initialChannel = "feis
     confirmLabel: "放弃修改并继续", cancelLabel: "继续编辑", danger: true,
   })) !== null;
   const [selected, setSelected] = useState<string | null>(null);
+  const [destinations,setDestinations]=useState<ManagedChat[]>([]);
+  useEffect(()=>{
+    if(area!=="tasks"||taskTab!=="publisher"||!data?.publishers.length)return;
+    let alive=true;
+    void api.managementChats().then(r=>{if(alive)setDestinations(r.chats)}).catch(()=>{if(alive)setDestinations([])});
+    return ()=>{alive=false};
+  },[area,data,taskTab]);
   const [adding, setAdding] = useState(false);
   const [backup, setBackup] = useState<string | null>(null);
   const load = useCallback(async () => {
@@ -109,6 +126,7 @@ export function ManagementPage({ area, taskTab, onCounts, initialChannel = "feis
         if (created) setSelected(`alert:${created.chatId}`);
       }
       if (url === "/local") setAdding(false);
+      if (url.endsWith("/detach")) { setSelected(null); onNotify("已移除管理，原系统计划保持不变"); return; }
       onNotify(url.startsWith("/connections/") ? url.endsWith("/apply") ? "连接配置已应用，请确认实际连接状态" : "凭据已验证并安全保存，生效状态见连接设置" : url.endsWith("/run") ? "已提交运行，请刷新查看状态" : url.endsWith("/enable") ? "计划已启用" : url.endsWith("/disable") ? "计划已停用" : "设置已保存");
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : "保存失败";
@@ -164,7 +182,7 @@ export function ManagementPage({ area, taskTab, onCounts, initialChannel = "feis
             </button>;
           })}
         </div>
-        {data.channels.filter((item) => item.channel === channel).map((item) => <ChannelForm busy={busy} change={change} key={`${item.channel}:${data.revision}:${reload}`} revision={data.revision} value={item} section={item.configured ? section : "connect"} onSection={setSection} onDirty={markDirty} />)}
+        {data.channels.filter((item) => item.channel === channel).map((item) => <ChannelForm separate={!!onCollaboration} busy={busy} change={change} key={`${item.channel}:${data.revision}:${reload}`} revision={data.revision} value={item} section={item.configured ? section : "connect"} onSection={s=>s==="grants" && onCollaboration ? onCollaboration() : setSection(s)} onDirty={markDirty} />)}
       </> : selected === "new-alert" ? <>
         <Button className="w-fit" onClick={() => setSelected(null)} size="sm" variant="ghost"><ArrowLeft className="mr-1 size-4" />{heading ? "全部" + heading[0] : "所有任务"}</Button>
         <div><h2 className="text-lg font-semibold text-ink">新增告警</h2><p className="mt-1 text-sm text-muted">选择群聊和负责人，其他设置按需调整。</p></div>
@@ -172,13 +190,13 @@ export function ManagementPage({ area, taskTab, onCounts, initialChannel = "feis
       </> : task ? <>
         <Button className="w-fit" onClick={() => setSelected(null)} size="sm" variant="ghost"><ArrowLeft className="mr-1 size-4" />{heading ? "全部" + heading[0] : "所有任务"}</Button>
         <div><h2 className="break-words text-lg font-semibold text-ink">{task.name}</h2><p className="mt-1 text-sm text-muted">{task.kind === "local" ? "本地计划 · 沿用现有脚本和系统调度" : task.kind === "alert" ? "告警任务 · 沿用原案件、审批与 Skill 规则" : "推送 · 只调整交付，不重新执行业务"}</p></div>
-        {task.kind === "local" ? <LocalTaskForm busy={busy} change={change} key={`${task.key}:${data.revision}`} value={task.item} /> : task.kind === "alert" ? <AlertIncidentsPanel chatId={task.item.chatId} key={task.item.chatId} onOpenSession={onOpenSession}><AlertForm monitorEnabled={data.alertMonitorEnabled} busy={busy} channels={data.channels} occupiedChats={data.alerts.map((alert) => alert.chatId)} change={change} key={`${task.key}:${data.revision}`} onNotify={onNotify} revision={data.revision} value={task.item} /></AlertIncidentsPanel> : <PublisherForm busy={busy} change={change} key={`${task.key}:${data.revision}`} value={task.item} />}
+        {task.kind === "local" ? <LocalTaskForm busy={busy} change={change} key={`${task.key}:${data.revision}`} value={task.item} /> : task.kind === "alert" ? <AlertIncidentsPanel chatId={task.item.chatId} key={task.item.chatId} onOpenSession={onOpenSession}><AlertForm monitorEnabled={data.alertMonitorEnabled} busy={busy} channels={data.channels} occupiedChats={data.alerts.map((alert) => alert.chatId)} change={change} key={`${task.key}:${data.revision}`} onNotify={onNotify} revision={data.revision} value={task.item} /></AlertIncidentsPanel> : <PublisherForm destinations={destinations} busy={busy} change={change} key={`${task.key}:${data.revision}`} value={task.item} />}
       </> : <>
 
         {adding && <ConnectLocalTask busy={busy} change={change} />}
         {taskTab === "alert" && data.alertMonitorEnabled === false && <div className="resource-confirm" role="status">全局告警采集已暂停。本群设置会保留，恢复全局采集后才会生效。</div>}
         {(!taskTab || taskTab === "local") && data.local.issues.map((issue) => <p className="text-sm text-danger" key={issue.id} role="alert">{issue.name}：{issue.message}</p>)}
-        <div className="resource-list divide-y divide-line">{visible.map((item) => <button className="flex w-full items-center gap-3 py-4 text-left transition-colors hover:bg-surface-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-muted" key={item.key} onClick={() => setSelected(item.key)} type="button"><span className="grid size-9 shrink-0 place-items-center rounded-md bg-surface-soft text-muted">{item.kind === "local" ? <Play className="size-4" /> : item.kind === "alert" ? <FileText className="size-4" /> : <Link2 className="size-4" />}</span><span className="min-w-0 flex-1"><span className="block break-words text-sm font-medium text-ink">{item.name}</span><span className="mt-1 block truncate text-xs text-muted">{item.kind === "local" ? item.item.running ? "运行中" : item.item.loaded ? "计划已启用" : "计划已停用" : item.kind === "alert" ? item.item.enabled ? "正在采集" : item.item.groupEnabled && data.alertMonitorEnabled === false ? "本群已开启 · 全局暂停" : "采集已停用" : item.item.chatId}</span></span><ChevronRight className="size-4 shrink-0 text-muted" /></button>)}{!visible.length && <div className="resource-empty"><FileText/><p className="text-sm font-medium text-ink">{heading ? "还没有" + heading[0] : "还没有这类任务"}</p><p className="mt-2 text-sm text-muted">{taskTab === "publisher" ? "配置推送凭据后，已有推送会出现在这里。" : taskTab === "alert" ? "新增告警并选定来源。新告警默认停用。" : "可接入当前用户已有的本机计划。"}</p></div>}</div>
+        <div className="resource-list divide-y divide-line">{visible.map((item) => <button className="flex w-full items-center gap-3 py-4 text-left transition-colors hover:bg-surface-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-muted" key={item.key} onClick={() => setSelected(item.key)} type="button"><span className="grid size-9 shrink-0 place-items-center rounded-md bg-surface-soft text-muted">{item.kind === "local" ? <Play className="size-4" /> : item.kind === "alert" ? <FileText className="size-4" /> : <Link2 className="size-4" />}</span><span className="min-w-0 flex-1"><span className="block break-words text-sm font-medium text-ink">{item.name}</span><span className="mt-1 block truncate text-xs text-muted">{item.kind === "local" ? item.item.running ? "运行中" : item.item.loaded ? "计划已启用" : "计划已停用" : item.kind === "alert" ? item.item.enabled ? "正在采集" : item.item.groupEnabled && data.alertMonitorEnabled === false ? "本群已开启 · 全局暂停" : "采集已停用" : destinations.find(d=>d.id===item.item.chatId)?.name??"目标尾号 "+item.item.chatId.slice(-6)}</span></span><ChevronRight className="size-4 shrink-0 text-muted" /></button>)}{!visible.length && <div className="resource-empty"><FileText/><p className="text-sm font-medium text-ink">{heading ? "还没有" + heading[0] : "还没有这类任务"}</p><p className="mt-2 text-sm text-muted">{taskTab === "publisher" ? "配置推送凭据后，已有推送会出现在这里。" : taskTab === "alert" ? "新增告警并选定来源。新告警默认停用。" : "可接入当前用户已有的本机计划。"}</p></div>}</div>
       </>}
     </div>
   </section>;
@@ -191,11 +209,28 @@ function ReplyMode({ label, value, onValue }: { label: string; value: boolean; o
   ].map((option) => <label className={cn("flex min-h-11 cursor-pointer items-start gap-3 rounded-md border px-3 py-2.5", value === option.requireMention ? "border-line-strong bg-surface-soft" : "border-line")} key={option.id}><input aria-label={option.text} checked={value === option.requireMention} className="mt-1" name="group-reply-mode" onChange={() => onValue(option.requireMention)} type="radio" value={option.id} /><span className="min-w-0"><span className="block text-sm font-medium text-ink">{option.text}</span><span className="mt-1 block text-xs leading-5 text-muted">{option.hint}</span></span></label>)}</fieldset>;
 }
 
-function ChannelForm({ value, change, busy, revision, section, onSection, onDirty }: {
+function ChannelForm({ separate,value, change, busy, revision, section, onSection, onDirty }: { separate?:boolean;
   value: ManagedChannel; change: Change; busy: boolean; revision: string;
   section: ChannelSection; onSection: (section: ChannelSection) => void; onDirty: (dirty: boolean) => void;
 }) {
   const [draft, setDraft] = useState(value);
+  const [chats,setChats]=useState<ManagedChat[]>([]);
+  const [directory,updateDirectory]=useState<ManagedChat[]>([]);
+  const [directoryError,directoryFailed]=useState(false);
+  useEffect(()=>{
+    if(value.channel!=="feishu"||!value.configured||section==="connect")return;
+    let alive=true;
+    void api.managementChats().then(({chats})=>{
+      if(!alive)return;
+      setChats(chats);
+      const ids=[...new Set([...(value.groupAccess??[]).map(g=>g.chat),...value.allowedChats])].slice(0,8);
+      if(section==="replies")return;
+      void Promise.all(ids.map(async id=>(await api.managementMembers(id)).members)).then(lists=>{
+        if(alive)updateDirectory([...new Map(lists.flat().map(m=>[m.id,{...m,name:m.name.trim()}])).values()]);
+      }).catch(()=>{if(alive)directoryFailed(true)});
+    }).catch(()=>{if(alive)directoryFailed(true)});
+    return ()=>{alive=false};
+  },[value,section]);
   const [credentialsDirty, setCredentialsDirty] = useState(false);
   const [ask, decision] = useDecision();
   const [invalidChat, setInvalidChat] = useState<string | null>(null);
@@ -218,21 +253,22 @@ function ChannelForm({ value, change, busy, revision, section, onSection, onDirt
     </div>
     {value.configured ? <form aria-label="渠道访问设置" hidden={section === "connect"} onSubmit={save}>
     <div className="resource-pane" hidden={section !== "members"}>
+    {directoryError&&<p role="status">部分名称暂不可用。请核对连接或按编号编辑。</p>}
     <div className="resource-section-title"><h2>成员准入</h2><span>{draft.administrators.length} 位管理员</span></div>
     <div className="grid gap-5 md:grid-cols-2">
-      <IdList hint={value.channel === "feishu" ? "每行一个 Open ID。具体操作在「协作权限」中按群和项目授权，管理员不继承个人电脑权限。" : "当前机器人的 Telegram 用户 ID。"} label="管理员" onValue={(administrators) => setDraft((s) => ({ ...s, administrators }))} value={draft.administrators} />
-      <IdList hint={value.channel === "feishu" ? "用于私聊准入，不授予管理权限。" : "限制哪些用户可以使用机器人；与聊天范围共同生效。"} label="允许的用户" onValue={(allowedUsers) => setDraft((s) => ({ ...s, allowedUsers }))} value={draft.allowedUsers} />
-      <IdList hint={value.channel === "feishu" ? "每行一个群 ID。多个名单同时生效时只显示交集，未修改名单会保留主机原设置。" : "每行一个聊天 ID。"} label="允许的聊天" onValue={(allowedChats) => setDraft((s) => ({ ...s, allowedChats }))} value={draft.allowedChats} />
-      {value.channel === "feishu" && <IdList label="允许私聊的成员" onValue={(dmAllowlist) => setDraft((s) => ({ ...s, dmAllowlist }))} value={draft.dmAllowlist ?? []} />}
+      <IdList options={value.channel==="feishu"?directory:undefined} hint={value.channel === "feishu" ? "每行一个 Open ID。具体操作在「协作权限」中按群和项目授权，管理员不继承个人电脑权限。" : "当前机器人的 Telegram 用户 ID。"} label="管理员" onValue={(administrators) => setDraft((s) => ({ ...s, administrators }))} value={draft.administrators} />
+      <IdList options={value.channel==="feishu"?directory:undefined} hint={value.channel === "feishu" ? "用于私聊准入，不授予管理权限。" : "限制哪些用户可以使用机器人；与聊天范围共同生效。"} label="允许的用户" onValue={(allowedUsers) => setDraft((s) => ({ ...s, allowedUsers }))} value={draft.allowedUsers} />
+      <IdList options={value.channel==="feishu"?chats:undefined} hint={value.channel === "feishu" ? "每行一个群 ID。多个名单同时生效时只显示交集，未修改名单会保留主机原设置。" : "每行一个聊天 ID。"} label="允许的聊天" onValue={(allowedChats) => setDraft((s) => ({ ...s, allowedChats }))} value={draft.allowedChats} />
+      {value.channel === "feishu" && <IdList options={directory} label="允许私聊的成员" onValue={(dmAllowlist) => setDraft((s) => ({ ...s, dmAllowlist }))} value={draft.dmAllowlist ?? []} />}
     </div>
-    {value.channel === "feishu" && <MemberPicker chatIds={draft.allowedChats} onChoose={(id) => setDraft((s) => ({ ...s, administrators: [...new Set([...s.administrators, id])] }))} />}
+    {value.channel === "feishu" && <MemberPicker chats={chats} chatIds={draft.allowedChats} onChoose={(id) => setDraft((s) => ({ ...s, administrators: [...new Set([...s.administrators, id])] }))} />}
     </div>
     <div className="resource-pane" hidden={section !== "replies"}>
     {value.channel === "feishu" && <div className="grid gap-5 md:grid-cols-2"><Field label="私聊访问"><Choice label="私聊访问" onValue={(dmMode) => setDraft((s) => ({ ...s, dmMode }))} options={[["open", "允许私聊"], ["allowlist", "仅允许指定成员"], ["disabled", "关闭私聊"], ["pair", "配对成员"]]} value={draft.dmMode ?? "open"} /></Field><ReplyMode label="群聊回复模式" onValue={(requireMention) => setDraft((s) => ({ ...s, requireMention }))} value={draft.requireMention ?? true} /></div>}
     {value.channel === "feishu" && <section aria-label="按群设置回复例外" className="grid gap-4 border-t border-line pt-5"><div><h3 className="text-sm font-medium text-ink">按群设置例外</h3><p className="mt-1 text-xs leading-5 text-muted">没有例外的群使用上方模式。同一群按列表顺序取第一个已启用的有效设置；停用或移除后使用其余设置。</p></div>
       {(draft.scenarios ?? []).map((scenario, index) => <div className="grid gap-3 border-l-2 border-line pl-4" key={index}>
         <TextField label={`例外名称 ${index + 1}`} onValue={(name) => setDraft((s) => ({ ...s, scenarios: s.scenarios!.map((v, i) => i === index ? { ...v, name } : v) }))} value={scenario.name} />
-        <IdList label={`例外群 ID ${index + 1}`} onValue={(chats) => setDraft((s) => ({ ...s, scenarios: s.scenarios!.map((v, i) => i === index ? { ...v, chats } : v) }))} value={scenario.chats} />
+        <IdList options={chats} label={`例外群 ID ${index + 1}`} onValue={(chats) => setDraft((s) => ({ ...s, scenarios: s.scenarios!.map((v, i) => i === index ? { ...v, chats } : v) }))} value={scenario.chats} />
         <Choice label={`例外回复模式 ${index + 1}`} onValue={(mode) => setDraft((s) => ({ ...s, scenarios: s.scenarios!.map((v, i) => i === index ? { ...v, requireMention: mode === "inherit" ? undefined : mode === "mention" } : v) }))} options={[["inherit", "使用全局模式"], ["mention", "仅 @ 回复"], ["auto", "自动回复"]]} value={scenario.requireMention === undefined ? "inherit" : scenario.requireMention ? "mention" : "auto"} />
         <div className="flex flex-wrap items-center justify-between gap-3"><label className="flex min-h-11 items-center gap-2 text-sm text-ink"><input checked={scenario.enabled !== false} onChange={(event) => setDraft((s) => ({ ...s, scenarios: s.scenarios!.map((v, i) => i === index ? { ...v, enabled: event.target.checked } : v) }))} type="checkbox" />启用此例外</label><Button aria-label={`移除例外 ${index + 1}`} onClick={() => setDraft((s) => ({ ...s, scenarios: s.scenarios!.filter((_, i) => i !== index) }))} type="button" variant="ghost"><X className="mr-1 size-4" />移除</Button></div>
       </div>)}
@@ -242,11 +278,12 @@ function ChannelForm({ value, change, busy, revision, section, onSection, onDirt
     </div>
     {value.channel === "feishu" && <section className="resource-pane" hidden={section !== "grants"} aria-label="协作权限">
       <h3 className="text-sm font-medium text-ink">协作权限</h3>
-      {!!value.catalog?.length && <div className="grid gap-2 text-sm" aria-label="能力目录">
+      {!separate&&!!value.catalog?.length && <div className="grid gap-2 text-sm" aria-label="能力目录">
         <strong>能力目录</strong>
         {value.catalog.map(item=><p className="break-all" key={item.id}>{item.name} · {item.version} · {item.risk==="read_only"?"只读":"受控写入"} · {item.status==="published"?"已上架":item.status==="disabled"?"已停用":"需重新审核"}</p>)}
       </div>}
-      {value.groupAccess?.map(group => {
+      {separate&&<Button type="button" className="w-fit" variant="outline" onClick={()=>onSection("grants")}>进入协作管理</Button>}
+      {!separate&&value.groupAccess?.map(group => {
         const restrict = async (action: "pause" | "revoke", member?: string) => {
           if (busy || credentialsDirty || accessDirty || (action === "pause" && !group.writes)) return;
           const target = `${group.chat}（${group.environment}）`;
@@ -298,7 +335,7 @@ function ChannelForm({ value, change, busy, revision, section, onSection, onDirt
           </details>
           </div></details>;
       })}
-      <p className="break-all text-xs text-muted">超级管理员由主机指定。{value.superAdmin ?? "未单独指定时，仅已绑定的发布负责人且在管理员名单内可使用个人环境。"}</p>
+      <p className="break-all text-xs text-muted">超级管理员由主机指定。{directory.find(m=>m.id===value.superAdmin)?.name ?? (separate&&value.superAdmin?"姓名待核实 · 尾号 "+value.superAdmin.slice(-6):value.superAdmin) ?? "未单独指定时，仅已绑定的发布负责人且在管理员名单内可使用个人环境。"}</p>
       <TextField label="协作问答模型" hint="填写 provider/model，留空使用 Pi 默认模型。协作问答不加载本机工具。" value={draft.collaborationModel ?? ""} onValue={collaborationModel => setDraft(s => ({ ...s, collaborationModel }))} />
       <details className="resource-disclosure">
       <summary><strong>项目授权</strong><span>{draft.feishuGrants?.length ?? 0} 条</span></summary>
@@ -330,7 +367,7 @@ function ChannelForm({ value, change, busy, revision, section, onSection, onDirt
   </form> : <p className="mt-4 text-sm leading-6 text-muted">保存凭据后可设置成员和聊天范围，再应用连接。</p>}</div></div>;
 }
 
-function MemberPicker({ chatIds, onChoose, role = "管理员" }: { chatIds: string[]; onChoose: (id: string) => void; role?: string }) {
+function MemberPicker({ chats,chatIds, onChoose, role = "管理员" }: {chats:ManagedChat[]; chatIds: string[]; onChoose: (id: string) => void; role?: string }) {
   const [members, setMembers] = useState<Array<{ id: string; name: string }>>([]);
   const [busy, setBusy] = useState(false), [error, setError] = useState<string | null>(null);
   const [chat, setChat] = useState(chatIds[0] ?? "");
@@ -340,7 +377,7 @@ function MemberPicker({ chatIds, onChoose, role = "管理员" }: { chatIds: stri
     catch (caught) { setError(caught instanceof Error ? caught.message : "成员读取失败"); }
     finally { setBusy(false); }
   }
-  return <details className="resource-disclosure"><summary>从飞书群成员选择{role}</summary><div className="grid gap-3"><div className="flex flex-wrap gap-2"><input aria-label="读取成员的群 ID" className={cn(inputClass, "min-w-0 flex-1")} onChange={(event) => setChat(event.target.value)} value={chat} /><Button disabled={!chat || busy} onClick={() => void read()} type="button" variant="outline"><Users className="mr-1 size-4" />{busy ? "读取中…" : "读取成员"}</Button></div><p className="text-xs text-muted">只读取已配置群中的本应用身份，选择后仍需保存设置。</p>{error && <p className="text-sm text-danger" role="alert">{error}</p>}<div className="flex max-h-52 flex-wrap gap-2 overflow-y-auto">{members.map((member) => <Button key={member.id} onClick={() => onChoose(member.id)} size="sm" title={member.id} type="button" variant="outline"><Plus className="mr-1 size-3" />{member.name}</Button>)}</div></div></details>;
+  return <details className="resource-disclosure"><summary>从飞书群成员选择{role}</summary><div className="grid gap-3"><div className="flex flex-wrap gap-2">{chats.length>0&&<Choice label="读取成员的群" options={chats.map(x=>[x.id,x.name])} value={chat} onValue={id=>{setMembers([]);setChat(id)}}/>}<input aria-label="读取成员的群 ID" className={cn(inputClass, "min-w-0 flex-1")} onChange={(event) => {setMembers([]);setChat(event.target.value)}} type={chats.length?"hidden":"text"} value={chat} /><Button disabled={!chat || busy} onClick={() => void read()} type="button" variant="outline"><Users className="mr-1 size-4" />{busy ? "读取中…" : "读取成员"}</Button></div><p className="text-xs text-muted">只读取已配置群中的本应用身份，选择后仍需保存设置。</p>{error && <p className="text-sm text-danger" role="alert">{error}</p>}<div className="flex max-h-52 flex-wrap gap-2 overflow-y-auto">{members.map((member) => <Button key={member.id} onClick={() => onChoose(member.id)} size="sm" title={member.id} type="button" variant="outline"><Plus className="mr-1 size-3" />{member.name}</Button>)}</div></div></details>;
 }
 
 function MemberChoices({ label, role, members, value, onValue }: { label: string; role: string; members: Array<{ id: string; name: string }>; value: string[]; onValue: (ids: string[]) => void }) {
@@ -468,9 +505,9 @@ function RuleEditor({ chatId, revision, onNotify }: { chatId: string; revision: 
   return <section aria-label="告警规则维护" className="resource-rule grid gap-3 border-t border-line pt-5"><h3 className="text-base font-medium text-ink">规则维护</h3><p className="text-xs leading-5 text-muted">沿用 SKILL.md 与包内相对引用。保存有版本校验和加密备份；规则修改不自动执行任何业务动作。</p>{error && <p className="text-sm text-danger" role="alert">{error}</p>}{backup && <p className="break-all text-xs leading-5 text-muted" role="status">修改前的加密备份：{backup}</p>}{rule?.issues?.length ? <p className="text-sm text-danger" role="alert">规则需要修正：{rule.issues.join("；")}</p> : null}{rule && <><Choice label="规则文件" onValue={(file) => void read(file)} options={rule.files.map((file) => [file, file])} value={rule.relative} /><textarea aria-label="规则内容" className={cn(inputClass, "min-h-80 resize-y font-mono text-xs leading-6")} disabled={busy} readOnly={rule.readOnly} onChange={(event) => setContent(event.target.value)} value={content} />{rule.readOnly ? <p className="text-xs text-muted">持续结案规则在这里只读。请在 CodeBridge 主机使用 <code>codebridge closure-rule</code> 预检、保存或停用。</p> : <Button className="w-fit" disabled={busy || content === rule.content} onClick={() => void save()} type="button" variant="outline"><Check className="mr-1 size-4" />{busy ? "保存中…" : "保存规则"}</Button>}</>}</section>;
 }
 
-function PublisherForm({ value, change, busy }: { value: ManagedPublisher; change: Change; busy: boolean }) {
+function PublisherForm({ destinations,value, change, busy }: {destinations:ManagedChat[]; value: ManagedPublisher; change: Change; busy: boolean }) {
   const [draft, setDraft] = useState(value);
-  return <form className="resource-panel resource-panel-body grid gap-5" onSubmit={(event) => { event.preventDefault(); void change(`/publishers/${encodeURIComponent(value.label)}`, "PATCH", draft).catch(() => {}); }}><TextField hint="飞书群 ID 或 telegram: 加聊天 ID。" label="推送目标" onValue={(chatId) => setDraft((s) => ({ ...s, chatId }))} value={draft.chatId} /><TextField label="话题（可选）" onValue={(topicId) => setDraft((s) => ({ ...s, topicId }))} value={draft.topicId ?? ""} /><fieldset className="grid gap-3"><legend className="mb-2 text-sm font-medium text-ink">允许发送</legend>{[["markdown", "文字与报告"], ["mention", "原生 @ 提醒"], ["file", "文件附件"]].map(([id, name]) => <label className="flex items-center gap-2 text-sm text-ink" key={id}><input checked={draft.routes.includes(id!)} onChange={(event) => setDraft((s) => ({ ...s, routes: event.target.checked ? [...s.routes, id!] : s.routes.filter((v) => v !== id) }))} type="checkbox" />{name}</label>)}</fieldset><p className="text-sm leading-6 text-muted">保存保留原凭据，不需要修改现有推送脚本。发送方不能自行改变收件目标。</p><Button className="w-fit" disabled={busy || !draft.routes.length} type="submit" variant="secondary"><Save className="mr-2 size-4" />{busy ? "保存中…" : "保存推送设置"}</Button></form>;
+  return <form className="resource-panel resource-panel-body grid gap-5" onSubmit={(event) => { event.preventDefault(); void change(`/publishers/${encodeURIComponent(value.label)}`, "PATCH", draft).catch(() => {}); }}>{destinations.length>0&&<Field label="选择飞书目标群"><Choice label="选择飞书目标群" value={draft.chatId} options={destinations.map(x=>[x.id,x.name])} onValue={chatId=>setDraft(s=>({...s,chatId,topicId:""}))}/></Field>}<TextField hint="飞书群 ID 或 telegram: 加聊天 ID。" label="推送目标" onValue={(chatId) => setDraft((s) => ({ ...s, chatId }))} value={draft.chatId} /><TextField label="话题（可选）" onValue={(topicId) => setDraft((s) => ({ ...s, topicId }))} value={draft.topicId ?? ""} /><fieldset className="grid gap-3"><legend className="mb-2 text-sm font-medium text-ink">允许发送</legend>{[["markdown", "文字与报告"], ["mention", "原生 @ 提醒"], ["file", "文件附件"]].map(([id, name]) => <label className="flex items-center gap-2 text-sm text-ink" key={id}><input checked={draft.routes.includes(id!)} onChange={(event) => setDraft((s) => ({ ...s, routes: event.target.checked ? [...s.routes, id!] : s.routes.filter((v) => v !== id) }))} type="checkbox" />{name}</label>)}</fieldset><p className="text-sm leading-6 text-muted">保存保留原凭据，不需要修改现有推送脚本。发送方不能自行改变收件目标。</p><Button className="w-fit" disabled={busy || !draft.routes.length} type="submit" variant="secondary"><Save className="mr-2 size-4" />{busy ? "保存中…" : "保存推送设置"}</Button></form>;
 }
 
 function ConnectLocalTask({ change, busy }: { change: Change; busy: boolean }) {
@@ -481,7 +518,12 @@ function ConnectLocalTask({ change, busy }: { change: Change; busy: boolean }) {
 }
 
 function LocalTaskForm({ value, change, busy }: { value: ManagedLocalTask; change: Change; busy: boolean }) {
+  const [confirmDetach,detachDialog]=useDecision();
   const [calendar, setCalendar] = useState(value.calendar), [interval, setInterval] = useState(value.interval?.toString() ?? "");
   const updateTime = (index: number, key: keyof ManagedCalendar, text: string) => setCalendar((current) => current.map((time, i) => { if (i !== index) return time; const next = { ...time }; if (!text.trim()) delete next[key]; else next[key] = Number(text); return next; }));
-  return <div className="resource-panel resource-panel-body grid gap-6"><dl className="resource-facts"><div><dt className="text-xs text-muted">执行入口</dt><dd className="mt-1 break-all font-mono text-xs">{value.command}</dd></div><div><dt className="text-xs text-muted">最近一次退出</dt><dd className="mt-1">{value.running ? "正在运行" : value.lastExitCode === null ? "尚无退出记录" : value.lastExitCode === 0 ? "正常结束" : `退出码 ${value.lastExitCode}`}</dd></div></dl><div className="flex flex-wrap gap-2"><Button disabled={busy || value.running} onClick={() => void change(`/local/${value.id}/${value.loaded ? "disable" : "enable"}`, "POST", { revision: value.revision }).catch(() => {})} variant="outline">{value.loaded ? <Pause className="mr-1 size-4" /> : <Play className="mr-1 size-4" />}{value.loaded ? "停用计划" : "启用计划"}</Button><Button disabled={busy || value.running || !value.loaded} onClick={() => void change(`/local/${value.id}/run`, "POST", { revision: value.revision }).catch(() => {})} variant="secondary"><Play className="mr-1 size-4" />{value.running ? "运行中" : "运行一次"}</Button></div><form className="grid gap-4 border-t border-line pt-5" onSubmit={(event) => { event.preventDefault(); void change(`/local/${value.id}/schedule`, "PUT", { revision: value.revision, calendar, interval: interval.trim() ? Number(interval) : null }).catch(() => {}); }}><h3 className="text-base font-medium text-ink">执行时间</h3><p className="text-xs leading-5 text-muted">使用这台 Mac 的系统时区。日历和间隔二选一；保存会重新加载空闲计划，原计划设置可能触发一次运行。原参数、环境与脚本保留。</p>{calendar.map((time, index) => <div className="flex flex-wrap items-end gap-2" key={index}>{[["Hour", "小时", 23], ["Minute", "分钟", 59], ["Weekday", "星期（0=日）", 7], ["Day", "日期", 31], ["Month", "月份", 12]].map(([field, label, max]) => <label className="grid w-24 gap-1 text-xs text-muted" key={field}>{label}<input aria-label={`${label} ${index + 1}`} className={inputClass} max={max} min={field === "Day" || field === "Month" ? 1 : 0} onChange={(event) => updateTime(index, field as keyof ManagedCalendar, event.target.value)} placeholder="不限" type="number" value={time[field as keyof ManagedCalendar] ?? ""} /></label>)}<Button aria-label={`移除时间 ${index + 1}`} onClick={() => setCalendar((times) => times.filter((_, i) => i !== index))} type="button" variant="ghost"><X className="size-4" /></Button></div>)}<Button className="w-fit" disabled={Boolean(interval)} onClick={() => setCalendar((times) => [...times, { Hour: 9, Minute: 0 }])} size="sm" type="button" variant="outline"><Plus className="mr-1 size-3" />添加时间</Button><TextField hint="不使用日历时可设置间隔，最少60秒。" label="运行间隔（秒，可选）" onValue={setInterval} value={interval} /><Button className="w-fit" disabled={busy || value.running || Boolean(calendar.length && interval)} type="submit" variant="secondary"><Save className="mr-1 size-4" />{busy ? "保存中…" : "保存并应用计划"}</Button></form></div>;
+  return <div className="resource-panel resource-panel-body grid gap-6">{detachDialog}
+    <Button className="justify-self-end" variant="outline" disabled={busy||value.running} onClick={async()=>{
+      if(await confirmDetach({title:"从工作台移除管理？",detail:value.name+" 的系统文件和调度保持不变。需要停止运行时请先停用计划。",confirmLabel:"移除管理",danger:true})!==null)
+        await change("/local/"+value.id+"/detach","POST",{revision:value.revision}).catch(()=>{});
+    }}>移除管理</Button><dl className="resource-facts"><div><dt className="text-xs text-muted">执行入口</dt><dd className="mt-1 break-all font-mono text-xs">{value.command}</dd></div><div><dt className="text-xs text-muted">最近一次退出</dt><dd className="mt-1">{value.running ? "正在运行" : value.lastExitCode === null ? "尚无退出记录" : value.lastExitCode === 0 ? "正常结束" : `退出码 ${value.lastExitCode}`}</dd></div></dl><div className="flex flex-wrap gap-2"><Button disabled={busy || value.running} onClick={() => void change(`/local/${value.id}/${value.loaded ? "disable" : "enable"}`, "POST", { revision: value.revision }).catch(() => {})} variant="outline">{value.loaded ? <Pause className="mr-1 size-4" /> : <Play className="mr-1 size-4" />}{value.loaded ? "停用计划" : "启用计划"}</Button><Button disabled={busy || value.running || !value.loaded} onClick={() => void change(`/local/${value.id}/run`, "POST", { revision: value.revision }).catch(() => {})} variant="secondary"><Play className="mr-1 size-4" />{value.running ? "运行中" : "运行一次"}</Button></div><form className="grid gap-4 border-t border-line pt-5" onSubmit={(event) => { event.preventDefault(); void change(`/local/${value.id}/schedule`, "PUT", { revision: value.revision, calendar, interval: interval.trim() ? Number(interval) : null }).catch(() => {}); }}><h3 className="text-base font-medium text-ink">执行时间</h3><p className="text-xs leading-5 text-muted">使用这台 Mac 的系统时区。日历和间隔二选一；保存会重新加载空闲计划，原计划设置可能触发一次运行。原参数、环境与脚本保留。</p>{calendar.map((time, index) => <div className="flex flex-wrap items-end gap-2" key={index}>{[["Hour", "小时", 23], ["Minute", "分钟", 59], ["Weekday", "星期（0=日）", 7], ["Day", "日期", 31], ["Month", "月份", 12]].map(([field, label, max]) => <label className="grid w-24 gap-1 text-xs text-muted" key={field}>{label}<input aria-label={`${label} ${index + 1}`} className={inputClass} max={max} min={field === "Day" || field === "Month" ? 1 : 0} onChange={(event) => updateTime(index, field as keyof ManagedCalendar, event.target.value)} placeholder="不限" type="number" value={time[field as keyof ManagedCalendar] ?? ""} /></label>)}<Button aria-label={`移除时间 ${index + 1}`} onClick={() => setCalendar((times) => times.filter((_, i) => i !== index))} type="button" variant="ghost"><X className="size-4" /></Button></div>)}<Button className="w-fit" disabled={Boolean(interval)} onClick={() => setCalendar((times) => [...times, { Hour: 9, Minute: 0 }])} size="sm" type="button" variant="outline"><Plus className="mr-1 size-3" />添加时间</Button><TextField hint="不使用日历时可设置间隔，最少60秒。" label="运行间隔（秒，可选）" onValue={setInterval} value={interval} /><Button className="w-fit" disabled={busy || value.running || Boolean(calendar.length && interval)} type="submit" variant="secondary"><Save className="mr-1 size-4" />{busy ? "保存中…" : "保存并应用计划"}</Button></form></div>;
 }

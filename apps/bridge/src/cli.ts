@@ -604,6 +604,8 @@ program
       : undefined;
     const sessionCatalogApp = createSessionApp(
       {
+        trashFile: path.join(dataDir,"session-trash.json"),
+        relatedTasks: () => taskStore.sessionLinks(),
         catalog: sessionCatalog,
         agents: () => registry.list(),
         agentRegistry: registry,

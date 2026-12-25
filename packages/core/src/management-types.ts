@@ -6,9 +6,15 @@ export interface ManagedChannelConnection {
 export interface ChannelVerification { valid: true; identity: string; message: string }
 /** Public contracts only. Values are loaded from private per-host runtime configuration. */
 export interface ManagedChannel {
-  catalog?: Array<{id:string;name:string;status:string;version:string;risk:string}>;
+  catalog?: Array<{epoch?:number;id:string;name:string;status:string;version:string;risk:string;
+    summary?: string; environments?:string[]; confirmation?:string; privatePreview?:boolean;
+    visibility?:string; adapter?:string; phases?:string[]; parameters?:string[]; aliases?:string[]}>;
   groupAccess?: Array<{
     grantVersion?:number;
+    temporary?: Array<{id:string;grantedBy:string;expiresAt:number}>;
+    effectiveRules?:Record<string, Record<string,{readOnly:boolean;confirm:string}>>;
+    denied?: Record<string,string[]>;
+    direct?: Record<string,string[]>;
     chat: string; environment: string; writes: boolean; defaults: string[];
     users: Array<{ id: string; effective: string[] }>;
     audit: Array<{ actor: string; action: string; state: string; at: number; confirmedBy?: string }>;
