@@ -1,5 +1,7 @@
 # CodeBridge Orchestration 设计基线
 
+下一版开发从[架构与实施方案](next-version.md)开始。该文档给出可扩展的 Agent、渠道、Slack 本人私聊及后续工作事项迁移的验收顺序，区分已实现能力和计划能力。
+
 本目录是架构与产品设计资料，不能将设计条目直接当作 npm 已交付功能；当前状态见[交付状态](../release-status.md)，渠道推送、身份和告警管理目标见[产品规划](../zh-CN/channel-automation-roadmap.md)。
 
 状态：Session-first 架构规范；当前运行时仍使用 WorkItem/Run 作为内部持久化和兼容 API，Web 的目标入口是 Agent 分组下的 Session，Workflow 是与 Agents 平级的可选资源。
