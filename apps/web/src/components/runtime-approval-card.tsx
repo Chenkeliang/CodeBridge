@@ -1,4 +1,4 @@
-import { Check, Clock3, ShieldAlert, X } from "lucide-react";
+import { Check, Clock3, ShieldAlert, X } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import type { TimelineBlockView } from "@/lib/types";
 import { cn } from "@/lib/utils";

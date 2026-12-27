@@ -1,5 +1,5 @@
 import { useCallback, useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowUpRight, ChevronRight, RefreshCw, Settings2, RadioTower } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, ChevronRight, RefreshCw, Settings2, RadioTower } from "@/components/icons";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { TaskError, TaskSelect, taskDate, useTaskResource } from "@/components/task-ui";

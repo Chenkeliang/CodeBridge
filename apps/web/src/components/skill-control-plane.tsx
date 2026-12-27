@@ -18,7 +18,7 @@ import {
   RefreshCw,
   Search,
   X,
-} from "lucide-react";
+} from "@/components/icons";
 import { BrandAgentIcon } from "@/components/brand-agent-icon";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api } from "@/lib/api";
@@ -81,7 +81,11 @@ export function SkillControlPlanePage({ onNotify }: {
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    let live = true;
+    queueMicrotask(() => { if (live) void load(); });
+    return () => { live = false; };
+  }, [load]);
 
   const filtered = useMemo(() => {
     const normalized = query.trim().toLowerCase();
@@ -196,7 +200,7 @@ export function SkillControlPlanePage({ onNotify }: {
   return <section aria-label="Skill 管理" className="resource-page flex min-h-0 flex-1 flex-col overflow-hidden">
     <header className="resource-heading">
       <div className="min-w-0">
-        <h1 className={cn("truncate font-brand text-xl font-normal tracking-tight", "text-ink")}>Skill 管理</h1><p className="mt-1 text-sm leading-6 text-muted">查看本机能力，管理 Agent 的可见范围。</p>
+        <h1 className={cn("truncate font-brand text-xl font-normal tracking-tight", "text-ink")}>Skills</h1><p className="mt-1 text-sm leading-6 text-muted">查看本机能力，管理 Agent 的可见范围。</p>
       </div>
       <div className="flex shrink-0 gap-2">
         <button aria-label="重新扫描 Skill" className={actionClass(false)} disabled={loading} onClick={() => void load()} title="重新扫描 Skill" type="button">
@@ -211,12 +215,12 @@ export function SkillControlPlanePage({ onNotify }: {
     <div className="resource-content resource-scroll min-h-0 overflow-x-hidden overflow-y-auto">
       {error && <div className={cn("mb-4 flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs", "bg-danger-soft text-danger border-line-strong")} role="alert"><AlertTriangle className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 flex-1">{error}</span><button aria-label="关闭错误" onClick={() => setError(null)} type="button"><X className="size-3.5" /></button></div>}
 
-      <div className="resource-metrics mb-5">
+      <details className="cb-skill-stats"><summary>技能概况 <ChevronRight size={14}/></summary><div className="resource-metrics mb-5">
         <Metric label="技能目录" note={`${snapshot?.summary.sources ?? 0} 类来源`} value={snapshot?.summary.total ?? 0} />
         <Metric label="目录投影" note="含 Agent 原生目录" value={snapshot?.summary.linked ?? 0} />
         <Metric label="目标 Agent" note="运行环境" value={snapshot?.targets.length ?? 0} />
         <Metric label="需要处理" note="冲突与断链" tone="warning" value={snapshot?.summary.issues ?? 0} />
-      </div>
+      </div></details>
 
       <nav aria-label="Skill 管理视图" className="resource-tabs mb-5">
         {([
@@ -331,11 +335,14 @@ function SkillCard({ skill, agents, onSelect }: DistributionProps & { onSelect: 
   const issueCount = skill.targets.filter((target) => target.state === "conflict" || target.state === "broken").length
     + (skill.can_apply ? 0 : 1);
   return <button className="resource-skill" aria-haspopup="dialog" onClick={() => onSelect(skill)} type="button">
-    <div className="flex min-w-0 items-start gap-3"><span className="resource-icon"><BookOpen className="size-4" /></span><div className="min-w-0 flex-1"><h2 className={cn("truncate text-sm font-semibold", "text-ink")}>{skill.name}</h2><p className={cn("mt-0.5 truncate font-mono text-xs", "text-faint")}>{SOURCE_LABELS[skill.source_kind]} · {shortPath(skill.source_path)}</p></div><StatePill issue={issueCount > 0} label={issueCount ? `${issueCount} 项异常` : "正常"} /></div>
-    <p className={cn("my-4 line-clamp-2 min-h-10 text-xs leading-5", "text-muted")}>{skill.description || "未提供说明"}</p>
-    <div className="flex flex-wrap gap-1.5">{skill.tags.slice(0, 4).map((tag) => <span className="resource-tag" key={tag}>{tag}</span>)}</div>
-    <div className="agent-footer"><span>{globalStateLabel(skill.global_state)}</span><span>分发详情 <ChevronRight size={13}/></span></div>
+    <span className="resource-icon"><BookOpen size={18}/></span>
+    <span className="cb-skill-copy" title={SOURCE_LABELS[skill.source_kind]+" · "+shortPath(skill.source_path)}>
+      <strong>{skill.name}</strong>
+      <small>{skill.description || SOURCE_LABELS[skill.source_kind] + " · " + shortPath(skill.source_path)}</small>
+    </span>
+    <StatePill issue={issueCount>0} label={issueCount ? `${issueCount} 项异常` : globalStateLabel(skill.global_state)}/>
     <SkillDistribution skill={skill} agents={agents}/>
+    <ChevronRight size={15}/>
   </button>;
 }
 

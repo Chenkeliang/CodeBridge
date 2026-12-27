@@ -183,7 +183,7 @@ const approvals: ApprovalRecord[] = [{
 }];
 
 const stateShowcase: Array<{ title: string; node: React.ReactNode }> = [
-  { title: "加载中（像素 skeleton）", node: <LoadingConversation /> },
+  { title: "加载中（读取会话）", node: <LoadingConversation /> },
   { title: "进行中的 Work（实时计时 + 呼吸节点）", node: <ProjectionItem approvals={[]} cwd="/Users/demo/projects/codebridge" item={runningWork} onApproval={async () => undefined} /> },
   { title: "错误", node: <ProjectionItem approvals={[]} cwd={null} item={{ kind: "error", content: "会话流中断：SSE 连接超时", fatal: false, runId: "r2" }} onApproval={async () => undefined} /> },
   { title: "已解决的审批", node: <ProjectionItem approvals={[{ ...approvals[0]!, status: "granted" }]} cwd={null} item={{ kind: "approval", requestId: "ap1", title: "允许写入文件", runId: "r1" }} onApproval={async () => undefined} /> },
@@ -244,6 +244,7 @@ export function DesignPreview() {
       onToggleArchived={noop}
       onUpdateSession={noopAsync}
     />}
+    <div className={area==="agents" ? "cb-desk" : "contents"}>
     <main className={cn("relative flex min-h-0 min-w-0 flex-col overflow-hidden", "bg-canvas text-ink")}>
       {area === "agents" && <SessionHeader
         agent={agent}
@@ -260,7 +261,7 @@ export function DesignPreview() {
         onTogglePanel={() => setPanelOpen((current) => !current)}
         onUpdate={noop}
       />}
-      {area === "skills" ? <SkillControlPlanePage onNotify={noop} /> : <section aria-label="预览对话" className="min-h-0 flex-1 overflow-y-auto px-8 pt-7">
+      {area === "skills" ? <SkillControlPlanePage onNotify={noop} /> : <section aria-label="预览对话" className="cb-examples min-h-0 flex-1 overflow-y-auto pt-7">
         {new URLSearchParams(window.location.search).get("state") === "states" ? (
           <div className="mx-auto grid w-full max-w-[880px] gap-8 pb-7">
             {stateShowcase.map((block) => <div key={block.title}><p className={cn("mb-2 text-xs font-semibold uppercase tracking-[0.1em]", "text-faint")}>{block.title}</p>{block.node}</div>)}
@@ -271,7 +272,7 @@ export function DesignPreview() {
           </div>
         )}
       </section>}
-      {area !== "skills" && <footer className="px-8 pb-5 pt-3">
+      {area !== "skills" && <footer className="cb-examples pb-5 pt-3">
         <div className="mx-auto w-full max-w-[880px]">
           <Composer
             attachments={[]}
@@ -314,6 +315,7 @@ export function DesignPreview() {
         </div>
       </footer>}
     </main>
+    </div>
     {paletteOpen && <CommandPalette agents={agents} canCreate onClose={() => setPaletteOpen(false)} onCreateSession={noop} onSelectAgent={setActiveAgent} onSelectSession={(value) => setActiveSession(value.session_id)} onToggleTheme={() => setTheme((current) => current === "paper" ? "carbon" : "paper")} sessions={agentSessions} />}
   </div>;
 }

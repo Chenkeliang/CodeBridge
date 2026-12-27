@@ -1,4 +1,4 @@
-import { Bot, Code2, MousePointer2, Sparkles } from "lucide-react";
+import { Bot, Code2, MousePointer2, Sparkles } from "@/components/icons";
 
 const icons = {
   pi: Sparkles,

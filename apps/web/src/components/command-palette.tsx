@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useMemo, useState, type KeyboardEvent } from "react";
 import { WorkspaceIcon } from "./workspace-icon";
-import { ArrowDown, ArrowUp, CornerDownLeft, Search, Terminal, Zap } from "lucide-react";
+import { ArrowDown, ArrowUp, CornerDownLeft, Search, Terminal, Zap } from "@/components/icons";
 import { BrandAgentIcon } from "@/components/brand-agent-icon";
 import type { AgentProfile, AgentSession } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -38,6 +38,7 @@ const shortcuts: Array<[PanelArea, string, string, WorkbenchTarget]> = [
   ["tasks", "本地计划", "本机计划 本机任务 本地任务 计划任务", {taskTab:"local"}],
   ["tasks", "推送", "群推送 推送器 推送目标 发布器", {taskTab:"publisher"}],
   ["tasks", "告警群管理", "群告警 告警群 报警 告警规则 负责人 案件 群监控", {taskTab:"alert"}],
+  ["agents", "会话回收站", "删除 恢复 清理", {trash:true}],
   ["agents", "已归档会话", "历史会话 归档 存档", {archived:true}],
 ];
 
@@ -65,7 +66,8 @@ export function CommandPalette({ agents, sessions, canCreate, onClose, onSelectA
     const all: PaletteItem[] = [
       ...((onArea ? Object.keys(areaLabels) : []) as PanelArea[]).map(id => ({
         id: "page:" + id, area:id, group: "导航", title: areaLabels[id],
-        keywords: id === "settings" ? "供应商 显示 密度 配置 默认" : id === "skills" ? "技能 分配" : id === "inbox" ? "审批 异常" : "",
+        keywords: id === "personal" ? "飞书 私聊 文档 提及 @我 我的任务 拟稿 回复 审核 提醒" :
+          id === "settings" ? "供应商 显示 密度 配置 默认" : id === "skills" ? "技能 分配" : id === "inbox" ? "审批 异常" : "",
         run: () => onArea?.(id),
       })),
       ...(onArea ? shortcuts.map(([area,title,keywords,target])=>({
@@ -80,12 +82,14 @@ export function CommandPalette({ agents, sessions, canCreate, onClose, onSelectA
       })),
       ...sessions.filter(session => !session.archived_at || query.trim()).map((session) => ({
         id: `session:${session.session_id}`,
-        group: session.archived_at ? "已归档会话" : "会话",
-        title: session.title || "未命名 Session",
-        hint: (session.archived_at ? "已归档 · " : "") + relativeTime(session.updated_at),
+        group: session.trashed ? "回收站" : session.archived_at ? "已归档会话" : "会话",
+        keywords: [session.agent_id,session.source_label,session.related_task?.name,session.cwd].filter(Boolean).join(" "),
+        title: session.title || "未命名会话",
+        hint: [session.trashed?"已删除":session.archived_at?"已归档":null, session.source_label, session.cwd?.split("/").filter(Boolean).at(-1),
+          relativeTime(session.updated_at)].filter(Boolean).join(" · "),
         run: () => onSelectSession(session),
       })),
-      ...(canCreate ? [{ id: "action:new", group: "操作", title: "新建 Session", hint: "⌘N", run: onCreateSession }] : []),
+      ...(canCreate ? [{ id: "action:new", group: "操作", title: "新建会话", hint: "⌘N", run: onCreateSession }] : []),
       { id: "action:theme", group: "操作", title: "切换主题", hint: "", run: onToggleTheme },
     ];
     const terms = query.toLowerCase().trim().split(/\s+/);
@@ -122,7 +126,7 @@ export function CommandPalette({ agents, sessions, canCreate, onClose, onSelectA
           return <Fragment key={item.id}>{header}<button aria-selected={itemIndex === index} className={cn("flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm", "text-ink", itemIndex === index ? "bg-surface-soft" : "")} onClick={() => { onClose(); item.run(); }} onMouseEnter={() => setIndex(itemIndex)} ref={itemIndex === index ? (node) => node?.scrollIntoView?.({ block: "nearest" }) : undefined} type="button">
             {item.area ? <WorkspaceIcon area={item.area}/> : item.id.startsWith("agent:") ? <BrandAgentIcon agentId={item.id.slice(6)} className="size-3.5 shrink-0" /> : item.id.startsWith("session:") ? <Terminal className={cn("size-3.5 shrink-0", "text-muted")} /> : <Zap className={cn("size-3.5 shrink-0", "text-muted")} />}
             <span className="min-w-0 flex-1 truncate">{item.title}</span>
-            {item.hint && <span className={cn("shrink-0 font-mono text-xs", "text-faint")}>{item.hint}</span>}
+            {item.hint && <span className={cn("max-w-[43%] truncate font-mono text-xs", "text-faint")} title={item.hint}>{item.hint}</span>}
           </button></Fragment>;
         })}
         {items.length === 0 && <div className={cn("px-3 py-8 text-center text-xs", "text-muted")}>没有找到对应功能或会话，试试「告警」「权限」或「计划」。</div>}

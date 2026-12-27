@@ -1,4 +1,4 @@
-import { ListOrdered, Play } from "lucide-react";
+import { ListOrdered, Play } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import type { SessionRuntimeView, SessionTurnView } from "@/lib/types";
 

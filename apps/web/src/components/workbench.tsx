@@ -1,6 +1,6 @@
 import { canonicalSlashCommand, parseNativeSessionCommand } from "@codebridge/core/native-session-command";
 import { TaskWorkspace } from "@/components/task-workspace";
-import type { TaskAttentionItem } from "@codebridge/core";
+import type { TaskAttentionItem, WorkbenchProject, WorkbenchSpace, WorkbenchEdit, WorkbenchSidebar } from "@codebridge/core";
 import { TaskAttentionPage, type AttentionListPosition } from "@/components/task-attention-page";
 import type { TaskLocation } from "@/components/agent-tasks-page";
 import { CollaborationPage } from "./collaboration-page";
@@ -32,6 +32,13 @@ import {
   type Theme,
 } from "@/components/workbench-shared";
 import { api } from "@/lib/api";
+import { useWorkspace } from "@/lib/use-workspace";
+import { useConversationDrafts } from "@/lib/use-conversation-drafts";
+import { WorkspaceEditor } from "./workspace-editor";
+import { WorkspaceSidebar } from "./workspace-sidebar";
+import { Mascot } from "./pixel-mark";
+import { Popover, PopoverTrigger, PopoverContent } from "./ui/popover";
+import { Activity, Check, Folder, FileText, Plus } from "./icons";
 import { SessionConnection } from "@/lib/session-connection";
 import { sessionViewStore, useSessionView } from "@/lib/session-store";
 import { submitSessionMessage } from "@/lib/submit-session-message";
@@ -63,14 +70,21 @@ import { Overview } from "./overview";
 import { SystemConfig } from "./system-config";
 import "./console.css";
 import "./interactions.css";
-import { ArrowLeft, ChevronDown, X } from "lucide-react";
+import "./workspace-pages.css";
+import { ArrowLeft, ChevronDown, X } from "@/components/icons";
+import { usePersonalDue } from "./use-personal-due";
 import {
+  lazy, Suspense,
   useCallback,
   useEffect,
+  useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+
+const PersonalPage = lazy(() => import("./personal-page"));
 
 const WORKBENCH_READ_COMMANDS: AgentCommand[] = [
   { name: "context", description: "查看上下文占用" },
@@ -95,6 +109,7 @@ export function Workbench() {
   const [listPosition, setListPosition] = useState<AttentionListPosition>();
   const navigation = useRef(0);
   const [inboxCount, setInboxCount] = useState<number | null>(null);
+  const [personalDue, updatePersonalDue] = usePersonalDue(area);
   const [taskLocation, setTaskLocation] = useState<TaskLocation | null>(null);
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [defaultAgentId, setDefaultAgentId] = useState<string | null>(null);
@@ -112,9 +127,23 @@ export function Workbench() {
   const [approvalStatusOverrides, setApprovalStatusOverrides] = useState<Record<string, RuntimeApprovalStatus>>({});
   const [panelOpen, setPanelOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [draft, setDraft] = useState("");
+  const workspace = useWorkspace(sessions, selectedSessionId);
+  const { receive: receiveWorkspace } = workspace;
+  const draftKey = selectedSessionId ?? JSON.stringify([workspace.choice?.spaceId ?? workspace.space.id,
+    workspace.choice?.projectId, selectedAgentId]);
+  const { draft, setDraft, attachments, setAttachments, pending, recover, forget } = useConversationDrafts(draftKey);
+  const needsProject = workspace.space.id !== workspace.home.id && !workspace.project?.cwd;
+  const [addingProject, setAddingProject] = useState(false);
+  const [drawer, setDrawer] = useState(false);
+  const closeDrawer = useCallback(()=>setDrawer(false), []);
+  const [pathMenu, setPathMenu] = useState(false);
+  const [agentMenu, setAgentMenu] = useState(false);
+  const explicitNew = useRef(false);
+  const creationKeys = useRef(new Map<string, string>());
+  const workspaceRequests = useRef(0);
+  const listRequests = useRef(0);
+  const lastOpened = useRef(new Map<string, string>());
   const [nativeComposerEpoch, setNativeComposerEpoch] = useState(0);
-  const [attachments, setAttachments] = useState<MessageAttachmentInput[]>([]);
   const [sending, setSending] = useState(false);
   const pendingSubmissionKey = useRef<string | null>(null);
   const compactRequests = useRef(new Map<string, string>());
@@ -129,7 +158,7 @@ export function Workbench() {
   const [pickingDirectory, setPickingDirectory] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [nativeReview, setNativeReview] = useState<{ sessionId: string; text: string } | null>(null);
-  const [notice, setNotice] = useState<{ text: string; kind: "info" | "error" } | null>(null);
+  const [notice, setNotice] = useState<{ text: string; kind: "info" | "error" | "success" } | null>(null);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [loadingBlockId, setLoadingBlockId] = useState<string | null>(null);
   const [loadingQueue, setLoadingQueue] = useState(false);
@@ -180,7 +209,7 @@ export function Workbench() {
   const selectedAgentNeedsSetup = Boolean(selectedAgent && selectedAgent.status === "needs_setup" && !selectedSession);
   const selectedAgentUnavailable = Boolean(selectedAgent && selectedAgent.status === "unavailable" && !selectedSession);
   const [chatNames,saveNames]=useState<Record<string,string>>({});
-  const showSource=panelOpen&&sessions.some(s=>s.channel_source?.channel==="feishu");
+  const showSource=area==="agents"&&sessions.some(s=>s.channel_source?.channel==="feishu");
   useEffect(()=>{
     if(!showSource)return;
     let live=true;
@@ -189,13 +218,16 @@ export function Workbench() {
     }).catch(()=>{if(live)saveNames({})});
     return ()=>{live=false};
   },[showSource]);
+  const labeled = useMemo(() => sessions.map(s=>({...s,
+    source_label:s.related_task?"定时任务 · "+s.related_task.name:s.channel_source?.channel==="feishu"?
+      "飞书"+(chatNames[s.channel_source.chat]?" · "+chatNames[s.channel_source.chat]:""):
+      s.channel_source?.channel==="telegram"?"Telegram":"本地会话",
+  })), [sessions, chatNames]);
   const agentSessions = useMemo(
-    () => orderSessions(sessions.filter((session) => session.agent_id === selectedAgentId))
-      .filter((session) => showArchived ? Boolean(session.archived_at) : !session.archived_at)
-      .map(s=>({...s,source_label:s.related_task?"定时任务 · "+s.related_task.name:s.channel_source?.channel==="feishu"?
-        "飞书"+(chatNames[s.channel_source.chat]?" · "+chatNames[s.channel_source.chat]:""):s.channel_source?.channel==="telegram"?"Telegram":"本地会话"}))
-      .filter(s=>[s.title??"未命名会话",s.source_label,s.cwd].join(" ").toLowerCase().includes(query.trim().toLowerCase())),
-    [query, selectedAgentId, sessions, showArchived,chatNames],
+    () => orderSessions(labeled.filter(s=>s.agent_id === selectedAgentId &&
+      Boolean(s.archived_at) === showArchived &&
+      [s.title??"未命名会话", s.source_label, s.cwd, workspace.belongs.get(s.session_id)?.name].join(" ").toLowerCase().includes(query.trim().toLowerCase()))),
+    [query, selectedAgentId, labeled, showArchived, workspace.belongs],
   );
   const activeSessionCount = sessions.filter((session) => session.agent_id === selectedAgentId && !session.archived_at).length;
   const archivedSessionCount = sessions.filter((session) => session.agent_id === selectedAgentId && session.archived_at && !session.trashed).length;
@@ -225,9 +257,14 @@ export function Workbench() {
       }),
     ) ?? [],
   [sessionView?.snapshot.timeline.turns]);
-  const notify = useCallback((message: string, kind: "info" | "error" = "info") => {
-    setNotice({ text: message, kind });
-    window.setTimeout(() => setNotice((current) => current?.text === message ? null : current), 4000);
+  const activeApprovals = waitingRuntimeApprovals.filter(a => a.runId === observedRunId);
+  const needsApproval = activeApprovals.length
+    ? activeApprovals.some(a => !approvalStatusOverrides[a.approvalId] || approvalStatusOverrides[a.approvalId] === "requested")
+    : sessionView?.snapshot.runtime.active_run?.status === "waiting";
+  const notify = useCallback((message: string, kind: "info" | "error" | "success" = "info") => {
+    const next = { text: message, kind };
+    setNotice(next);
+    window.setTimeout(() => setNotice((current) => current === next ? null : current), 4000);
   }, []);
 
   const previewProviderHistory = useCallback(async (sessionId: string): Promise<void> => {
@@ -261,20 +298,50 @@ export function Workbench() {
     if (!silent) setError(null);
     try {
       if (importProvider) await api.importSessions();
+      const request = ++listRequests.current;
+      let sidebar: WorkbenchSidebar | undefined;
       const [agentList, nextSessions] = await Promise.all([
         api.agents(),
-        api.sessions(false, true),
+        api.sessions(false, true, value => { sidebar = value; }),
       ]);
+      if (request !== listRequests.current) return;
+      receiveWorkspace(sidebar);
       const nextAgents = agentList.agents;
       setAgents(nextAgents);
       setDefaultAgentId(agentList.default_agent_id);
       setEffectiveDefaultAgentId(agentList.effective_default_agent_id);
       setSessions(nextSessions);
+      const link = !deepLinkHandled.current && new URLSearchParams(window.location.search).get("session");
+      if (link) {
+        const row = nextSessions.find(s=>s.session_id===link);
+        if (row) {
+          deepLinkHandled.current = true;
+          explicitNew.current = false;
+          setError(null);
+          selectedAgentRef.current = row.agent_id;
+          selectedSessionRef.current = row.session_id;
+          setSelectedAgentId(row.agent_id);
+          setSelectedSessionId(row.session_id);
+        } else {
+          // A native history import can still make this session available.
+          // Never replace a missing link with the last unrelated conversation.
+          explicitNew.current = true;
+          deepLinkHandled.current = importProvider;
+          const fallbackAgent = selectInitialAgent(nextAgents, agentList.effective_default_agent_id) ?? nextAgents[0]?.agent_id ?? null;
+          selectedAgentRef.current = fallbackAgent;
+          setSelectedAgentId(fallbackAgent);
+          setSelectedSessionId(null);
+          setError("链接中的会话不存在或不可访问，请检查链接或选择其他会话。");
+        }
+        return;
+      }
       const nextAgentId = selectedAgentRef.current && nextAgents.some((agent) => agent.agent_id === selectedAgentRef.current)
         ? selectedAgentRef.current
         : selectInitialAgent(nextAgents, agentList.effective_default_agent_id);
       setSelectedAgentId(nextAgentId);
-      setSelectedSessionId(nextAgentId
+      const current = nextSessions.find(row=>row.session_id === selectedSessionRef.current);
+      if (current?.archived_at && current.agent_id===nextAgentId && !explicitNew.current) return;
+      setSelectedSessionId(nextAgentId && !explicitNew.current
         ? restoreSessionSelection(
           nextSessions,
           selectedSessionRef.current,
@@ -287,11 +354,72 @@ export function Workbench() {
     } finally {
       if (!silent) setLoading(false);
     }
-  }, []);
+  }, [receiveWorkspace]);
 
-  useEffect(() => { void reload(false).then(() => void reload(true, true)); }, [reload]);
+  useEffect(() => {
+    let live = true;
+    // Skip a discarded StrictMode mount before requesting provider discovery.
+    queueMicrotask(() => {
+      if (live) void reload(false).then(() => void reload(true, true));
+    });
+    return () => { live = false; };
+  }, [reload]);
 
   useEffect(() => { selectedAgentRef.current = selectedAgentId; }, [selectedAgentId]);
+  useLayoutEffect(() => { workspaceRequests.current++; }, [draftKey]);
+  const [editorKey, setEditorKey] = useState(draftKey);
+  if (editorKey !== draftKey) {
+    setEditorKey(draftKey);
+    setProviderHistory({ kind: "idle" });
+    setMenuView("actions");
+    setLoadingSession(!!selectedSessionId && !sessionView);
+    if (selectedSessionId) setError(null);
+    setConfigOptions([]);
+    setModel(selectedSession?.model ?? "");
+    setEffort(selectedSession?.effort ?? "");
+    setConfigOverrides(selectedSession?.config_overrides ?? {});
+    setPermissionMode(selectedSession?.permission_mode ?? "");
+    setWorkspaceListing(null);
+    setWorkspaceLoading(false);
+    setCommandOpen(false);
+    setContextOpen(false);
+    setPathMenu(false);
+    setAgentMenu(false);
+    setMenuOpen(false);
+  }
+  useEffect(() => {
+    if (selectedSessionId && selectedSession && !selectedSession.archived_at) lastOpened.current.set(workspace.space.id, selectedSessionId);
+  }, [selectedSessionId, selectedSession, workspace.space.id]);
+  // The tree reflects other active sessions too. Updating it must not reopen
+  // the selected one, reset the input or trigger provider history discovery.
+  const supportsSidebar = !!workspace.sidebar;
+  useEffect(() => {
+    if (area !== "agents" || !supportsSidebar) return;
+    let alive = true;
+    let fetching = false;
+    async function refreshTree() {
+      if (!alive || fetching || document.hidden) return;
+      fetching = true;
+      const request = listRequests.current;
+      let sidebar: WorkbenchSidebar | undefined;
+      try {
+        const rows = await api.sessions(false,true,value=>{ sidebar = value; });
+        if (!alive || request !== listRequests.current) return;
+        receiveWorkspace(sidebar);
+        setSessions(current => {
+          const active = selectedSessionRef.current;
+          if (active && !rows.some(s=>s.session_id===active)) return current;
+          return rows;
+        });
+      } catch { if (alive) notify("目录刷新失败，已保留上一次的状态", "error"); }
+      finally { fetching = false; }
+    }
+    // A task run may have created its session while the tree was unmounted.
+    if (selectedSessionRef.current) void refreshTree();
+    const timer = window.setInterval(refreshTree, 30000);
+    document.addEventListener("visibilitychange", refreshTree);
+    return () => { alive = false; window.clearInterval(timer); document.removeEventListener("visibilitychange", refreshTree); };
+  }, [area, supportsSidebar, receiveWorkspace, notify]);
   useEffect(() => {
     selectedSessionRef.current = selectedSessionId;
 
@@ -299,27 +427,7 @@ export function Workbench() {
     pendingHistoryImportKey.current = null;
     activeHistoryImportRequest.current = null;
     providerHistoryPreview.current = null;
-    setProviderHistory({ kind: "idle" });
   }, [selectedSessionId]);
-
-  useEffect(() => {
-    if (loading || deepLinkHandled.current) return;
-    const params = new URLSearchParams(window.location.search);
-    const sessionId = params.get("session");
-    if (!sessionId) return;
-    deepLinkHandled.current = true;
-    queueMicrotask(() => {
-      if (sessionId) {
-        const session = sessions.find((candidate) => candidate.session_id === sessionId);
-        if (!session) {
-          notify("深链中的 Session 不存在或不可访问", "error");
-          return;
-        }
-        setSelectedAgentId(session.agent_id);
-        setSelectedSessionId(session.session_id);
-      }
-    });
-  }, [loading, notify, sessions]);
 
   useEffect(() => {
     let active = true;
@@ -357,14 +465,6 @@ export function Workbench() {
   useEffect(() => {
     if (!selectedSessionId) {
       sessionConnection.close();
-      setConfigOptions([]);
-      setModel("");
-      setEffort("");
-      setConfigOverrides({});
-      setPermissionMode("");
-
-      setLoadingSession(false);
-      setWorkspaceListing(null);
       return;
     }
 
@@ -376,14 +476,6 @@ export function Workbench() {
       setLoadingSession(false);
       setError("会话加载超时，请重试或切换会话。");
     },20000);
-    setLoadingSession(!sessionViewStore.get(sessionId));
-    setError(null);
-    setMenuOpen(false);
-    setMenuView("actions");
-    setCommandOpen(false);
-    setContextOpen(false);
-    setWorkspaceListing(null);
-
     void (async () => {
       try {
         const snapshot = await api.openSession(sessionId);
@@ -401,7 +493,10 @@ export function Workbench() {
         setPermissionMode(session.permission_mode ?? "");
 
         setLoadingSession(false);
-        if (session.provider_session_id) void previewProviderHistory(sessionId);
+        if (session.provider_session_id && !snapshot.runtime.active_run &&
+            snapshot.runtime.queue_state === "ready" && !snapshot.runtime.queue.total) {
+          void previewProviderHistory(sessionId);
+        }
         await sessionConnection.open(sessionId);
       } catch (caught) {
         window.clearTimeout(deadline);
@@ -430,10 +525,15 @@ export function Workbench() {
     }
   }, [area, selectedSessionId, stuckToBottom]);
 
-  useEffect(() => {
-    sessionSwitch.current = true;
-    setStuckToBottom(true);
-  }, [selectedSessionId]);
+  const scrollPositions = useRef(new Map<string, number>());
+  useLayoutEffect(() => {
+    const viewport = conversationViewport.current;
+    if (!selectedSessionId || !viewport || area !== "agents") return;
+    const position = scrollPositions.current.get(selectedSessionId);
+    sessionSwitch.current = position === undefined;
+    setStuckToBottom(position === undefined);
+    if (position !== undefined) viewport.scrollTop = position;
+  }, [selectedSessionId, area]);
 
   useEffect(() => {
     if (loadingSession || !selectedSessionId || !conversationViewport.current) return;
@@ -507,7 +607,12 @@ export function Workbench() {
     if (ignoreConversationScroll.current) return;
     const viewport = conversationViewport.current;
     if (!viewport) return;
-    setStuckToBottom(viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 80);
+    const latest = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 80;
+    if (selectedSessionId) {
+      if (latest) scrollPositions.current.delete(selectedSessionId);
+      else scrollPositions.current.set(selectedSessionId, viewport.scrollTop);
+    }
+    setStuckToBottom(latest);
   }
 
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -526,24 +631,6 @@ export function Workbench() {
     if (reduced || !startViewTransition) { setTheme(next); return; }
     startViewTransition.call(document, () => setTheme(next));
   }
-
-  useEffect(() => {
-    function onGlobalKey(event: globalThis.KeyboardEvent) {
-      if (!(event.metaKey || event.ctrlKey) || event.isComposing) return;
-      if (document.querySelector("dialog[open]:not(.cb-find)")) return;
-      if (event.key === "k" || event.key === "K") {
-        event.preventDefault();
-        setPaletteOpen((current) => !current);
-      }
-      if (!paletteOpen && (event.key === "n" || event.key === "N")) {
-        event.preventDefault();
-        const agentId = selectedAgentRef.current;
-        if (agentId) void createSession(agentId);
-      }
-    }
-    window.addEventListener("keydown", onGlobalKey);
-    return () => window.removeEventListener("keydown", onGlobalKey);
-  });
 
   // Only store non-sensitive navigation state. Deep links are consumed on initial load.
   function rememberArea(next: PanelArea) {
@@ -576,8 +663,8 @@ export function Workbench() {
       previousPosition.current = {id: selectedSessionId, top: conversationViewport.current.scrollTop};
     }
     navigation.current++;
-    if (nextArea !== "agents") setPanelOpen(false);
-    if (nextArea === "agents" && target?.archived) {
+    if (nextArea !== "agents") { setPanelOpen(false); closeDrawer(); }
+    if (nextArea === "agents" && (target?.archived || target?.trash)) {
       setShowArchived(true);
       setPanelOpen(true);
       setQuery("");
@@ -596,6 +683,8 @@ export function Workbench() {
     if (!await enterArea("agents")) return;
     setAttentionItem(undefined);
     if (area !== "agents") setPanelOpen(true);
+    deepLinkHandled.current = true;
+    explicitNew.current = false;
     selectedAgentRef.current = agentId;
     setSelectedAgentId(agentId);
     setQuery("");
@@ -647,6 +736,10 @@ export function Workbench() {
     setShowArchived(Boolean(session.archived_at));
     if (area !== "agents") setQuery("");
     setPanelOpen(false);
+    navigation.current++;
+    deepLinkHandled.current = true;
+    explicitNew.current = false;
+    workspace.setChoice(undefined);
     selectedAgentRef.current = session.agent_id;
     selectedSessionRef.current = session.session_id;
     setSelectedAgentId(session.agent_id);
@@ -654,19 +747,99 @@ export function Workbench() {
     window.localStorage.setItem(`codebridge:last-session:${session.agent_id}`, session.session_id);
   }
 
-  async function createSession(agentId: string): Promise<AgentSession | undefined> {
-    if (!await enterArea("agents")) return undefined;
-    const creating = ++navigation.current;
+  async function startBlank(agentId: string | null, project: WorkbenchProject | null | undefined = workspace.project, space = workspace.space) {
+    if (!await enterArea("agents")) return;
+    navigation.current++;
+    deepLinkHandled.current = true;
+    explicitNew.current = true;
+    const next = agentId ?? agents.find(a=>a.status==="healthy")?.agent_id ?? null;
+    // A newly added project belongs to the response revision, not the previous render.
+    // useWorkspace.stale blocks submission until the selected id resolves in that revision.
+    const target = workspace.editable && project?.cwd && !project.trashed &&
+      !project.id.startsWith("pending:") && project.spaceId === space.id ? project : (space.id !== workspace.home.id
+      ? [...workspace.byId.values()].find(p=>p.spaceId===space.id && p.cwd) : undefined);
+    workspace.setChoice({spaceId:space.id,projectId:target?.id});
+    selectedSessionRef.current = null;
+    selectedAgentRef.current = next;
+    setSelectedAgentId(next);
+    setSelectedSessionId(null);
+    setPanelOpen(false);
+    setShowArchived(false);
+    setAttentionItem(undefined);
+    setMenuOpen(false);
     setError(null);
-    try {
-      const session = await api.createSession(agentId);
-      setSessions((current) => [session, ...current]);
-      if (creating === navigation.current) await selectSession(session);
-      return session;
-    } catch (caught) {
-      setError(messageOf(caught));
-      return undefined;
+    setQuery("");
+    setPathMenu(false);
+    setAgentMenu(false);
+    closeDrawer();
+  }
+
+  const onGlobalKey = useEffectEvent((event: globalThis.KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.isComposing) return;
+      if (document.querySelector("dialog[open]:not(.cb-find)")) return;
+      if (event.key === "k" || event.key === "K") {
+        event.preventDefault();
+        setPaletteOpen((current) => !current);
+      }
+      if (!paletteOpen && (event.key === "n" || event.key === "N")) {
+        event.preventDefault();
+        const agentId = selectedAgentRef.current;
+        if (agentId) void startBlank(agentId);
+      }
+  });
+  useEffect(() => {
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, []);
+
+  function chooseSpace(space: WorkbenchSpace) {
+    if (space.id === workspace.space.id) return;
+    const last = lastOpened.current.get(space.id);
+    const matches = sessions.filter(s => !s.archived_at && workspace.belongs.get(s.session_id)?.spaceId === space.id);
+    const selected = matches.find(s=>s.session_id===last) ?? orderSessions(matches)[0];
+    if (selected) void selectSession(selected);
+    else void startBlank(selectedAgentId, [...workspace.byId.values()].find(p=>p.cwd && p.spaceId===space.id) ?? null, space);
+  }
+
+  async function changeWorkspace(edit: WorkbenchEdit) {
+    const request = navigation.current;
+    const { id, library } = await workspace.change(edit);
+    if (request !== navigation.current) return;
+    if (edit.action === "addSpace") {
+      await startBlank(selectedAgentId, null, library.spaces.find(s=>s.id===id)!);
+    } else if (edit.action === "addProject") {
+      const project = library.projects.find(p=>p.id===id && !p.trashed && p.cwd && p.spaceId===edit.spaceId);
+      const space = library.spaces.find(s=>s.id===edit.spaceId && !s.trashed);
+      if (!project || !space) throw new Error("目录信息已变化，请刷新后重新选择");
+      await startBlank(selectedAgentId, project, space);
+    } else if (edit.action === "trashSpace" && workspace.space.id === id) {
+      chooseSpace(library.spaces.find(s=>!s.trashed)!);
+    } else if (edit.action === "trashProject" && workspace.project?.id === id) {
+      workspace.setChoice({spaceId:workspace.space.id});
+    } else if (edit.action === "moveProject" && !selectedSessionId && workspace.project?.id===id) {
+      workspace.setChoice({spaceId:edit.spaceId, projectId:id});
     }
+    if (edit.action.startsWith("restore")) notify("已恢复", "success");
+    if (edit.action.startsWith("move")) notify("已移动，运行目录保持不变", "success");
+  }
+
+  async function createSession(agentId: string, project: WorkbenchProject | undefined, title: string, open: boolean, key: string) {
+    if (!agents.some(a=>a.agent_id===agentId && a.status==="healthy")) throw new Error("请先选择已就绪的 Agent");
+    if (project && (!project.cwd || !workspace.byId.has(project.id))) throw new Error("该目录不可用，请重新选择项目");
+    const request = navigation.current;
+    const session = await api.createSession(agentId, {
+      project: project?.cwd ? { id: project.id, cwd: project.cwd } : undefined, title: title || undefined, key,
+    });
+    listRequests.current++;
+    setSessions(current=>[session,...current.filter(row=>row.session_id!==session.session_id)]);
+    if (!project && workspace.editable) {
+      void api.sessions(false,true,receiveWorkspace).catch(()=>notify("会话已创建，目录将在刷新后更新","error"));
+    }
+    if (open && request === navigation.current && selectedSessionRef.current === selectedSessionId) {
+      await selectSession(session);
+      closeDrawer();
+    } else notify("会话已创建", "success");
+    return session;
   }
 
   async function importSelectedProviderHistory(): Promise<void> {
@@ -728,7 +901,7 @@ export function Workbench() {
       }
       sessionViewStore.hydrate(snapshot);
       setSessions((current) => current.map((item) =>
-        item.session_id === snapshot.session.session_id ? snapshot.session : item
+        item.session_id === snapshot.session.session_id ? { ...item, ...snapshot.session } : item
       ));
       releaseRequest();
       setProviderHistory({ kind: "imported", sessionId, result });
@@ -794,7 +967,7 @@ export function Workbench() {
 
   async function submit() {
     const message = draft.trim();
-    if (!message || sending) return;
+    if (!message || sending || selectedSession?.archived_at || (selectedSessionId && (!sessionView || loadingSession))) return;
     const [name] = message.split(/\s/, 1);
     const commandName = canonicalSlashCommand(name!.toLowerCase());
     const args = message.slice(name!.length).trim();
@@ -900,15 +1073,22 @@ export function Workbench() {
         setSending(false);
         return;
       }
-      sessionId = (await createSession(selectedAgent.agent_id))?.session_id ?? null;
+      try {
+        if (needsProject) throw new Error("请先添加项目目录");
+        if (workspace.stale) throw new Error("原工作空间或目录已变更，请重新选择后发送");
+        const key = creationKeys.current.get(draftKey) ?? crypto.randomUUID();
+        creationKeys.current.set(draftKey, key);
+        sessionId = (await createSession(selectedAgent.agent_id, workspace.project, "", true, key)).session_id;
+        creationKeys.current.delete(draftKey);
+      } catch (error) {
+        recover(draftKey, message, pendingAttachments);
+        setError(messageOf(error));
+        setSending(false);
+        return;
+      }
     }
-    if (!sessionId) {
-      setDraft(message);
-      setAttachments(pendingAttachments);
-      setSending(false);
-      return;
-    }
-    const idempotencyKey = pendingSubmissionKey.current ?? crypto.randomUUID();
+    const preferences = JSON.stringify([model || null, permissionMode || null, effort || null]);
+    const idempotencyKey = pending?.preferences === preferences ? pending.key : crypto.randomUUID();
     pendingSubmissionKey.current = idempotencyKey;
     const result = await submitSessionMessage({
       send: api.sendMessage,
@@ -924,21 +1104,22 @@ export function Workbench() {
       },
     });
     if (result.kind === "unknown") {
-      setDraft(message);
-      setAttachments(pendingAttachments);
-      setError(`发送结果未知。重试时将使用请求 ${result.idempotencyKey}`);
+      recover(sessionId, message, pendingAttachments, { key: pendingSubmissionKey.current, preferences });
+      if (selectedSessionRef.current === sessionId) setError("发送结果待核实。重试将复用原请求，避免重复发送。");
+      else notify("上一会话发送结果待核实，原草稿已保留", "error");
       setSending(false);
       return;
     }
     if (result.kind === "rejected") {
       pendingSubmissionKey.current = null;
-      setDraft(message);
-      setAttachments(pendingAttachments);
-      setError(messageOf(result.error));
+      recover(sessionId, message, pendingAttachments);
+      if (selectedSessionRef.current === sessionId) setError(messageOf(result.error));
+      else notify("此前会话未发送，原草稿已保留", "error");
       setSending(false);
       return;
     }
     pendingSubmissionKey.current = null;
+    forget(sessionId);
 
     try {
       if (
@@ -948,7 +1129,8 @@ export function Workbench() {
       ) {
         await api.resumeQueue(sessionId, result.receipt.runtime.version, crypto.randomUUID());
       }
-      await sessionConnection.refresh(sessionId);
+      if (selectedSessionRef.current === sessionId) await sessionConnection.refresh(sessionId);
+      listRequests.current++;
       setSessions((current) => current.map((session) => session.session_id === sessionId
         ? { ...session, status: "active", title: session.title ?? message.slice(0, 60), updated_at: new Date().toISOString() }
         : session));
@@ -963,8 +1145,9 @@ export function Workbench() {
     setError(null);
     try {
       const updated = await api.updateSession(sessionId, update);
+      listRequests.current++;
       setSessions((current) => current.map((session) => session.session_id === updated.session_id ? {...session,...updated} : session));
-      if (selectedSessionId === sessionId) {
+      if (selectedSessionRef.current === sessionId) {
         setModel(updated.model ?? "");
         setEffort(updated.effort ?? "");
         setConfigOverrides(updated.config_overrides ?? {});
@@ -973,10 +1156,13 @@ export function Workbench() {
         // reasoning/speed controls follow the new model (agent-providers §2.6).
         if (Object.hasOwn(update, "model")) {
           const nextOptions = await api.configOptions(sessionId).catch(() => null);
-          if (nextOptions) setConfigOptions(nextOptions);
+          if (nextOptions && selectedSessionRef.current === sessionId) setConfigOptions(nextOptions);
         }
       }
-      if (updated.archived_at && selectedSessionId === sessionId) {
+      if (updated.archived_at && selectedSessionRef.current === sessionId) {
+        explicitNew.current = true;
+        const p = workspace.project;
+        workspace.setChoice({spaceId:workspace.space.id,projectId:p?.cwd && workspace.byId.has(p.id) ? p.id : undefined});
         window.localStorage.removeItem(`codebridge:last-session:${updated.agent_id}`);
         selectedSessionRef.current = null;
         setSelectedSessionId(null);
@@ -984,9 +1170,11 @@ export function Workbench() {
       }
       if(update.trashed) notify("已移入回收站");
       setMenuOpen(false);
+      return true;
     } catch (caught) {
       setError(messageOf(caught));
       notify(messageOf(caught),"error");
+      return false;
     }
   }
 
@@ -1018,14 +1206,17 @@ export function Workbench() {
       if(!row?.trashed){await applySessionUpdate(sessionId,{archived:true,trashed:true});return;}
       if(await ask({title:"永久删除会话？",detail:(row.title||"未命名会话")+" 将无法恢复，可能同时删除本机 Agent 的原始历史。",danger:true,confirmLabel:"永久删除",inputLabel:"输入 删除 确认"})!=="删除")return;
       await api.deleteSession(sessionId,row.updated_at);
+      listRequests.current++;
+      forget(sessionId);
+      scrollPositions.current.delete(sessionId);
       setSessions((current) => current.filter((session) => session.session_id !== sessionId));
-      if (selectedSessionId === sessionId) {
+      if (selectedSessionRef.current === sessionId) {
         if (selectedSession) window.localStorage.removeItem(`codebridge:last-session:${selectedSession.agent_id}`);
         selectedSessionRef.current = null;
         setSelectedSessionId(null);
         setMenuOpen(false);
       }
-      notify("Session 已删除");
+      notify("会话已永久删除");
     } catch (caught) {
       setError(messageOf(caught));
     }
@@ -1064,8 +1255,8 @@ export function Workbench() {
     try {
       const result = await api.pickDirectory(selectedSessionId);
       if (!("cancelled" in result)) {
-        setSessions((current) => current.map((session) => session.session_id === result.session_id ? result : session));
-        notify("Workspace 已添加");
+        setSessions((current) => current.map((session) => session.session_id === result.session_id ? { ...session, ...result } : session));
+        notify("已添加工作目录", "success");
       }
     } catch (caught) {
       setError(messageOf(caught));
@@ -1085,13 +1276,15 @@ export function Workbench() {
   async function browseWorkspace(relativePath = "", root?: string) {
     if (!selectedSessionId) return;
     setContextOpen(true);
+    const request = ++workspaceRequests.current;
     setWorkspaceLoading(true);
     try {
-      setWorkspaceListing(await api.workspaceEntries(selectedSessionId, root, relativePath));
+      const result = await api.workspaceEntries(selectedSessionId, root, relativePath);
+      if (workspaceRequests.current === request && selectedSessionRef.current === selectedSessionId) setWorkspaceListing(result);
     } catch (caught) {
-      setError(messageOf(caught));
+      if (workspaceRequests.current === request) setError(messageOf(caught));
     } finally {
-      setWorkspaceLoading(false);
+      if (workspaceRequests.current === request) setWorkspaceLoading(false);
     }
   }
 
@@ -1199,12 +1392,13 @@ export function Workbench() {
         area={area}
         theme={theme}
         onArea={enterArea}
-        pending={area === "overview" ? inboxCount : undefined}
+        pending={inboxCount}
+        personalDue={personalDue}
         onSearch={()=>setPaletteOpen(true)}
         onTheme={toggleTheme}
       />
 
-      {panelOpen && area === "agents" && <div className="contents"><SessionPanel
+      {panelOpen && area === "agents" && <div className="contents"><SessionPanel key={editorEpoch} initialTrash={destination.trash}
         trashCount={sessions.filter(s=>s.agent_id===selectedAgentId&&s.trashed).length}
         agent={selectedAgent}
         agents={agents}
@@ -1216,8 +1410,8 @@ export function Workbench() {
         query={query}
         sessions={agentSessions}
         selectedSessionId={selectedSessionId}
-        onClose={() => setPanelOpen(false)}
-        onCreate={() => { if (selectedAgent) { setPanelOpen(false); void createSession(selectedAgent.agent_id); } }}
+        onClose={() => { setPanelOpen(false); setDestination({}); }}
+        onCreate={() => { if (selectedAgent) void startBlank(selectedAgent.agent_id); }}
         onQuery={setQuery}
         onRefresh={() => {
           void reload(true);
@@ -1229,6 +1423,16 @@ export function Workbench() {
         showArchived={showArchived}
       /></div>}
 
+      <div className={area === "agents" ? "cb-desk" : "contents"}>
+        {area === "agents" && <WorkspaceSidebar view={workspace} needsProject={needsProject} sessions={labeled}
+          agents={agents} agentId={selectedAgentId} selectedId={selectedSessionId}
+          state={sessionView ? runState === "idle" && sessionView.snapshot.runtime.queue.total > 0 ? "queued" : runState : undefined}
+          drawer={drawer} onClose={closeDrawer} onError={text=>notify(text,"error")}
+          onSelect={selectSession} onSpace={chooseSpace} onManage={()=>{setQuery("");setShowArchived(false);setPanelOpen(true);}}
+          onNew={()=>void startBlank(selectedAgentId, workspace.project?.cwd && workspace.editable ? workspace.project : null)}
+          onCreate={async (project,id,title,open,key)=>{await createSession(id,project,title,open,key);}}
+          onChange={changeWorkspace} onUpdate={applySessionUpdate} onDelete={deleteSessionById}
+          onReload={()=>void reload(false)} notice={notice}/>}
       <main className={cn("relative flex min-h-0 min-w-0 flex-col overflow-hidden", "bg-canvas text-ink")}>
         {attentionItem && (area === "agents" || area === "tasks") && <div className="cb-return">
           <button type="button" onClick={returnToInbox}><ArrowLeft size={15}/>返回待处理</button>
@@ -1236,12 +1440,17 @@ export function Workbench() {
           {approvalTarget && !approvalLoaded && !loadingSession && sessionView &&
             <small role="status">{previousCursor == null ? "未找到原审批，请返回核对" : "审批不在当前记录中，可加载更早对话"}</small>}
         </div>}
-        {area==="agents"&&selectedSession?.related_task&&<button className="px-5 py-2 text-left text-xs text-muted" onClick={()=>void enterArea("tasks",undefined,{task:{taskId:selectedSession.related_task!.id,attemptId:selectedSession.related_task!.attempt}})}>查看关联任务 · {selectedSession.related_task.name} →</button>}
+        {area==="agents"&&selectedSession?.related_task&&<button className="cb-linked-task text-left text-xs text-muted" onClick={()=>void enterArea("tasks",undefined,{task:{taskId:selectedSession.related_task!.id,attemptId:selectedSession.related_task!.attempt}})}>查看关联任务 · {selectedSession.related_task.name} →</button>}
         {area === "agents" && <SessionHeader
-          onNew={()=>{ if(selectedAgent) void createSession(selectedAgent.agent_id); }}
+          onDrawer={()=>setDrawer(true)}
+          favorite={!!selectedSessionId && workspace.favorites.has(selectedSessionId)}
+          onFavorite={workspace.editable && selectedSessionId && !selectedSession?.archived_at ? ()=>
+            void changeWorkspace({action:"favorite", id:selectedSessionId,value:!workspace.favorites.has(selectedSessionId)})
+              .catch(error=>notify(messageOf(error),"error")) : undefined}
           agent={selectedAgent}
           session={selectedSession}
-          runState={runState}
+          runState={loadingSession ? "idle" : runState}
+          waiting={needsApproval}
           menuOpen={menuOpen}
           menuView={menuView}
           panelOpen={panelOpen}
@@ -1254,28 +1463,35 @@ export function Workbench() {
           onUpdate={(update) => void updateSession(update)}
         />}
 
-        {error && <div className={cn("mx-8 mt-4 flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs", "bg-danger-soft", "text-danger", "border-line-strong")} role="alert"><X className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 flex-1">{error}</span>{area==="agents"&&selectedSessionId&&<button onClick={()=>retrySession(x=>x+1)}>重新加载会话</button>}<button aria-label="关闭错误" onClick={() => setError(null)} type="button"><X className="size-3.5" /></button></div>}
+        {error && <div className={cn("cb-main-warning mx-8 mt-4 flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs", "bg-danger-soft", "text-danger", "border-line-strong")} role="alert"><X className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 flex-1">{error}</span>{area==="agents"&&selectedSessionId&&<button onClick={()=>{setLoadingSession(!sessionView);setError(null);retrySession(x=>x+1);}}>重新加载会话</button>}<button aria-label="关闭错误" onClick={() => setError(null)} type="button"><X className="size-3.5" /></button></div>}
 
         {area === "overview" ? (
-          <Overview activeRun={observedRun} agents={agents} sessions={sessions} theme={theme} loading={loading} onReload={reload}
+          <Overview hasStats={!!workspace.sidebar} activeRun={observedRun} agents={agents} sessions={labeled} theme={theme} loading={loading} onReload={reload}
             onAgent={selectAgent} onSession={selectSession} onArea={enterArea} onPending={setInboxCount}
             onItem={item=>void enterArea("inbox",undefined,{item})}
             onNew={() => {
               const agent = selectedAgent?.status === "healthy" ? selectedAgent : agents.find(a => a.status === "healthy");
-              if (agent) void createSession(agent.agent_id);
+              if (agent) void startBlank(agent.agent_id, workspace.editable ? workspace.project : null);
+              else void enterArea("settings");
             }} />
         ) : area === "system" ? (
-          <SystemConfig key={[editorEpoch, destination.config].join("/")} initialGroup={destination.config} onDirtyChange={setDirty} onSaved={() => void reload(false, true)} />
+          <SystemConfig startAtIndex={!destination.config} key={[editorEpoch, destination.config].join("/")} initialGroup={destination.config} onDirtyChange={setDirty} onSaved={() => void reload(false, true)} />
         ) : area === "tasks" ? (
-          <TaskWorkspace initialTab={destination.taskTab} initial={taskLocation} key={[editorEpoch,taskLocation?.attemptId ?? taskLocation?.taskId ?? destination.taskTab ?? "tasks"].join("/")} onNotify={notify} onOpenSession={openTaskSession} />
+          <TaskWorkspace onDirtyChange={setDirty} onScheduleSettings={()=>void enterArea("system",{config:"automation"})} initialTab={destination.taskTab} initial={taskLocation} key={[editorEpoch,taskLocation?.attemptId ?? taskLocation?.taskId ?? destination.taskTab ?? "tasks"].join("/")} onNotify={notify} onOpenSession={openTaskSession} />
+        ) : area === "personal" ? (
+          <Suspense fallback={<LoadingConversation />}>
+            <PersonalPage onDirty={setDirty} onDue={updatePersonalDue} onInbox={()=>void enterArea("inbox")}/>
+          </Suspense>
         ) : area === "inbox" ? (
-          <TaskAttentionPage initialItem={attentionItem} initialPosition={listPosition}
+          <TaskAttentionPage initialItem={attentionItem} initialPosition={listPosition} onPending={setInboxCount}
+            onPersonal={()=>void enterArea("personal")} personalDue={personalDue}
             onLeave={setListPosition} onOpenSession={openTaskSession}
             onOpenTask={(taskId,attemptId,item) => void enterArea("tasks",undefined,{item,task:{taskId,attemptId}})} />
         ) : area === "collaboration" ? (
           <CollaborationPage key={editorEpoch} initial={destination.collaboration} navigate={(area,target)=>void enterArea(area,target)} />
         ) : area === "channels" ? (
-          <ManagementPage area="channels" onCollaboration={() => void enterArea("collaboration")} key={[editorEpoch, destination.channel, destination.section].join("/")}
+          <ManagementPage area="channels" startAtIndex={!destination.channel && !destination.section}
+            onHost={()=>void enterArea("system",{config:"host"})} onCollaboration={() => void enterArea("collaboration")} key={[editorEpoch, destination.channel, destination.section].join("/")}
             initialChannel={destination.channel} initialSection={destination.section} onDirtyChange={setDirty} onNotify={notify} />
         ) : area === "skills" ? (
           <SkillControlPlanePage onNotify={notify} />
@@ -1299,7 +1515,7 @@ export function Workbench() {
               onReading={setReading}
             />
           </section>
-        ) : !selectedSession ? selectedAgentNeedsSetup || selectedAgentUnavailable ? (
+        ) : !selectedSession && loading ? <LoadingConversation/> : !selectedSession ? selectedAgentNeedsSetup || selectedAgentUnavailable ? (
           <div className="flex min-h-0 flex-1 items-center justify-center px-8 pb-20">
             <div className="w-full max-w-[760px]">
               <div className="mb-7 text-center">
@@ -1343,22 +1559,61 @@ export function Workbench() {
             </div>
           </div>
         ) : (
-          <div className="cb-welcome flex min-h-0 flex-1 items-center justify-center px-8 pb-20">
-            <div className="w-full max-w-[760px]">
-              <div className="mb-7 text-center">
-                <div className={cn("cb-seal mx-auto mb-7 grid size-10 place-items-center rounded-md border", "bg-accent", "text-accent-ink", "border-line-strong")}>{selectedAgent ? <BrandAgentIcon agentId={selectedAgent.agent_id} className="size-[18px]" /> : <PixelMark className="size-5" />}</div>
-                <h1 className={cn("font-brand text-2xl font-normal leading-none tracking-normal", "text-ink")}>{selectedAgent ? selectedAgent.display_name : "CodeBridge"}</h1>
-                <p className={cn("mt-2 text-xs", "text-muted")}>{selectedAgent ? "输入目标，开始新会话" : "选择一个可用的 Agent"}</p>
-              </div>
+          <div className="cb-welcome">
+            <div className="cb-blank-compose">
+              <Mascot pose={workspace.stale || error ? "hmm" : sending ? "work" :
+                needsProject || pathMenu || agentMenu ? "wait" : attachments.length ? "file" :
+                draft.trim() ? "focus" : "hello"}/>
+              <h1 className="font-brand">{selectedAgent ? "今天想做点什么？" : "选择一个可用的 Agent"}</h1>
+              {needsProject && !workspace.stale ?
+                <button type="button" className="cb-pick-directory" onClick={()=>setAddingProject(true)}>
+                  <Plus size={16}/>添加项目目录
+                </button> : <Popover open={pathMenu} onOpenChange={setPathMenu}>
+                <PopoverTrigger asChild>
+                  <button className="cb-pick-directory" aria-label="选择项目目录" title={workspace.project?.cwd || "选择项目目录"}>
+                    <Folder size={16}/><span>{workspace.stale ? "原目录不可用，请重新选择" : workspace.project?.name ?? "默认工作目录"}</span><ChevronDown size={14}/>
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent className="cb-choices cb-dir-choices" sideOffset={8}>
+                  {workspace.space.id===workspace.home.id && <button type="button" aria-pressed={!workspace.project && !workspace.stale} onClick={()=>void startBlank(selectedAgentId,null)}>
+                    <Folder size={16}/><span>默认工作目录</span>{!workspace.project && !workspace.stale && <Check/>}
+                  </button>}
+                  {[...workspace.byId.values()].filter(p=>p.cwd && p.spaceId===workspace.space.id).map(p=>
+                    <button type="button" key={p.id} aria-pressed={workspace.project?.id===p.id} onClick={()=>void startBlank(selectedAgentId,p)}>
+                      <Folder size={16}/><span>{p.name}<small>{p.cwd}</small></span>{workspace.project?.id===p.id && <Check/>}
+                    </button>)}
+                  {!workspace.editable && <p>创建会话后可添加工作目录</p>}
+                </PopoverContent>
+              </Popover>}
+              {addingProject && <WorkspaceEditor view={workspace} action={{kind:"addProject",space:workspace.space}}
+                agents={agents} agentId={selectedAgentId} onUpdate={applySessionUpdate} onChange={changeWorkspace}
+                onCreate={async(project,id,title,open,key)=>{ await createSession(id,project,title,open,key); }}
+                onClose={()=>setAddingProject(false)}/>}
               <Composer
-                key={nativeComposerEpoch}
+                key={draftKey+":"+nativeComposerEpoch}
+                agentControl={<Popover open={agentMenu} onOpenChange={setAgentMenu}>
+                  <PopoverTrigger asChild>
+                    <button className="cb-pick-agent" type="button" aria-label="选择新会话 Agent">
+                      {selectedAgent && <BrandAgentIcon agentId={selectedAgent.agent_id} className="size-4"/>}
+                      <span>{selectedAgent?.display_name || "选择 Agent"}</span><ChevronDown size={13}/>
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent className="cb-choices cb-dir-choices" side="top" align="start">
+                    {agents.map(a=><button type="button" key={a.agent_id} aria-pressed={a.agent_id===selectedAgentId}
+                      onClick={()=>void startBlank(a.agent_id)}><BrandAgentIcon agentId={a.agent_id} className="size-4"/>
+                      <span>{a.display_name}</span><small>{statusLabel[a.status] ?? "未就绪"}</small>
+                      {a.agent_id===selectedAgentId && <Check/>}
+                    </button>)}
+                    <button type="button" onClick={()=>void enterArea("settings")}><Plus size={16}/>配置 Agent</button>
+                  </PopoverContent>
+                </Popover>}
                 attachments={attachments}
                 commands={commands}
                 commandCatalogState={commandCatalogState}
                 contextOpen={contextOpen}
                 workspaceListing={null}
                 workspaceLoading={false}
-                disabled={!selectedAgent || selectedAgent.status !== "healthy"}
+                disabled={workspace.stale || needsProject || !selectedAgent || selectedAgent.status !== "healthy"}
                 draft={draft}
                 model={model}
                 modelOption={modelOption}
@@ -1377,26 +1632,33 @@ export function Workbench() {
                 onContextNavigate={() => undefined}
                 onContextOpen={toggleContext}
                 onDraft={handleDraftChange}
+                onDictation={text=>setDraft(old=>old+text)}
                 onFiles={() => fileInput.current?.click()}
                 onModel={(value) => { setModel(value); void updateSession({ model: value || null }); }}
                 onEffort={setSessionEffort}
                 onConfigOverride={setSessionConfigOverride}
                 onPermissionMode={setSessionPermissionMode}
-                onPickDirectory={() => notify("Session 创建后可添加 Workspace")}
+                onPickDirectory={() => notify("创建会话后可添加工作目录")}
                 onRemoveAttachment={(index) => setAttachments((current) => current.filter((_, valueIndex) => valueIndex !== index))}
                 onSubmit={() => void submit()}
                 onStop={() => void stopRun()}
                 running={false}
               />
+              <div className="cb-prompts">
+                <button onClick={()=>void enterArea("tasks")}><Activity size={15}/>查看任务状态</button>
+                <button disabled={needsProject || sending} onClick={()=>setDraft(t=>t+(t ? "\n":"")+"请只读查看当前项目最近的提交，按影响范围总结变化。")}><FileText size={15}/>总结最近变化</button>
+              </div>
             </div>
           </div>
         ) : (
-          <div className="flex min-h-0 flex-1 flex-col">
+          <div className="cb-thread flex min-h-0 flex-1 flex-col">
             <section aria-label="Session conversation" className="min-h-0 flex-1 overflow-y-auto px-8 pt-7" onScroll={handleConversationScroll} ref={conversationViewport}>
               <div className="mx-auto w-full max-w-[880px] pb-7">
 
                 {!loadingSession && showProviderHistoryAboveTimeline && <div className="mb-5">{providerHistorySurface}</div>}
-                {loadingSession ? <LoadingConversation /> : sessionView && hasTimeline ? (
+                {loadingSession ? <LoadingConversation /> : !sessionView && error ?
+                  <div className="cb-loading-thread"><Mascot pose="hmm"/><p>会话暂不可用，请重试或切换会话。</p></div>
+                  : sessionView && hasTimeline ? (
                   <SessionTimeline
                     agent={selectedAgent}
                     activeRunId={sessionView.snapshot.runtime.active_run?.run_id ?? null}
@@ -1416,12 +1678,14 @@ export function Workbench() {
                 </div> : <div aria-label="Empty Session" className="flex min-h-[42vh] flex-col items-center justify-center text-center">
                   <div className={cn("cb-seal mb-7 grid size-10 place-items-center rounded-md border", "bg-accent", "text-accent-ink", "border-line-strong")}>{selectedAgent ? <BrandAgentIcon agentId={selectedAgent.agent_id} className="size-[18px]" /> : <PixelMark className="size-5" />}</div>
                   <h2 className={cn("font-brand text-xl font-normal tracking-[-0.02em]", "text-ink")}>{selectedSession.title || (selectedAgent ? `${selectedAgent.display_name} Session` : "Session")}</h2>
-                  <p className={cn("mt-2 text-xs", "text-muted")}>输入目标开始当前 Session</p>
+                  <p className={cn("mt-2 text-xs", "text-muted")}>输入消息，开始这次对话</p>
                 </div>}
               </div>
             </section>
             {!stuckToBottom && <button aria-label="回到底部" className={cn("absolute bottom-32 left-1/2 z-20 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border px-3 text-xs shadow-panel transition-opacity", "bg-surface", "text-ink-soft", "border-line-strong")} onClick={() => { const viewport = conversationViewport.current; if (viewport) viewport.scrollTo({ top: viewport.scrollHeight, behavior: "smooth" }); }} type="button"><ChevronDown className="size-3.5" />回到最新</button>}
             <footer className="px-8 pb-5 pt-3">
+              {selectedSession.archived_at && <div className="cb-reopen">已{selectedSession.trashed ? "移入回收站" : "归档"}，恢复后可继续对话。
+                <button onClick={()=>void updateSession({archived:false})}>恢复会话</button></div>}
               <div className="mx-auto grid min-w-0 w-full max-w-[880px] gap-3">
                 {sessionView && <SessionQueue
                   cancellingTurnId={cancellingTurnId}
@@ -1433,14 +1697,14 @@ export function Workbench() {
                   turns={sessionView.snapshot.runtime.queue.turns}
                 />}
                 <Composer
-                  key={nativeComposerEpoch}
+                  key={draftKey+":"+nativeComposerEpoch}
                   attachments={attachments}
                   commands={commands}
                   commandCatalogState={commandCatalogState}
                   contextOpen={contextOpen}
                   workspaceListing={workspaceListing}
                   workspaceLoading={workspaceLoading}
-                  disabled={false}
+                  disabled={!!selectedSession.archived_at || !sessionView || loadingSession}
                   draft={draft}
                   model={model}
                   modelOption={modelOption}
@@ -1459,6 +1723,7 @@ export function Workbench() {
                   onContextNavigate={(path, root) => void browseWorkspace(path, root)}
                   onContextOpen={toggleContext}
                   onDraft={handleDraftChange}
+                onDictation={text=>setDraft(old=>old+text)}
                   onFiles={() => fileInput.current?.click()}
                   onModel={(value) => { setModel(value); void updateSession({ model: value || null }); }}
                   onEffort={setSessionEffort}
@@ -1475,6 +1740,7 @@ export function Workbench() {
           </div>
         )}
       </main>
+      </div>
 
       {decision}
       {paletteOpen && <CommandPalette
@@ -1482,11 +1748,11 @@ export function Workbench() {
         agents={agents}
         canCreate={Boolean(selectedAgent && selectedAgent.status === "healthy")}
         onClose={() => setPaletteOpen(false)}
-        onCreateSession={() => { if (selectedAgent) void createSession(selectedAgent.agent_id); }}
+        onCreateSession={() => void startBlank(selectedAgentId)}
         onSelectAgent={(id) => { selectAgent(id); }}
         onSelectSession={selectSession}
         onToggleTheme={toggleTheme}
-        sessions={sessions}
+        sessions={labeled}
       />}
       <input className="hidden" multiple onChange={(event) => { if (event.target.files) void addFiles(event.target.files); event.target.value = ""; }} ref={fileInput} type="file" />
       {nativeReview && nativeReview.sessionId === selectedSessionId && (
@@ -1498,7 +1764,9 @@ export function Workbench() {
           <pre className="whitespace-pre-wrap break-words text-sm">{nativeReview.text}</pre>
         </aside>
       )}
-      {notice && <div className={cn("fixed bottom-6 right-6 z-50 flex items-center gap-2 rounded-md border px-3 py-2 text-xs", notice.kind === "error" ? cn("bg-danger-soft", "text-danger", "border-line-strong") : cn("bg-surface", "text-ink", "border-line-strong"), "shadow-panel")} role="status">{notice.kind === "error" && <X className="size-3.5 shrink-0" />}{notice.text}</div>}
+      {notice && <div className={cn("cb-notice fixed bottom-6 right-6 z-50 flex max-w-[calc(100vw-3rem)] items-center gap-2 rounded-md border px-3 py-2 text-xs", notice.kind === "error" ? cn("bg-danger-soft", "text-danger", "border-line-strong") : cn("bg-surface", "text-ink", "border-line-strong"), "shadow-panel")} role="status">
+        {notice.kind !== "info" && <Mascot key={notice.text} pose={notice.kind === "error" ? "hmm" : "joy"}/>}{notice.text}
+      </div>}
     </div>
   );
 }

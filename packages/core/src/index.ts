@@ -12,4 +12,5 @@ export * from "./mentions.js";
 export type { StdioMcpServerConfig } from "./mcp-types.js";
 
 export type * from "./management-types.js";
+export type * from "./personal-types.js";
 export type * from "./task-management-types.js";

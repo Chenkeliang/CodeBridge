@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Check, KeyRound, Plug, RefreshCw, Save, X } from "lucide-react";
+import { Check, KeyRound, Plug, RefreshCw, Save, X } from "@/components/icons";
 import type { ManagedChannel, ChannelVerification } from "@codebridge/core";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";

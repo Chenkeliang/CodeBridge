@@ -1,5 +1,5 @@
 .cb-home .flow {
-  --trace-left: #83d9bc;
+  --trace-left: #ff885a;
   --trace-right: #96bfdb;
   --edge-ink: #474f51;
   --slot: #1c1f21;
@@ -7,17 +7,17 @@
   position: relative;
   container: routes / inline-size;
   background:
-    radial-gradient(ellipse at 50% 52%, #29473c80, transparent 60%),
-    linear-gradient(112deg, #111c19, #101916 49%, #11191e);
+    radial-gradient(ellipse at 50% 52%, #46333066, transparent 60%),
+    linear-gradient(112deg, #151416, #101011 49%, #131418);
   isolation: isolate;
 }
 .cb-shell[data-theme="paper"] .flow {
-  --trace-left: #208769;
+  --trace-left: #c55320;
   --trace-right: #4f70a4;
   --edge-ink: #cdd7de;
   --slot: #ffffff;
   --grid: #6984991c;
-  background: radial-gradient(ellipse at 50% 37%, #fff, transparent 62%), linear-gradient(112deg, #eef6f3, #eff3fa);
+  background: radial-gradient(ellipse at 50% 37%, #fff, transparent 62%), linear-gradient(112deg, #f6f4f1, #eff3fa);
 }
 .cb-home .flow:before {
   content: "";
@@ -51,7 +51,7 @@
   height: max(calc(53px * var(--nodes)), clamp(240px, 21cqw, 302px));
   margin: 8px 0 20px;
 }
-.cb-home .cb-scene {
+.cb-home .cb-route-scene {
   position: absolute;
   left: 0;
   top: -14px;

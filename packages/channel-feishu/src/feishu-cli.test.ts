@@ -39,6 +39,50 @@ beforeEach(() => {
   mockOutput({ ok: true, access_token: "private-token" });
 });
 
+const missingReaction={ok:false,identity:"user",error:{
+  type:"authorization",subtype:"missing_scope",missing_scopes:["im:message.reactions:read"]}};
+function queueOutput(payload:unknown, error=false) {
+  vi.mocked(spawn).mockImplementationOnce(()=>{
+    const child=Object.assign(new EventEmitter(),{stdout:new PassThrough(),stderr:new PassThrough()});
+    queueMicrotask(()=>{(error?child.stderr:child.stdout).write(JSON.stringify(payload));child.emit("close",error?3:0)});
+    return child as unknown as ReturnType<typeof spawn>;
+  });
+}
+it("reads only the four fixed IM endpoints when the personal shortcut insists on reactions", async()=>{
+  const record={message_id:"om_1",chat_id:"oc_room",msg_type:"text",sender:{id:"ou_1",sender_name:"Peer",sender_type:"user"},
+    create_time:"1780000000000",mentions:[{id:"ou_me",key:"@_user_1",name:"Me"}],body:{content:JSON.stringify({text:"@_user_1 check 425"})},message_position:9};
+  const data=(items:unknown[])=>({ok:true,identity:"user",data:{items,has_more:false}});
+  queueOutput(missingReaction,true);
+  queueOutput(data([{id:"om_1",meta_data:{message_id:"om_1",chat_id:"oc_room"}}]));
+  queueOutput(data([record]));
+  queueOutput(data([{chat_id:"oc_room",name:"Room",chat_mode:"group"}]));
+  const fresh=new FeishuCli({dataDir:"/tmp/fixture",appId:"cli_demo",appSecret:"demo",domain:"https://open.feishu.cn"});
+  const r=await fresh.personalPage({kind:"search",start:"2026-01-01T00:00:00Z",end:"2026-01-02T00:00:00Z",atMe:true});
+  expect(r.messages).toMatchObject([{chat_type:"group",chat_name:"Room",content:"@Me check 425",sender:{name:"Peer"}}]);
+  queueOutput(data([record]));
+  expect((await fresh.personalPage({kind:"message",id:"om_1"})).messages).toMatchObject([{message_id:"om_1"}]);
+  queueOutput(data([record]));
+  await fresh.personalPage({kind:"chat",chat:"oc_room",start:"2026-01-01T00:00:00Z"});
+  queueOutput(data([{...record,thread_id:"omt_thread",parent_id:"om_source"}]));
+  expect((await fresh.personalPage({kind:"thread",thread:"omt_thread"})).messages).toMatchObject([{reply_to:"om_source"}]);
+  const calls=vi.mocked(spawn).mock.calls.map(x=>x[1] as string[]);
+  expect(calls.map(a=>a[4])).toContain("/open-apis/im/v1/messages/search");
+  expect(calls.filter(a=>a.includes("api"))).toHaveLength(6);
+  expect(calls.every(a=>a.includes("user")&&!a.includes("--yes")&&!a.includes("bot"))).toBe(true);
+  expect(JSON.stringify(calls)).not.toMatch(/reactions\/|messages-reply|check 425/);
+  queueOutput(data([{...record,message_id:"om_other"}]));
+  await expect(fresh.personalPage({kind:"message",id:"om_1"})).rejects.toThrow();
+});
+it("never substitutes other identities, permissions or writes and accepts an explicitly empty task page",async()=>{
+  queueOutput({...missingReaction,error:{...missingReaction.error,missing_scopes:["im:message:readonly"]}},true);
+  await expect(cli.personalPage({kind:"message",id:"om_1"})).rejects.toThrow();
+  queueOutput(missingReaction,true);
+  await expect(cli.personalReply({message:"om_1",thread:false},"ok","once")).rejects.toThrow();
+  queueOutput({ok:true,identity:"user",data:{items:null,has_more:false,page_token:""}});
+  expect(await cli.personalPage({kind:"tasks"})).toMatchObject({items:[]});
+  expect(spawn).toHaveBeenCalledTimes(3);
+});
+
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
@@ -67,6 +111,37 @@ it("keeps bot group lookup and authorized user directory search as explicit sepa
   expect(vi.mocked(spawn).mock.calls[0]![1]).toEqual(expect.arrayContaining(["--as", "bot", "--chat-id", "oc_alert"]));
   await cli.searchUser("示例成员甲");
   expect(vi.mocked(spawn).mock.calls[1]![1]).toEqual(expect.arrayContaining(["--as", "user", "--query", "示例成员甲"]));
+});
+
+it("binds the private CLI to a matching codebridge user and never passes draft text as argv", async () => {
+  const info={identity:"user",appId:"cli_bot",profile:"codebridge",available:true,onBehalfOf:{openId:"ou_local",userName:"Local"}};
+  mockOutput(info);
+  await expect(cli.personalAccount("ou_local")).resolves.toBe("Local");
+  await expect(cli.personalAccount("ou_other")).rejects.toThrow("本机所有者");
+  mockOutput({...info,appId:"cli_other"});
+  await expect(cli.personalAccount("ou_local")).rejects.toThrow();
+  mockOutput({ok:true,identity:"user",data:{message_id:"om_result"}});
+  const text="@private.txt";
+  await cli.personalReply({message:"om_native",thread:true},text,"send-key");
+  expect(vi.mocked(spawn).mock.calls.at(-1)![1]).toEqual(expect.arrayContaining([
+    "--profile","codebridge","im","+messages-reply","--as","user","--reply-in-thread","--idempotency-key","send-key","--text","-",
+  ]));
+  expect(vi.mocked(spawn).mock.calls.at(-1)![1]).not.toContain(text);
+  expect(input).toHaveBeenLastCalledWith(text);
+  await cli.personalReply({url:"https://example.feishu.cn/docx/Demo",comment:"12"},"核对完毕","reply-key");
+  expect(input).toHaveBeenLastCalledWith(JSON.stringify([{type:"text",text:"核对完毕"}]));
+  mockOutput({ok:true,identity:"bot",data:{}});
+  await expect(cli.personalPage({kind:"tasks"})).rejects.toThrow();
+  await expect(cli.read(["im","+messages-search","--is-at-me"],"oc_demo")).rejects.toThrow();
+});
+
+it("refuses untrusted recipient or CLI option substitutions before spawning a user process",async()=>{
+  const url="https://example.feishu.cn/docx/Demo";
+  await expect(cli.personalReply({url,comment:"--help"},"text","reply-key")).rejects.toThrow();
+  await expect(cli.personalReply({url:"https://example.net/docx/name",comment:"123"},"text","reply-key")).rejects.toThrow();
+  await expect(cli.personalPage({kind:"chat",chat:"--profile",start:"2026-12-01T00:00:00Z"})).rejects.toThrow();
+  await expect(cli.personalPage({kind:"replies",url,comment:"--as"})).rejects.toThrow();
+  expect(spawn).not.toHaveBeenCalled();
 });
 
 it("generates an authorization QR using the original URL and a relative output path", async () => {

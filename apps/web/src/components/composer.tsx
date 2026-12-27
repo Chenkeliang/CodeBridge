@@ -1,4 +1,5 @@
 import { COMMAND_DIAGNOSTIC_PAGE_SIZE, NATIVE_COMMAND_UNAVAILABLE, parseNativeSessionCommand, SLASH_COMMAND_ALIASES } from "@codebridge/core/native-session-command";
+import { Dictation } from "./dictation";
 import { ComposerAttachments } from "@/components/composer-attachments";
 import { ComposerActions, ModelControls, PermissionControl } from "@/components/composer-controls";
 import { MarkdownComposer, type ComposerPickerKey, type ComposerTrigger } from "@/components/markdown-composer/markdown-composer";
@@ -13,17 +14,19 @@ import type {
 import { cn } from "@/lib/utils";
 import { applyComposerSuggestion, composerTrigger, filterCommands, workspacePaths } from "@/lib/workbench-logic";
 import {
-  ChevronDown,
+  AtSign, ChevronDown,
   ChevronRight,
   FileText,
   FolderOpen,
   LoaderCircle,
   ArrowUp,
   Square,
-} from "lucide-react";
+} from "@/components/icons";
 import { useState } from "react";
 
 type ComposerProps = {
+  agentControl?: React.ReactNode;
+  onDictation?: (text: string) => void;
   attachments: MessageAttachmentInput[];
   commands: AgentCommand[];
   commandCatalogState?: "loading" | "unavailable";
@@ -63,7 +66,7 @@ type ComposerProps = {
   running: boolean;
 };
 
-export function Composer({ attachments, commands, commandCatalogState, contextOpen, workspaceListing, workspaceLoading, disabled, draft, model, modelOption, effort, thoughtLevelOption, configOverrides, speedOption, permissionMode, permissionOption, sending, session, commandOpen, running, onAddFiles, onCommandOpen, onContext, onContextNavigate, onContextOpen, onDraft, onFiles, onModel, onEffort, onConfigOverride, onPermissionMode, onPickDirectory, onRemoveAttachment, onSubmit, onStop }: ComposerProps) {
+export function Composer({ agentControl, onDictation, attachments, commands, commandCatalogState, contextOpen, workspaceListing, workspaceLoading, disabled, draft, model, modelOption, effort, thoughtLevelOption, configOverrides, speedOption, permissionMode, permissionOption, sending, session, commandOpen, running, onAddFiles, onCommandOpen, onContext, onContextNavigate, onContextOpen, onDraft, onFiles, onModel, onEffort, onConfigOverride, onPermissionMode, onPickDirectory, onRemoveAttachment, onSubmit, onStop }: ComposerProps) {
   const trigger = composerTrigger(draft);
   const commandQuery = trigger?.kind === "command" ? trigger.query : "";
   const matches = filterCommands(commands, commandQuery);
@@ -204,7 +207,7 @@ export function Composer({ attachments, commands, commandCatalogState, contextOp
       onTrigger={handleTrigger}
       value={draft}
     />
-    <div className="cb-tools flex items-end justify-between gap-3 px-3 pb-2.5">
+    <div className="cb-tools flex items-center justify-between gap-3 px-3 pb-2.5">
       <div className="flex items-center gap-1">
         <ComposerActions
 
@@ -214,10 +217,11 @@ export function Composer({ attachments, commands, commandCatalogState, contextOp
           onPickDirectory={onPickDirectory}
           onWorkspaceContext={openWorkspaceContext}
         />
+        {hasWorkspace && <Button type="button" aria-label="浏览会话目录" title="插入文件或目录" variant="ghost" size="icon" className="cb-browse"
+          disabled={disabled || sending} onClick={openWorkspaceContext}><AtSign size={17}/></Button>}
+        {agentControl}
         <PermissionControl onValue={onPermissionMode} option={permissionOption} value={permissionMode} />
-      </div>
-      <div className="flex items-center gap-1.5">
-        <ModelControls
+        {!agentControl && <ModelControls
           configOverrides={configOverrides}
           effort={effort}
           model={model}
@@ -227,7 +231,11 @@ export function Composer({ attachments, commands, commandCatalogState, contextOp
           onModel={onModel}
           speedOption={speedOption}
           thoughtLevelOption={thoughtLevelOption}
-        />
+        />}
+      </div>
+      <div className="flex items-center gap-1.5">
+        <span className="cb-count" aria-label="草稿字符数">{draft.length} 字</span>
+        {onDictation && <Dictation disabled={sending || disabled} onText={onDictation}/>}
         {running && <Button
           aria-label="停止当前 Run"
           className="size-8 bg-danger-soft px-0 text-danger"

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { ShieldAlert, Stamp, X } from "lucide-react";
+import { ShieldAlert, Stamp, X } from "@/components/icons";
 import { Button } from "./ui/button";
 import "./decision-dialog.css";
 

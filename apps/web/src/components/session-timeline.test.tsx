@@ -67,6 +67,26 @@ function timelineTurn(kind: TimelineBlockView["kind"], segments: TimelineSegment
 }
 
 describe("SessionTimeline", () => {
+  it("keeps tool names without leaking metadata, consolidates adjacent errors and labels stops", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const turn = timelineTurn("tool", [])[0]!;
+    turn.status = "cancelled";
+    turn.blocks[0]!.metadata = { name: "read", output: "private result" };
+    for (const [i, text] of ["offline", "offline", "denied"].entries()) {
+      const block = timelineTurn("error", [segment(String(i), text)])[0]!.blocks[0]!;
+      turn.blocks.push({ ...block, block_id: "error-" + i });
+    }
+    act(() => root.render(<SessionTimeline {...timelineProps} turns={[turn]} />));
+    expect(host.textContent).toContain("read");
+    expect(host.textContent).not.toContain("private result");
+    expect(host.textContent).toContain("同一错误出现 2 次");
+    expect(host.textContent?.match(/offline/g)).toHaveLength(1);
+    expect(host.textContent).toContain("denied");
+    expect(host.textContent).toContain("本轮已停止");
+    act(() => root.unmount());
+    host.remove();
+  });
 
   it("mounts only the server-provided Turn window", () => {
     const host = document.body.appendChild(document.createElement("div"));

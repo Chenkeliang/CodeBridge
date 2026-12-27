@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
+import type { AgentEvent } from "@codebridge/core";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { initializeSessionRuntimeSchema } from "./session-schema.js";
 import { projectSessionEvent } from "./session-projector.js";
@@ -600,6 +601,46 @@ export class SqliteEventStore {
     return row ? toWorkItem(row) : undefined;
   }
 
+  /** Read the queue index only. Never ship message payloads to the navigation tree. */
+  workbenchStates(): Record<string, "running" | "paused" | "queued"> {
+    const rows = this.database.prepare(`SELECT session_id, CASE
+        WHEN active_run_id IS NOT NULL THEN 'running'
+        WHEN queue_state = 'paused' THEN 'paused'
+        ELSE 'queued' END AS state
+      FROM session_runtime r
+      WHERE active_run_id IS NOT NULL OR queue_state = 'paused' OR EXISTS (
+        SELECT 1 FROM session_turns t WHERE t.session_id = r.session_id AND t.status = 'queued'
+      )`).all() as { session_id: string; state: "running" | "paused" | "queued" }[];
+    return Object.fromEntries(rows.map(row => [row.session_id, row.state]));
+  }
+
+  /** Live channel turns only. Imported history and automatic task submissions are not new user messages. */
+  workbenchActivity(since: string, until: string): import("@codebridge/core").WorkbenchActivity {
+    const result = { web: 0, feishu: 0, telegram: 0, other: 0 };
+    // Drive the join from the much smaller runtime table. The existing session index
+    // excludes dormant sessions before SQLite examines the JSON for the requested window.
+    const rows = this.database.prepare(`SELECT
+        CASE WHEN json_valid(t.message_json)
+          THEN json_extract(t.message_json, '$.actorRef.channel') END AS channel,
+        count(*) AS total
+      FROM session_runtime r CROSS JOIN session_turns t
+      WHERE r.updated_at >= ? AND t.session_id = r.session_id
+        AND t.created_at >= ? AND t.created_at <= ?
+        AND t.status <> 'cancelled' AND t.turn_id NOT GLOB 'turn_import_*'
+        AND NOT EXISTS (
+          SELECT 1 FROM idempotency_responses receipt
+          WHERE receipt.namespace = 'session:message:' || t.session_id
+            AND receipt.idempotency_key GLOB 'agent-task:*'
+            AND CASE WHEN json_valid(receipt.response) THEN json_extract(receipt.response, '$.turn.turnId') END = t.turn_id
+        )
+      GROUP BY channel`).all(since, since, until);
+    for (const { channel, total } of rows) {
+      const key = channel === "web" || channel === "feishu" || channel === "telegram" ? channel : "other";
+      result[key] += Number(total);
+    }
+    return result;
+  }
+
   getSessionRuntime(sessionId: string): SessionRuntime | undefined {
     const row = this.database
       .prepare("SELECT * FROM session_runtime WHERE session_id = ?")
@@ -876,6 +917,28 @@ export class SqliteEventStore {
       .prepare("SELECT total_changes() AS value")
       .get() as { value?: number } | undefined;
     return Number(row?.value ?? 0);
+  }
+
+  /** Only dispatched local turns have a matching provider run. Never match by prompt alone. */
+  providerRunMessages(sessionId: string, providerSessionId: string) {
+    return this.database.prepare(
+      `SELECT r.id, r.created_at AS started, r.updated_at AS ended,
+              json_extract(t.message_json,'$.text') AS text,
+              json_array_length(t.message_json,'$.attachmentIds') AS attachments
+       FROM session_turns t JOIN runs r ON r.id = t.dispatched_run_id
+       WHERE t.session_id = ? AND r.session_id = t.session_id AND r.provider_session_id = ?
+         AND r.status = 'succeeded' AND t.turn_id NOT GLOB 'turn_import_*'
+       ORDER BY t.queue_position`
+    ).all(sessionId, providerSessionId) as Array<{id: string; started: string; ended: string; text: string; attachments: number}>;
+  }
+
+  /** Only called after the provider, request and local dispatch window match. */
+  providerRunOutput(runId: string): AgentEvent[] {
+    return this.database.prepare(
+      `SELECT payload FROM domain_events WHERE run_id = ? AND type = 'AGENT_EVENT'
+         AND json_extract(payload,'$.event.type') IN ('text_delta','thought_delta','tool_end')
+       ORDER BY sequence`
+    ).all(runId).map(row => (JSON.parse(String(row.payload)) as { event: AgentEvent }).event);
   }
 
   getProviderHistoryImport(

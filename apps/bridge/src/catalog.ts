@@ -39,16 +39,17 @@ function secure(file: string, mode: number) {
   )
     throw Error("Unsafe path or permissions: " + path.basename(file));
 }
-export function privateDatabase(root: string, name: string) {
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+export function privateDatabase(root: string, name: string, { readOnly = false } = {}) {
+  if (!readOnly) fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const dir = fs.realpathSync(root);
   const st = fs.statSync(dir);
   if (st.uid !== process.getuid?.() || st.mode & 0o022) throw Error("Unsafe data directory");
   const file = path.join(dir, name);
-  if (!fs.existsSync(file)) fs.closeSync(fs.openSync(file, "wx", 0o600));
+  if (!readOnly && !fs.existsSync(file)) fs.closeSync(fs.openSync(file, "wx", 0o600));
   secureDatabase(file);
-  const db = new DatabaseSync(file);
-  db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF");
+  const db = new DatabaseSync(file, { readOnly });
+  db.exec(readOnly ? "PRAGMA trusted_schema=OFF" :
+    "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF");
   return db;
 }
 function secureDatabase(file: string) {

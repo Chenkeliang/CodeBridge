@@ -1,6 +1,6 @@
 import "./resource-pages.css";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowUpRight, CalendarClock, Check, Clock3, ClipboardList, FileCheck2, ListChecks, Paperclip, ChevronRight, Download, FileText, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Save, Send } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { ArrowLeft, ArrowUpRight, CalendarClock, Check, Clock3, ClipboardList, FileCheck2, ListChecks, Paperclip, ChevronRight, Download, FileText, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Save, Send, Settings2, MoreHorizontal } from "@/components/icons";
 import type { AgentTaskDefinition, AgentTaskDraft, AgentTaskOptions, AgentTaskTarget, TaskPreflight } from "@codebridge/core";
 import { useDecision } from "./decision-dialog";
 import { api, request } from "@/lib/api";
@@ -101,12 +101,36 @@ function TaskOrganizer({items,revision,done}:{items:AgentTaskDefinition[];revisi
   </div>;
 }
 
-export function AgentTasksPage({ initial, onCount, onNotify, onOpenSession }: { initial?: TaskLocation | null; onCount?: (count: number) => void; onNotify: Notify; onOpenSession: (id: string) => Promise<void> }) {
-  const list = useTaskResource(api.agentTasks), choices = useTaskResource(api.agentTaskOptions, false);
+export function AgentTasksPage({ initial, onCount, onNotify, onOpenSession, navigation, onScheduleSettings, onDirtyChange }: {
+  initial?: TaskLocation | null; onCount?: (count: number) => void; onNotify: Notify; onOpenSession: (id: string) => Promise<void>;
+  navigation?: ReactNode; onScheduleSettings?: () => void; onDirtyChange?: (dirty: boolean) => void;
+}) {
+  const readPlans = useCallback(async () => ({...await api.agentTasks(), readAt: Date.now()}), []);
+  const list = useTaskResource(readPlans), choices = useTaskResource(api.agentTaskOptions, false);
   const [view, setView] = useState<View>(() => initial ? initial.attemptId ? { kind: "attempt", id: initial.taskId, attemptId: initial.attemptId } : { kind: "task", id: initial.taskId } : { kind: "list" });
   const [query, setQuery] = useState("");
   const [folder,openFolder]=useState("当前"),[picked,pick]=useState<string[]>([]);
   const [manage,setManage]=useState(false);
+  const [ask, decision] = useDecision();
+  const toggle = useTaskMutation();
+  async function switchPlan(task: AgentTaskDefinition) {
+    if (!list.data || task.lifecycle || task.followup || task.pendingReviewAttemptId !== undefined || toggle.busy) return;
+    const label = task.enabled ? "暂停" : "恢复";
+    if (await ask({
+      title: label + "未来调度？",
+      detail: task.name + " · " + task.schedule + "（" + task.timezone + "）" +
+        (task.enabled ? "。不影响正在运行的任务。" : "。按原设置运行，结果交付至" + destination(task.target) + "。"),
+      confirmLabel: label + "调度",
+    }) === null) return;
+    const action = task.enabled ? "pause" : "resume";
+    const result = await toggle.perform(action+":"+task.id+":"+task.version, key=>
+      api.agentTaskAction(task.id,action,list.data!.revision,{version:task.version},key));
+    await list.reload();
+    if (result) onNotify(task.enabled ? "未来调度已暂停" : suspended ? "计划已启用，后台调度仍处于关闭状态" : "未来调度已恢复");
+  }
+  useEffect(()=>{
+    if (view.kind !== "new" && view.kind !== "edit" && view.kind !== "copy") onDirtyChange?.(false);
+  },[view.kind, onDirtyChange]);
   useEffect(() => {
     if (list.data) onCount?.(list.data.tasks.filter(t=>!t.lifecycle).length);
   }, [list.data, onCount]);
@@ -114,9 +138,9 @@ export function AgentTasksPage({ initial, onCount, onNotify, onOpenSession }: { 
     ?? (target.channel==="local"?"仅本地":target.channel==="feishu"?"飞书 · 名称待核实（尾号 "+target.chatId?.slice(-6)+"）":"Telegram");
   const suspended = list.data?.scheduler.enabled === false;
   const openAttempt = (id: string, attemptId: string) => setView({ kind: "attempt", id, attemptId });
-  if(view.kind==="copy"&&choices.data&&list.data) return <AgentTaskEditor options={choices.data} revision={list.data.revision} copyFrom={view.task}
+  if(view.kind==="copy"&&choices.data&&list.data) return <AgentTaskEditor onDirtyChange={onDirtyChange} options={choices.data} revision={list.data.revision} copyFrom={view.task}
     onCancel={()=>setView({kind:"list"})} onSaved={task=>{void list.reload();openFolder("当前");setView({kind:"task",id:task.id})}}/>;
-  if ((view.kind === "new" || view.kind === "edit") && choices.data && list.data) return <AgentTaskEditor
+  if ((view.kind === "new" || view.kind === "edit") && choices.data && list.data) return <AgentTaskEditor onDirtyChange={onDirtyChange}
     key={view.kind === "edit" ? view.task.id : "new"} options={choices.data} revision={view.kind === "edit" ? view.revision : list.data.revision}
     task={view.kind === "edit" ? view.task : undefined} onCancel={() => setView(view.kind === "edit" ? { kind: "task", id: view.task.id } : { kind: "list" })}
     onSaved={(task) => { void list.reload(); setView({ kind: "task", id: task.id }); onNotify(task.enabled ? suspended ? "任务已保存，后台调度仍处于关闭状态" : "任务已保存，将按计划执行" : "任务已保存为暂停状态"); }} />;
@@ -134,18 +158,29 @@ export function AgentTasksPage({ initial, onCount, onNotify, onOpenSession }: { 
     if(folder==="暂停")return !t.enabled&&(!t.followup||t.followup.status==="waiting");
     return true;
   });
+  tasks.sort((a,b) => {
+    const when = (t: AgentTaskDefinition) => t.enabled && t.nextRunAt ? Date.parse(t.nextRunAt) : Infinity;
+    return when(a)-when(b);
+  });
   const scheduler = list.data?.scheduler;
   const filtered = search ? tasks.filter((task) => [task.name, task.agentId, destination(task.target), taskState(task,suspended), task.watch ? watchLabels[task.watch.source] : ""].some((text) => text.toLowerCase().includes(search))) : tasks;
   return <section aria-label="Agent定时任务" className="resource-page resource-task-list flex min-h-0 flex-1 flex-col overflow-y-auto">
-    <header className="resource-heading"><div><h1 className="font-brand text-xl font-normal tracking-tight text-ink">定时任务</h1><p className="mt-1 text-sm leading-6 text-muted">按计划执行或监控变化，查看下次检查时间和运行记录。</p></div>
+    <header className="resource-heading"><div><h1 className="font-brand text-xl font-normal tracking-tight text-ink">自动化任务</h1><p className="mt-1 text-sm leading-6 text-muted">查看下次运行时间，跟进结果和投递记录。</p></div>
       <div className="flex gap-2"><Button aria-label="刷新定时任务" onClick={() => { void list.reload(); void choices.reload(); }} size="sm" variant="outline"><RefreshCw className="mr-1.5 size-3.5" />刷新</Button><Button disabled={!choices.data || !list.data} onClick={() => setView({ kind: "new" })} size="sm" variant="secondary"><Plus className="mr-1.5 size-4" />新建定时任务</Button></div></header>
-    <div className="resource-content grid gap-5"><TaskError message={list.error} /><TaskError message={choices.error ? `任务列表仍可查看；新建和编辑所需的可选项未读到：${choices.error}` : null} />
+    {decision}
+    <div className="resource-content grid gap-5">
+      {navigation}
+      <TaskError message={toggle.error}/><TaskError message={list.error} /><TaskError message={choices.error ? `任务列表仍可查看；新建和编辑所需的可选项未读到：${choices.error}` : null} />
       <div className="flex flex-wrap items-center justify-between gap-3"><div className="resource-switcher flex-wrap">{["当前","运行中","暂停","已结束","已归档","回收站"].map(s=><button key={s} aria-pressed={folder===s} onClick={()=>{openFolder(s);pick([]);setQuery("")}}>{s}</button>)}</div>
-      <Button size="sm" variant="outline" onClick={()=>{setManage(!manage);pick([])}}>{manage?"完成管理":"批量管理"}</Button></div>
+      <div className="flex items-center gap-1">
+        {onScheduleSettings && <Button size="sm" variant="ghost" onClick={onScheduleSettings}><Settings2 size={15}/>调度设置</Button>}
+        <Button size="sm" variant="outline" onClick={()=>{setManage(!manage);pick([])}}>{manage?"完成管理":"批量管理"}</Button>
+      </div></div>
       {manage&&list.data&&<div className="resource-panel resource-panel-body flex flex-wrap gap-3 items-center"><Button size="sm" variant="ghost" onClick={()=>pick(picked.length?[]:filtered.slice(0,100).map(t=>t.id))}>{picked.length?"取消选择":"全选当前结果"}</Button>
       <TaskOrganizer revision={list.data.revision} items={filtered.filter(t=>picked.includes(t.id))} done={()=>{pick([]);void list.reload()}}/></div>}
-      {folder==="当前"&&!manage&&scheduler && scheduler.enabled !== false && !search && <ScheduleTimeline tasks={tasks} onSelect={id => setView({ kind: "task", id })} />}
       {scheduler && <div className="resource-section-title">
+        <details className="cb-schedule-summary" open={!!scheduler.lastError || scheduler.maintenance || scheduler.enabled === false}>
+          <summary><Clock3 size={15}/>{scheduler.enabled===false?"后台调度已关闭":scheduler.maintenance?"维护中":scheduler.lastError?"最近检查失败":scheduler.running?"调度状态":"调度器未启动"} <ChevronRight size={13}/></summary>
         <div className="text-xs leading-6 text-muted" role="status">
           <p className="resource-state" data-state={scheduler.maintenance || scheduler.enabled === false ? "pending" : scheduler.running ? "connected" : "disconnected"}>
             {scheduler.enabled === false ? "后台调度已关闭。可在配置中心的自动化调度中开启。" : scheduler.maintenance ? "服务正在维护，暂不触发新任务。" : scheduler.running ? "调度器已启动，每 15 秒检查计划。" : "调度器尚未启动，当前不会自动执行。"}
@@ -153,19 +188,58 @@ export function AgentTasksPage({ initial, onCount, onNotify, onOpenSession }: { 
           </p>
           {scheduler.active !== undefined && scheduler.maxConcurrent !== undefined && <p>运行中 {scheduler.active} 项 · 后台并发上限 {scheduler.maxConcurrent} 项</p>}
           {scheduler.lastError && <p className="text-danger">最近调度检查未完成 · {scheduler.lastError}</p>}</div>
+          {folder==="当前"&&!manage&&scheduler.running && !scheduler.maintenance && scheduler.enabled!==false && !search &&
+            <ScheduleTimeline tasks={tasks} onSelect={id => setView({kind:"task",id})}/>}
+        </details>
         {tasks.length > 0 && <input aria-label="搜索定时任务" className="w-full rounded-md border border-line bg-surface px-3 py-2 text-sm sm:max-w-64" onChange={(event) => setQuery(event.target.value)} placeholder="按任务名、Agent 或状态搜索" type="search" value={query} />}
       </div>}
       {!list.data ? <p className="py-10 text-sm text-muted" role="status">{list.loading ? "正在读取定时任务…" : "定时任务尚未读到，请刷新后重试。"}</p> : !list.data.tasks.length ? <div className="resource-panel resource-empty"><CalendarClock className="size-6 text-muted" /><h2 className="text-base font-medium text-ink">还没有Agent定时任务</h2><p className="max-w-prose text-sm leading-6 text-muted">从一句清楚的指令开始，选择Agent、项目目录和执行时间。新任务默认暂停，可先检查并手动运行一次。</p><Button disabled={!choices.data} onClick={() => setView({ kind: "new" })} variant="outline">创建第一个任务</Button></div>
         : !filtered.length ? <div className="resource-panel resource-empty" role="status"><p>没有匹配的定时任务</p><Button onClick={() => setQuery("")} variant="outline">清空搜索</Button></div>
-        : <div className="resource-list divide-y divide-line">{filtered.map((task) => <div key={task.id} className="flex gap-2 items-center">{manage&&<input type="checkbox" aria-label={"选择 "+task.name} checked={picked.includes(task.id)} onChange={e=>pick(e.target.checked?[...picked,task.id]:picked.filter(id=>id!==task.id))}/>}<button className="grid w-full grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-4 py-4 text-left transition-colors hover:bg-surface-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-muted" key={task.id} onClick={() => setView({ kind: "task", id: task.id })} type="button">
-          <span className="min-w-0"><span className="block break-words text-sm font-medium text-ink">{task.name}</span><span className="mt-1 block text-xs leading-5 text-muted">{task.agentId} · {destination(task.target)}{task.lastRunAt && ` · 上次 ${taskDate(task.lastRunAt, task.timezone)}`}<span className="block sm:inline">{!suspended && task.enabled && task.pendingReviewAttemptId === undefined && task.nextRunAt ? ` · 下次 ${taskDate(task.nextRunAt, task.timezone)}（${task.timezone}）` : ""}</span></span></span>
-          <span className="resource-state" data-state={taskSignal(task,suspended)}>{task.lifecycle?(task.lifecycle==="trash"?"回收站":"已归档"):taskState(task,suspended)}</span><ChevronRight className="size-4 text-muted" /></button></div>)}</div>}
+        : <div className="resource-list cb-plan-list">{filtered.map(task => {
+          const status = task.lifecycle ? task.lifecycle==="trash"?"回收站":"已归档" : taskState(task,suspended);
+          const ended = task.parsedSchedule?.kind === "once" && (!task.nextRunAt && task.enabled ||
+            Date.parse(task.parsedSchedule.at) <= (list.data?.readAt ?? 0));
+          const canToggle = !ended && !task.lifecycle && !task.followup && task.pendingReviewAttemptId===undefined;
+          const Icon = !task.enabled ? Pause : task.watch ? ListChecks : Clock3;
+          const next = !suspended && scheduler?.running && !scheduler.maintenance && task.enabled && !task.lifecycle &&
+            task.pendingReviewAttemptId === undefined && task.nextRunAt;
+          return <div key={task.id} className="cb-plan-row">
+            {manage && <input type="checkbox" aria-label={"选择 "+task.name} checked={picked.includes(task.id)}
+              disabled={picked.length>=100 && !picked.includes(task.id)}
+              onChange={e=>pick(e.target.checked?[...picked,task.id]:picked.filter(id=>id!==task.id))}/>}
+            <button type="button" className="cb-plan-main" onClick={()=>setView({kind:"task",id:task.id})}>
+              <span className="resource-icon"><Icon size={18}/></span>
+              <span><strong>{task.name}</strong>
+                <small>{task.agentId} · {task.watch ? watchLabels[task.watch.source] : task.parsedSchedule?.label || task.schedule}
+                  {task.target.channel!=="local" && " · "+destination(task.target)}
+                </small>
+              </span>
+              {next && <time dateTime={next} title={task.timezone}>下次 {taskDate(next,task.timezone)}</time>}
+            </button>
+            <span className="resource-state" data-state={taskSignal(task,suspended)}>{status}</span>
+            {canToggle && !manage && <button type="button" role="switch" aria-checked={task.enabled} disabled={toggle.busy || !!scheduler?.maintenance}
+              className="cb-switch" title={task.enabled?"暂停未来调度":"恢复未来调度"} aria-label={"启用计划 "+task.name}
+              onClick={()=>void switchPlan(task)}><span/></button>}
+            <button type="button" className="cb-plan-more" aria-label={task.name+" · 管理任务"} title="查看详情和操作" onClick={()=>setView({kind:"task",id:task.id})}>
+              <MoreHorizontal size={18}/>
+            </button>
+          </div>;
+        })}</div>}
       <p className="text-xs leading-5 text-muted">Bridge 运行期间检查计划。暂停只停止未来触发，进行中的任务仍可在会话中查看或取消。</p>
     </div>
   </section>;
 }
-export function AgentTaskEditor({ options, revision, task, copyFrom, onCancel, onSaved }: { copyFrom?:AgentTaskDefinition; options: AgentTaskOptions; revision: string; task?: AgentTaskDefinition; onCancel: () => void; onSaved: (task: AgentTaskDefinition) => void }) {
+export function AgentTaskEditor({ options, revision, task, copyFrom, onCancel, onSaved, onDirtyChange }: { onDirtyChange?: (dirty:boolean)=>void; copyFrom?:AgentTaskDefinition; options: AgentTaskOptions; revision: string; task?: AgentTaskDefinition; onCancel: () => void; onSaved: (task: AgentTaskDefinition) => void }) {
   const [draft, setDraft] = useState(() => copyFrom?{...draftFor(options,copyFrom),name:copyFrom.name+" 副本",enabled:false,target:{channel:"local" as const}}:draftFor(options, task)), [preview, setPreview] = useState<TaskPreflight | null>(null);
+  const [ask, dialog] = useDecision();
+  const [initialDraft] = useState(draft);
+  const modified = JSON.stringify(draft)!==JSON.stringify(initialDraft);
+  useEffect(()=>onDirtyChange?.(modified),[modified,onDirtyChange]);
+  async function cancelEdit() {
+    if (modified && await ask({ title:"放弃本次任务修改？", detail:"返回后会丢弃尚未保存的修改，现有计划不会改变。",
+      confirmLabel:"放弃修改",cancelLabel:"继续编辑",danger:true })===null) return;
+    onCancel();
+  }
   const alternate = useRef<Pick<AgentTaskDraft, "schedule" | "watch">>({
     schedule: task?.parsedSchedule.kind === "interval" ? task.schedule : "每30分钟",
     watch: task?.watch ? undefined : { source: "git_head" },
@@ -187,7 +261,7 @@ export function AgentTaskEditor({ options, revision, task, copyFrom, onCancel, o
     const result = await mutation.perform(`save:${JSON.stringify(draft)}`, (key) => api.saveAgentTask(draft, openedRevision, key, openedTask)); if (result) onSaved(result.task);
   }
   return <section aria-label="编辑Agent定时任务" className="resource-page min-h-0 flex-1 overflow-y-auto"><div className="resource-content resource-detail resource-editor grid gap-5">
-    <div><Button className="mb-2" disabled={mutation.busy} onClick={onCancel} size="sm" variant="ghost"><ArrowLeft className="mr-1.5 size-4" />返回</Button><h1 className="font-brand text-xl font-normal text-ink">{task ? "编辑定时任务" : "新建定时任务"}</h1><p className="mt-2 text-sm leading-6 text-muted">每次运行使用独立会话，沿用 Agent 的权限设置。可先预览运行时间，再决定是否启用。</p></div>
+    {dialog}<div><Button className="mb-2" disabled={mutation.busy} onClick={()=>void cancelEdit()} size="sm" variant="ghost"><ArrowLeft className="mr-1.5 size-4" />返回</Button><h1 className="font-brand text-xl font-normal text-ink">{task ? "编辑定时任务" : "新建定时任务"}</h1><p className="mt-2 text-sm leading-6 text-muted">每次运行使用独立会话，沿用 Agent 的权限设置。可先预览运行时间，再决定是否启用。</p></div>
     <form aria-label="定时任务设置" className="resource-builder" onSubmit={(event) => { event.preventDefault(); void save(); }}>
       <section className="resource-panel resource-panel-body resource-builder-body">
         <h2><ClipboardList/>任务内容</h2>
@@ -258,7 +332,7 @@ export function AgentTaskEditor({ options, revision, task, copyFrom, onCancel, o
       {preview && <section aria-label="运行前检查" className="resource-panel resource-panel-body resource-checks"><h2><ListChecks/>{preview.valid ? "运行前检查通过" : "还有项目需要处理"}</h2><ul className="grid gap-2">{preview.checks.map((check) => <li className={`flex items-start gap-2 text-sm leading-6 ${check.ok ? "text-ink-soft" : "text-danger"}`} key={check.name}>{check.ok && <Check className="mt-1 size-4 shrink-0 text-success" />}<span>{check.name}：{check.message}</span></li>)}</ul><div className="grid gap-1 text-xs leading-6 text-muted"><p>接下来{preview.nextRuns.length}次计划时间 · {draft.timezone}</p>{preview.nextRuns.map((at) => <time dateTime={at} key={at}>{taskDate(at, draft.timezone)}</time>)}</div><p className="text-xs text-muted">本次检查没有运行Agent或发送消息。执行时会再次检查。</p></section>}
       {draft.watch && preview && <p className="text-xs leading-5 text-muted">预览按基础间隔估算检查时间。实际分析取决于检查结果，动态间隔会调整后续检查时间。</p>}
       <div className="resource-sticky-actions"><TaskError message={mutation.error} />
-        <div className="flex flex-wrap gap-2"><Button disabled={mutation.busy || !draft.agentId} type="submit" variant="secondary"><Save className="mr-1.5 size-4" />{mutation.busy ? "处理中…" : "保存定时任务"}</Button><Button disabled={mutation.busy || !draft.name.trim() || !draft.prompt.trim() || !draft.cwd.trim()} onClick={() => void check()} type="button" variant="outline"><Check className="mr-1.5 size-4" />检查并预览</Button><Button disabled={mutation.busy} onClick={onCancel} type="button" variant="ghost">取消</Button></div></div>
+        <div className="flex flex-wrap gap-2"><Button disabled={mutation.busy || !draft.agentId} type="submit" variant="secondary"><Save className="mr-1.5 size-4" />{mutation.busy ? "处理中…" : "保存定时任务"}</Button><Button disabled={mutation.busy || !draft.name.trim() || !draft.prompt.trim() || !draft.cwd.trim()} onClick={() => void check()} type="button" variant="outline"><Check className="mr-1.5 size-4" />检查并预览</Button><Button disabled={mutation.busy} onClick={()=>void cancelEdit()} title="取消编辑" type="button" variant="ghost">取消</Button></div></div>
     </form>
   </div></section>;
 }

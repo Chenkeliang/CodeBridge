@@ -836,6 +836,66 @@ describe("FeishuBridge streaming", () => {
   });
 });
 
+describe("Personal application replies",()=>{
+  it("keeps ordinary owner replies available without running an unverified quoted card as a prompt",async()=>{
+    const config=defaultConfig();
+    config.access={superAdmin:"ou_owner",allowedUsers:["ou_owner"]};
+    const instance=new FeishuBridge({config,dataDir:os.tmpdir(),isHostOwner:id=>id==="ou_owner",
+      personalEdit:async()=>{throw Error("inbox unavailable");}});
+    const bridge=instance as unknown as MentionTestableBridge;
+    const get=vi.fn(async()=>({code:0,data:{items:[] as Record<string,string>[]}}));
+    const run=vi.fn(async()=>{}),notice=vi.fn(async()=>{});
+    Object.assign(instance,{channel:{rawClient:{im:{v1:{message:{get}}}}},submitAndStream:run,sendMarkdown:notice});
+    const event:FeishuMessage={messageId:"om_dm",chatId:"oc_dm",replyToMessageId:"om_parent",
+      chatType:"p2p",senderKind:"user",senderId:"ou_owner",content:"请继续"};
+    const result=(msg_type:string)=>({code:0,data:{items:[{message_id:"om_parent",chat_id:"oc_dm",msg_type}]}});
+    get.mockResolvedValueOnce(result("interactive"));
+    await bridge.handleMessage(event);
+    await bridge.handleMessage({...event,messageId:"om_unverified"});
+    expect(run).not.toHaveBeenCalled();
+    expect(notice).toHaveBeenCalledTimes(2);
+    get.mockResolvedValueOnce(result("text"));
+    await bridge.handleMessage({...event,messageId:"om_ordinary"});
+    expect(run).toHaveBeenCalledTimes(1);
+    Object.assign(instance,{sessionIngress:{
+      getSlotCommandContext:async()=>({sessionId:null}),
+      listDeliveries:async()=>[{channel:"feishu",surfaceMessageId:"om_stream",conversationId:"oc_dm|"}],
+    }});
+    await bridge.handleMessage({...event,messageId:"om_continue",replyToMessageId:"om_stream"});
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(notice).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the full DM quote for its owner without logging draft text",async()=>{
+    const onLog=vi.fn(),handleMessage=vi.fn(async()=>{});
+    const bridge=new FeishuBridge({config:defaultConfig(),dataDir:os.tmpdir(),onLog}) as unknown as MentionTestableBridge;
+    bridge.handleMessage=handleMessage;
+    const content="替换后的私聊审核正文";
+    await bridge.dispatchInboundMessage({chatId:"oc_owner",messageId:"om_body",chatType:"p2p",
+      senderId:"ou_owner",replyToMessageId:"om_review",content});
+    expect(handleMessage).toHaveBeenCalledWith(expect.objectContaining({content}));
+    expect(onLog).toHaveBeenCalled();
+    expect(JSON.stringify(onLog.mock.calls)).not.toContain(content);
+  });
+
+  it("requires the live app, owner and destination receipt and never retries a mismatched reply",async()=>{
+    const config=defaultConfig();
+    config.feishu.appId="cli_demo";
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"cb-personal-receipt-"));
+    try {
+      const bridge=new FeishuBridge({config,dataDir:dir,isHostOwner:actor=>actor==="ou_owner"});
+      const reply=vi.fn(async()=>({code:0,data:{message_id:"om_accepted",chat_id:"oc_elsewhere"}}));
+      Object.assign(bridge,{channel:{rawClient:{im:{v1:{message:{reply}}}}},inboundWebSocketState:"connected"});
+      const attempt=(app:string,owner:string)=>bridge.replyAsPersonalAssistant(app,owner,"om_source",false,"核实通过。","test-one","oc_intended");
+      await expect(attempt("cli_other","ou_owner")).rejects.toThrow();
+      await expect(attempt("cli_demo","ou_other")).rejects.toThrow();
+      expect(reply).not.toHaveBeenCalled();
+      await expect(attempt("cli_demo","ou_owner")).rejects.toThrow();
+      expect(reply).toHaveBeenCalledTimes(1);
+    } finally {fs.rmSync(dir,{recursive:true,force:true});}
+  });
+});
+
 describe("FeishuBridge mentions", () => {
   it("preserves structured inbound mention identities", async () => {
     const bridge = new FeishuBridge({

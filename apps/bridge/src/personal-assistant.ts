@@ -1,0 +1,1223 @@
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { FeishuCli } from "@codebridge/channel-feishu";
+import { PersonalAssistantSchema, resolveRequireMention, type AppConfig, type ConfigStore, type PersonalItem, type PersonalAssistantSettings,
+  type PersonalLocalResult, type PersonalReview, type PersonalSnapshot } from "@codebridge/core";
+import type { SessionCatalogStore } from "@codebridge/session-catalog";
+import type { SqliteEventStore } from "@codebridge/work-items";
+import { privateDatabase } from "./catalog.js";
+import { fileRevision } from "./management-files.js";
+import { PersonalSources, assistantOwner, contactPin, hash, unsafe, type Inspection, type Line, type PersonalTransport, type Source } from "./personal-sources.js";
+import { verifiedDraft, matchReply, type PersonalInfer } from "./personal-draft.js";
+import { assignmentText, classifyResponse, digest, due, progressText, relationKeys, replyProgress, responseState, type Assignment, type Progress } from "./personal-followup.js";
+import { PersonalNotices, quiet, type AssistantChannel, type AssistantClick } from "./personal-notices.js";
+import { CheckPaused, type PersonalChecks, type Finding } from "./personal-checks.js";
+import type { PersonalPlan } from "./personal-operations.js";
+import type { FeishuMessage } from "@codebridge/channel-feishu";
+
+type Dependencies = {
+  dataDir: string;
+  store: Pick<ConfigStore, "get" | "path" | "update">;
+  isOwner: (actor: string) => boolean;
+  maintenance: () => boolean;
+  infer: PersonalInfer;
+  catalog: Pick<SessionCatalogStore,"listSessions">;
+  workItems: Pick<SqliteEventStore,"listContextTurns">;
+  transport?: (config: AppConfig) => PersonalTransport;
+  checks?: Pick<PersonalChecks,"offers"|"investigate"|"recheck"|"current"> & Partial<Pick<PersonalChecks,"operation">>;
+  assignment?:(source:Source,owner:string,cache?:Map<string,import("@codebridge/core").AlertIncidentView[]>)=>Assignment|undefined;
+  channel?: ()=>AssistantChannel|undefined;
+};
+type RecordState = {
+  source: Source;
+  revision: number;
+  status: PersonalItem["status"];
+  reason: string;
+  remindAt?: number;
+  replyCheck?: string;
+  possibleReply?: boolean;
+  ownerResponse?: string;
+  ownerMessage?:string;
+  linkedItem?:string;
+  nextCheck?: number;
+  manual?: boolean;
+  editingFrom?: string;
+  prepared?: string;
+  preparingAt?:number;
+  findings?: Finding[];
+  assignment?:Assignment;
+  operation?:PersonalPlan;
+  history?:Array<{text:string;at:number;receipt:string;as:"app"|"user";key:string}>;
+  tracking?:{settings:string;until:number;context:string};
+  botCandidate?: boolean;
+  updatedAt?: number;
+  draft?: string;
+  evidence?: string[];
+  // Never promote a quote from an incoming message to a fact supplied by the owner.
+  factQuotes?: string[];
+  preview?: { tokenHash: string; context: string; deadline: number; settings: string;progress?:Progress };
+  delivery?: { key: string; at: number; receipt?: string; as?:"user"|"app";progress?:Progress;settings?:string;context?:string };
+};
+type Summary = NonNullable<PersonalSnapshot["lastSync"]>;
+
+export class PersonalProblem extends Error {
+  constructor(message: string, readonly status: 400 | 403 | 409 | 503 = 409) { super(message); }
+}
+const stale = () => new PersonalProblem("这条事项已变化，请刷新查看最新状态。");
+const pending = (r: RecordState) => r.status==="open" || r.status==="review";
+const busyAction=(r:RecordState)=>!!r.operation && ["executing","verify_pending","unknown"].includes(r.operation.state);
+function visible(row: RecordState): PersonalItem {
+  const {id,kind,title,from,text,time,due,link,canReply} = row.source;
+  const {revision,status,reason,remindAt,draft,evidence} = row;
+  const op=row.operation,last=row.history?.at(-1);
+  return {id,kind,title,from,text,time,due:due??row.findings?.[0]?.deadline,link,canReply:canReply&&!row.assignment&&!busyAction(row),revision,status,reason,remindAt,draft,evidence,
+    operation:op?{name:op.name,environment:op.environment,state:op.state,expires:op.expires,expectedCount:op.expectedCount}:undefined,
+    lastReply:last?{text:last.text,as:last.as,at:last.at}:undefined,delegated:!!row.assignment,monitoring:!!row.tracking,
+    findings:row.findings?.map(({name,text,at,verified})=>({name,text,at,verified})),
+    deliveryAs:row.delivery?.as, botCandidate:row.botCandidate,
+    possibleReply:row.possibleReply,nextCheck:row.nextCheck,receipt:row.delivery?.receipt};
+}
+function fresh(source: Source): RecordState {
+  return { source, revision:0, status:"open", reason:source.canReply ? "待核实上下文" :
+    source.kind==="task" ? "请在飞书完成原任务" : "请打开原文处理" };
+}
+const contextHash = (result: Inspection) => hash([result.tail,result.lines.map(l=>[l.id,l.author,l.version,l.thread,l.parent,l.time])]);
+function nextVisit(until:number,minutes:number) {
+  const now=Date.now(),early=until-30*60_000;
+  return Math.min(now+minutes*60_000,early>now?early:until);
+}
+
+function withReply(row:RecordState, answer:Line, minutes:number, status:Progress=responseState(row.source,answer)):RecordState {
+  return {...fresh(row.source),revision:row.revision,history:row.history,status,reason:progressText(status),ownerMessage:answer.id,
+    operation:row.operation?.state==="verified" ? row.operation : undefined,
+    ownerResponse:answer.version,nextCheck:status==="handled"?undefined:answer.time+minutes*60_000};
+}
+
+function isTracked(r:RecordState) {return r.status==="following" || r.status==="waiting";}
+
+// Feishu can run without the Web inbox. A retired review must not turn into
+// a host prompt, but a never-configured installation needs no database at all.
+export function isRetiredReview(dataDir:string,binding:string|undefined,message:FeishuMessage) {
+  if(!binding || message.chatType!=="p2p" || !message.replyToMessageId)return false;
+  const db=privateDatabase(dataDir,"personal-assistant.sqlite",{readOnly:true});
+  try { return !!new PersonalNotices(db,binding).quoted(message); }
+  finally { db.close(); }
+}
+
+// A previous consent generation can never become current again. Reconcile on
+// read as well as after a settings save, including after restart or downtime.
+function decodeRow(body:string, settings:string):RecordState {
+  const row:RecordState=JSON.parse(body);
+  if (!row.tracking || row.tracking.settings===settings || row.delivery || busyAction(row)) return row;
+  return {...row,tracking:undefined,manual:true,status:"following",preview:undefined,draft:undefined,
+    evidence:undefined,factQuotes:undefined,botCandidate:false,nextCheck:row.nextCheck??row.tracking.until,
+    reason:"设置已变化，自动复查已停止。请按原计划人工跟进。"};
+}
+
+/** Per-account durable inbox. No Agent messages or existing approval queues are used for delivery. */
+export class PersonalAssistant {
+  private db?: ReturnType<typeof privateDatabase>;
+  private sync?: Promise<void>;
+  private timer?: ReturnType<typeof setInterval>;
+  private stopped = false;
+  private lastAttempt = 0;
+  private problem?: string;
+  private activeSends = new Set<string>();
+  private activeOperations=new Set<string>();
+  private checking=false;
+
+  constructor(private readonly deps: Dependencies) {}
+
+  private current() {
+    const c = this.deps.store.get();
+    const owner = assistantOwner(c,this.deps.isOwner);
+    const {binding, generation, activatedAt, ...options} = c.personalAssistant ?? {};
+    const settings = PersonalAssistantSchema.parse(options);
+    const configured = !!owner && this.deps.isOwner(owner) && !!c.feishu.appId && c.feishu.appId !== "cli_placeholder";
+    const scope = hash([c.feishu.appId,owner,c.feishu.domain]);
+    return { settings, scope, owner:configured ? owner : undefined, revision:hash([scope,settings,binding,generation,activatedAt]), config:c };
+  }
+
+  private database() {
+    if (this.stopped) throw new PersonalProblem("助手已停止，请稍后再试。");
+    if (!this.db) {
+      const db = privateDatabase(this.deps.dataDir,"personal-assistant.sqlite");
+      db.exec(`CREATE TABLE IF NOT EXISTS items(scope TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,
+        updated INTEGER NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,id));
+        CREATE TABLE IF NOT EXISTS scans(scope TEXT PRIMARY KEY,account TEXT NOT NULL,summary TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS personal_notices(scope TEXT NOT NULL,key TEXT NOT NULL,at INTEGER NOT NULL,
+          data TEXT NOT NULL,PRIMARY KEY(scope,key));`);
+      this.db=db;
+    }
+    return this.db;
+  }
+
+  private enabled() {
+    const state=this.current();
+    if (!state.owner || !state.settings.enabled || !state.config.personalAssistant?.binding ||
+        state.config.personalAssistant.binding!==state.scope) {
+      throw new PersonalProblem("请先核对本机所有者和飞书应用，再启用个人助手。",403);
+    }
+    if (this.stopped || this.deps.maintenance()) throw new PersonalProblem("服务正在维护或连接发生变更，请稍后重试。",503);
+    return {...state,owner:state.owner};
+  }
+
+  private client(c: AppConfig) {
+    return this.deps.transport?.(c) ?? new FeishuCli({ dataDir:this.deps.dataDir, ...c.feishu });
+  }
+
+  private async access() {
+    const state = this.enabled();
+    const cli = this.client(state.config);
+    const disk = fileRevision(this.deps.store.path);
+    const active = () => {
+      if (state.revision!==this.enabled().revision || disk!==fileRevision(this.deps.store.path)) throw stale();
+    };
+    const identify = async () => {
+      active();
+      const account = await cli.personalAccount(state.owner).catch(()=>{throw new PersonalProblem("请检查 CodeBridge 的飞书用户授权，登录账号须与本机所有者一致。",403);});
+      active();
+      return account;
+    };
+    const account = await identify();
+    return { ...state, account, active, identify, cli, sources:new PersonalSources(cli,state.owner,active) };
+  }
+
+  private rows(scope: string) {
+    const settings=this.current().revision;
+    return this.database().prepare("SELECT body FROM items WHERE scope=? ORDER BY updated DESC").all(scope)
+      .map(r=>decodeRow(String(r.body),settings));
+  }
+
+  private read(scope: string, id: string, revision: number) {
+    const row = this.database().prepare("SELECT body FROM items WHERE scope=? AND id=? AND revision=?").get(scope,id,revision);
+    if (!row) throw stale();
+    return decodeRow(String(row.body),this.current().revision);
+  }
+
+  private put(scope: string, row: RecordState) {
+    const db=this.database(), prev=row.revision;
+    const next={ ...row,revision:prev+1,updatedAt:Date.now() };
+    const change = prev===0
+      ? db.prepare("INSERT OR IGNORE INTO items VALUES (?,?,?,?,?)").run(scope,row.source.id,1,Date.now(),JSON.stringify(next))
+      : db.prepare("UPDATE items SET revision=?,updated=?,body=? WHERE scope=? AND id=? AND revision=?")
+          .run(next.revision,Date.now(),JSON.stringify(next),scope,row.source.id,prev);
+    if (change.changes!==1) throw stale();
+    return next;
+  }
+
+  snapshot(): PersonalSnapshot {
+    const {owner,scope,settings,revision,config}=this.current();
+    const active=!!owner && settings.enabled && config.personalAssistant?.binding===scope;
+    const view: PersonalSnapshot = {
+      settings:{...settings, enabled:active},revision,ownerConfigured:!!owner,syncing:!!this.sync,items:[],
+      warning: settings.enabled && !active ? "所有者或应用已变化。请重新绑定后启用。" : this.problem,
+    };
+    if (!active) return view;
+    const scan=this.database().prepare("SELECT account, summary FROM scans WHERE scope=?").get(scope);
+    if (scan) { view.account=String(scan.account);view.lastSync=JSON.parse(String(scan.summary)) as Summary; }
+    const rows=this.rows(scope);
+    const contacts=new Map<string,{pin:string;name:string;time:number}>();
+    for(const row of rows) {
+      const pin=contactPin(config.feishu.appId,owner!,row.source);
+      if(pin && (contacts.get(pin)?.time??0)<row.source.time)
+        contacts.set(pin,{pin,name:row.source.from,time:row.source.time});
+    }
+    view.contacts=[...contacts.values()].sort((a,b)=>b.time-a.time);
+    const notices=new PersonalNotices(this.database(),scope);
+    view.approvedPins=settings.work?.checks.filter(c=>c.botReply&&notices.allowed(c.pin,revision)).map(c=>c.pin);
+    const links=new Map<string,Set<string>>();
+    for(const row of rows) for(const key of relationKeys(row.source)) {
+      const linked=links.get(key)??new Set<string>();
+      linked.add(row.source.id);
+      links.set(key,linked);
+    }
+    for (const row of rows) {
+      if (row.status==="sending" && !this.activeSends.has(row.source.id)) {
+        // Another process may still be sending. Never issue a second send or assume failure.
+        row.status="unknown";
+        row.reason="回执待核对，请在原会话检查。不会自动重发。";
+      }
+      const related=new Set(relationKeys(row.source).flatMap(k=>[...links.get(k)??[]]));
+      if(row.linkedItem) related.add(row.linkedItem);
+      related.delete(row.source.id);
+      if(row.operation?.state==="executing"&&!this.activeOperations.has(row.operation.key)){
+        row.operation.state="unknown";
+        row.reason="上次操作没有完整回执，只能查证，不会重提。";
+      }
+      const expires=row.operation?.state==="pending"?row.operation.expires:row.preview?.deadline;
+      const cardStatus=expires ? notices.status({id:row.source.id,revision:row.revision,
+        settings:revision,expires}):undefined;
+      view.items.push({...visible(row),cardStatus,related:related.size || undefined,relatedIds:[...related].slice(0,8)});
+    }
+    view.digest=digest(rows,Date.now());
+    return view;
+  }
+
+  async configure(input: unknown, revision: string) {
+    const parsed = PersonalAssistantSchema.safeParse(input);
+    if (!parsed.success || parsed.data.checkReplies && !parsed.data.model) throw new PersonalProblem("设置有误，请检查模型名称、时间范围、关键词和文档链接。",400);
+    const {scope,owner,config}=this.current();
+    const work=parsed.data.work;
+    const disk=fileRevision(this.deps.store.path);
+    if (revision!==this.current().revision) throw stale();
+    if (parsed.data.enabled) {
+      if (!owner || this.deps.maintenance()) throw new PersonalProblem("请在主机指定唯一所有者并配置飞书应用。",403);
+      await this.client(config).personalAccount(owner).catch(()=>{throw new PersonalProblem("请先用本机所有者的飞书账号授权 CodeBridge 应用。",403);});
+      if(work) {
+        if ((work.prepare || work.checks.length) && !parsed.data.model) throw new PersonalProblem("请先选择助手专用模型。",400);
+        const offers=work.checks.length ? await this.offers() : [];
+        const peers=new Set(work.checks.some(c=>c.contacts?.length)?this.snapshot().contacts?.map(c=>c.pin):[]);
+        if(new Set(work.checks.map(c=>c.pin)).size!==work.checks.length || work.checks.some(c=>
+          !offers.some(o=>o.pin===c.pin && (!c.botReply || o.botEligible && work.prepare && work.reviewCards) &&
+            (!c.contacts?.length || o.privateChat && c.contacts.every(id=>peers.has(id))) &&
+            (!c.actionPin || work.reviewCards && (!o.privateChat||c.contacts?.length) &&
+              o.operations?.some(v=>v.pin===c.actionPin))))) {
+          throw new PersonalProblem("查询范围已变化，或未启用自动拟稿与本人私聊审核。请重新选择。");
+        }
+        if((work.reviewCards || work.digestHour!==null) && !this.deps.channel?.())throw new PersonalProblem("请先确认飞书机器人已连接。");
+      }
+    }
+    if (revision!==this.current().revision || disk!==fileRevision(this.deps.store.path)) throw stale();
+    if(!parsed.data.enabled && work)work.checks=[];
+    this.deps.store.update(c=>({...c, personalAssistant:{...parsed.data,binding:scope,generation:randomUUID(),activatedAt:Date.now()}}));
+    this.problem=undefined;
+    this.lastAttempt=Date.now();
+    this.schedule();
+    return this.snapshot();
+  }
+
+  schedule() {
+    clearInterval(this.timer);
+    const {settings}=this.current();
+    if (!settings.enabled || (!settings.intervalMinutes && !settings.work?.prepare && !settings.work?.reviewCards &&
+        settings.work?.digestHour==null) || this.stopped) return;
+    this.timer=setInterval(()=>{
+      if (this.sync || this.checking || this.deps.maintenance()) return;
+      if(settings.intervalMinutes && Date.now()-this.lastAttempt>=settings.intervalMinutes*60_000) {
+        void this.refresh().catch(()=>{this.problem="同步未完成，已保留上次结果。请检查账号授权后重试。";});
+      } else if(settings.work?.prepare || settings.work?.reviewCards || settings.work?.digestHour!=null) {
+        void this.revisit().then(()=>this.reminders()).catch(()=>{this.problem="跟进或提醒未能完成。请在工作台查看。";});
+      }
+    },60_000);
+    this.timer.unref();
+  }
+
+  close() {
+    this.stopped=true;
+    clearInterval(this.timer);
+    this.db?.close();
+    this.db=undefined;
+  }
+
+  async refresh() {
+    if (this.sync) return this.sync;
+    this.lastAttempt=Date.now();
+    this.sync=this.scan().finally(()=>{ this.sync=undefined; });
+    return this.sync;
+  }
+
+  async offers() {
+    if(!this.current().owner || this.deps.maintenance())return [];
+    return this.deps.checks?.offers() ?? [];
+  }
+
+  private async scan() {
+    const {account,sources,settings,scope,identify,active,config,owner}=await this.access();
+    const last=this.database().prepare("SELECT summary FROM scans WHERE scope=?").get(scope);
+    const priorSummary=last ? JSON.parse(String(last.summary)) as Summary : undefined;
+    // A new consent window must never silently backfill a period the owner had switched off.
+    const cursor=priorSummary?.completeThrough;
+    const through=cursor && cursor>=(config.personalAssistant?.activatedAt??0)?cursor:undefined;
+    const activeItems=this.rows(scope).filter(r=>!r.delivery && (pending(r)||isTracked(r)||r.status==="watching"));
+    const {entries,taskIds,messagesComplete,...summary}=await sources.collect(settings,account,Date.now(),through,activeItems);
+    const assessed=new Map<string,Progress>();
+    const checked=new Map<string,{key:string;matched:boolean;revision:number}>();
+    if (settings.checkReplies && settings.model) {
+      const before = new Map(this.rows(scope).map(row=>[row.source.id,row]));
+      let budget=6;
+      for(const {source,possible,answered} of entries) {
+        const old=before.get(source.id);
+        if (answered && source.time>=(summary.since??0) && !old?.delivery && !old?.manual && answered.version!==old?.ownerResponse &&
+            (source.kind==="direct" || source.target.kind==="im" && !source.target.group) &&
+            responseState(source,answered)!=="handled" && budget>0) {
+          budget--;
+          active();
+          try { assessed.set(source.id,await classifyResponse(this.deps.infer,settings.model,source,answered)); }
+          catch { summary.issues.push("部分后续回复暂时无法判断，已按本人跟进保留"); }
+        }
+        if(!possible?.length)continue;
+        const key=hash([source.version,settings.model,possible.map(r=>r.version)]);
+        if(old && (old.delivery || old.status!=="open" || old.remindAt || old.replyCheck===key)) continue;
+        if(budget<=0){summary.issues.push("本轮已检查 6 组私聊，其余保留在待查看列表");break;}
+        budget--;
+        active();
+        try {
+          const matched=await matchReply(this.deps.infer,settings.model,source.text,possible.map(r=>r.text));
+          checked.set(source.id,{key,matched,revision:old?.revision??0});
+        } catch {
+          summary.issues.push("部分私聊未能判断是否回复，已保留在待查看列表");
+          break;
+        }
+      }
+    }
+    await identify();
+    const db=this.database();
+    const assignments=new Map<string,Assignment>(),cache=new Map<string,import("@codebridge/core").AlertIncidentView[]>();
+    // Read the canonical group state before opening the write transaction.
+    if(this.deps.assignment)for(const {source} of [...activeItems,...entries]){
+      if(source.target.kind!=="im"||!source.target.group)continue;
+      const assignment=this.deps.assignment(source,owner,cache);
+      if(assignment)assignments.set(source.id,assignment);
+    }
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows=new Map(this.rows(scope).map(item=>[item.source.id,item]));
+      for(const prior of rows.values()) {
+        if(!prior.assignment || prior.manual)continue;
+        const state=assignments.get(prior.source.id);
+        if(state && prior.assignment!==state)rows.set(prior.source.id,this.put(scope,this.delegated(prior,state)));
+        if(!state && prior.assignment==="active"){
+          rows.set(prior.source.id,this.put(scope,{...this.delegated(prior,"mine"),
+            reason:"原跟进已停止，尚未核实业务结果。请核对原话题。"}));
+        }
+      }
+      for (const {source,answered:latest,possible} of entries) {
+        const prior=rows.get(source.id);
+        if (prior?.delivery || prior && busyAction(prior)) continue;
+        const assignment=assignments.get(source.id);
+        if(assignment && !(prior?.manual && ["dismissed","handled"].includes(prior.status))){
+          if(prior?.assignment!==assignment)rows.set(source.id,this.put(scope,this.delegated(prior??fresh(source),assignment)));
+          continue;
+        }
+        if(source.target.kind==="im" && source.target.bot && source.kind!=="document")continue;
+        const answered=latest && !prior?.history?.some(d=>d.receipt===latest.id && d.text===latest.text)?latest:undefined;
+        const check=checked.get(source.id);
+        if (check && check.revision!==(prior?.revision??0)) continue;
+        if (prior && source.version===prior.source.version && !check &&
+            (!answered || prior.manual && !pending(prior) && !isTracked(prior) || prior.ownerResponse===answered.version)) continue;
+        const next=fresh(source);
+        next.revision=prior?.revision ?? 0;
+        next.history=prior?.history;
+        if(prior?.operation?.state==="verified" && source.version===prior.source.version)next.operation=prior.operation;
+        next.replyCheck=check?.key;
+        if (answered) {
+          Object.assign(next,withReply(next,answered,settings.work?.followMinutes??120,assessed.get(source.id)));
+        } else if (check?.matched) {
+          next.status="review"; next.possibleReply=true;
+          next.reason="你可能已在私聊里回复过。请核对上下文，确认是否还需要处理。";
+        } else if (possible?.length && !check) {
+          next.reason="你在这条私聊后发过消息。请先核对上下文。";
+        } else if (prior && prior.source.version!==source.version) next.reason="原文已更新，需要重新核实";
+        if(prior && prior.source.version!==source.version) next.manual=true;
+        rows.set(source.id,this.put(scope,next));
+      }
+      // A direct native reply to our request for details supersedes the waiting reminder.
+      // Keep one active decision, preserving both original messages for the owner.
+      const waiting=new Map<string,RecordState>();
+      for(const row of rows.values())if(row.status==="waiting" && row.ownerMessage) waiting.set(row.ownerMessage,row);
+      for(const {source} of entries) {
+        const target=source.target;
+        if(target.kind!=="im" || !target.parent)continue;
+        const prior=waiting.get(target.parent),next=rows.get(source.id);
+        if(!prior || prior.source.target.kind!=="im" || prior.source.target.chat!==target.chat ||
+            prior.source.author!==source.author || !next || next.delivery || next.manual || next.prepared ||
+            !pending(next) || source.time<=prior.source.time || next.source.id===prior.source.id)continue;
+        rows.set(prior.source.id,this.put(scope,{...prior,status:"handled",nextCheck:undefined,tracking:undefined,manual:true,
+          linkedItem:source.id,reason:"对方已补充资料，后续转到关联消息。"}));
+        rows.set(source.id,this.put(scope,{...next,manual:true,linkedItem:prior.source.id,reason:"对方已补充资料，请继续跟进。"}));
+        waiting.delete(target.parent);
+      }
+      if (taskIds) for (const row of rows.values()) {
+        if (row.source.target.kind==="task" && (pending(row)||isTracked(row)) && !taskIds.has(row.source.target.guid)) {
+          this.put(scope,{...row,status:"handled",reason:"已不在飞书分配给我的未完成列表"});
+        }
+      }
+      db.prepare("INSERT OR REPLACE INTO scans VALUES(?,?,?)").run(scope,account,JSON.stringify(summary));
+      // Source excerpts are short-lived. Keep delivery tombstones so a late scan never sends twice.
+      db.prepare("DELETE FROM items WHERE scope=? AND updated<? AND json_extract(body,'$.delivery') IS NULL AND json_extract(body,'$.history') IS NULL AND json_extract(body,'$.operation') IS NULL AND json_extract(body,'$.status') IN ('handled','dismissed')")
+        .run(scope,Date.now()-30*86400_000);
+      db.exec("COMMIT");
+    } catch(error) { db.exec("ROLLBACK");throw error; }
+    this.problem=undefined;
+    if(messagesComplete && settings.work?.prepare) {
+      await this.revisit();
+      await this.prepareNew(entries.filter(e=>!summary.issues.length || e.source.target.kind==="im").map(e=>e.source.id),scope);
+    }
+    if(settings.work?.reviewCards || settings.work?.digestHour!=null) await this.reminders();
+  }
+
+  decide(id:string, revision:number, action:"handled"|"dismissed"|"remind"|"reopen"|"following"|"waiting", minutes?:number) {
+    const {scope}=this.enabled();
+    const row=this.read(scope,id,revision);
+    if (row.delivery || busyAction(row) || row.assignment && action!=="dismissed" && action!=="handled" ||
+       (action==="reopen" ? pending(row) && !row.possibleReply : !pending(row) && !isTracked(row) && row.status!=="watching")) throw stale();
+    if (action==="remind" && ![30,120,1440].includes(minutes ?? 0)) throw new PersonalProblem("请选择提醒时间",400);
+    const remindAt=action==="remind"?Date.now()+minutes!*60000:undefined;
+    const nextCheck=action==="following"||action==="waiting" ? Date.now()+(this.current().settings.work?.followMinutes??120)*60000:undefined;
+    this.put(scope,{ ...row, status:action==="remind"||action==="reopen"?"open":action, nextCheck, manual:true,
+      tracking:undefined,operation:row.operation?.state==="pending"?{...row.operation,state:"cancelled"}:row.operation,
+      findings:action==="reopen"?undefined:row.findings,botCandidate:false,
+      reason:{handled:"你已处理",dismissed:"已忽略",remind:"到时在工作台提醒",reopen:"已重新打开",following:progressText("following"),waiting:progressText("waiting")}[action],
+      preview:undefined, draft:undefined, evidence:undefined, factQuotes:undefined, possibleReply:undefined, remindAt });
+    return this.snapshot();
+  }
+
+  private delegated(row:RecordState,assignment:Assignment):RecordState {
+    return {...fresh(row.source),revision:row.revision,history:row.history,assignment,reason:assignmentText[assignment],
+      status:assignment==="closed"?"handled":assignment==="mine"?"open":"watching"};
+  }
+
+  private unclaimed(source:Source,owner:string) {
+    if(this.deps.assignment?.(source,owner)) throw new PersonalProblem("原话题已有人跟进，请先核对原任务。");
+  }
+
+  private async prepareNew(ids:string[],scope:string) {
+    const state=this.enabled(),work=state.settings.work;
+    if(!work?.prepare || state.scope!==scope || !state.config.personalAssistant?.activatedAt) return;
+    const since=state.config.personalAssistant.activatedAt;
+    const included=new Set(ids);
+    const rows=this.rows(scope);
+    const live=rows.filter(r=>included.has(r.source.id) && r.source.canReply && r.source.time>=since &&
+      r.source.time<=Date.now() && !r.assignment && !r.delivery && !r.manual && !r.possibleReply && r.status==="open" &&
+      !r.remindAt && (!r.prepared || (r.preparingAt && Date.now()-r.preparingAt>900_000)) && !unsafe(r.source.text));
+    // Only the latest new request in a topic can act. Different audiences never share an answer.
+    const topics=new Set<string>();
+    let remaining=6;
+    for(const row of live.sort((a,b)=>b.source.time-a.source.time)) {
+      if(this.enabled().revision!==state.revision)break;
+      const t=row.source.target;
+      const topic=t.kind==="im" ? [t.chat,t.thread||t.parent||(t.group?t.message:t.chat)].join("/") : row.source.id;
+      if(topics.has(topic) || remaining<=0)continue;
+      topics.add(topic);
+      remaining--;
+      const id=row.source.id;
+      let prepared:RecordState|undefined;
+      try {
+        prepared=this.put(scope,{...row,prepared:state.revision,preparingAt:Date.now(),reason:"正在核查，尚未发送"});
+        const next=await this.review(id,prepared.revision,{facts:"",investigate:true,background:true});
+        if(next.approval && next.item.draft){
+          const ready=this.read(scope,id,next.item.revision);
+          const pin=ready.findings?.[0]?.pin;
+          const granted=pin && new PersonalNotices(this.database(),scope).allowed(pin,state.revision);
+          if(ready.botCandidate && granted && row.source.time>granted && Date.now()-row.source.time<=3600000 &&
+             work.checks.some(c=>c.botReply && c.pin===pin)) {
+            await this.deliver(id,ready.revision,next.approval.token,next.item.draft,true);
+          } else if(work.reviewCards && !quiet(state.settings,new Date())) {
+            await this.requestCard(id,ready.revision);
+          }
+        }
+      } catch {
+        this.problem="部分事项未完成核验，请在工作台检查。不会自动重发。";
+        if(prepared && !this.stopped) {
+          const current=this.rows(scope).find(r=>r.source.id===id);
+          if(current?.revision===prepared.revision) this.put(scope,{...current,preparingAt:undefined,reason:"未取得完整依据，请手动核查。"});
+        }
+      }
+    }
+  }
+
+  private watch(row:RecordState,context:string,revision:string){
+    const {settings,config,owner}=this.enabled();
+    const finding=row.findings?.[0],rule=settings.work?.checks.find(c=>c.pin===finding?.pin);
+    if(!settings.work?.prepare || !rule || row.findings?.length!==1 || !finding?.verified || !finding.input ||
+       row.source.target.kind!=="im" || finding.businessComplete===true)return;
+    const peer=contactPin(config.feishu.appId,owner,row.source);
+    if(!row.source.target.group && (!peer || !rule.contacts?.includes(peer)))return;
+    return {settings:revision,context,until:Math.min(row.tracking?.until??Date.now()+86400_000,finding.deadline??Infinity)};
+  }
+
+  private recordReceipt(scope:string,row:RecordState,receipt:string) {
+    const delivery=row.delivery!,progress=delivery.progress??"handled",text=row.draft!;
+    if(progress==="handled")return this.put(scope,{...row,status:"sent",tracking:undefined,nextCheck:undefined,
+      reason:"飞书已返回发送回执",delivery:{...delivery,receipt}});
+    const {settings,revision}=this.enabled();
+    const history=[...row.history??[],{as:delivery.as??"user",key:delivery.key,at:delivery.at,receipt,text}];
+    const tracking=progress==="following" && delivery.settings===revision && delivery.context?
+      this.watch(row,delivery.context,revision):undefined;
+    return this.put(scope,{...row,delivery:undefined,history,draft:undefined,evidence:undefined,factQuotes:undefined,
+      preview:undefined,manual:true,botCandidate:false,ownerMessage:receipt,ownerResponse:undefined,status:progress,tracking,
+      nextCheck:tracking?nextVisit(tracking.until,settings.work!.followMinutes):Date.now()+(settings.work?.followMinutes??120)*60_000,
+      reason:progress==="waiting"?"已发出补充请求，等待原提问人回复。":tracking?
+        "进展已回复，仍会按原条件只读复查。":"进展已回复，还欠对方结果。到时提醒你跟进。"});
+  }
+
+  // A receipt for an action is never a receipt for a reply. Even a successful
+  // verification can leave real work outstanding (e.g. accepted, not delivered).
+  private async afterCheck(row:RecordState,original:string,settingsRevision:string){
+    const {scope,settings,revision}=this.enabled();
+    if(settingsRevision!==revision)throw stale();
+    const f=row.findings![0]!;
+    const tracking=this.watch(row,original,revision);
+    const next=this.put(scope,{...row,tracking,nextCheck:tracking?nextVisit(tracking.until,settings.work!.followMinutes):undefined});
+    try {
+      const a=await this.access();
+      if(a.revision!==revision)throw stale();
+      const latest=await a.sources.inspect(row.source,next.history);
+      a.active();
+      if(latest.changed || latest.answered || latest.later || latest.ambiguous || contextHash(latest)!==original ||
+          this.deps.assignment?.(row.source,a.owner)){
+        this.put(scope,{...next,tracking:undefined,nextCheck:undefined,reason:"原话题有新进展，已暂停后续回复，请核对。"});
+        return;
+      }
+      const response=await this.review(row.source.id,next.revision,{facts:"",edit:f.text,expectedContext:original});
+      if(response.approval && settings.work?.reviewCards && !quiet(settings,new Date()))
+        await this.requestCard(row.source.id,response.item.revision);
+    }catch{
+      this.problem="已记录核查结果，后续回复未确认。请在工作台核对。";
+    }
+  }
+
+  private async revisit(){
+    if(this.checking || this.stopped)return;
+    const head=this.enabled(),now=Date.now();
+    if(!head.settings.work?.prepare)return;
+    const rows=this.rows(head.scope).filter(r=>r.tracking && (r.nextCheck??Infinity)<=now &&
+      !r.delivery && !busyAction(r) && r.operation?.state!=="pending").sort((a,b)=>a.nextCheck!-b.nextCheck!).slice(0,6);
+    if(!rows.length)return;
+    this.checking=true;
+    try {
+      const a=await this.access();
+      if(a.revision!==head.revision)return;
+      for(const row of rows) {
+        const track=row.tracking!,id=row.source.id,first=row.findings?.[0];
+        const held=(reason:string)=>this.put(a.scope,{...row,manual:true,status:"open",nextCheck:undefined,tracking:undefined,remindAt:now,
+          preview:undefined,draft:undefined,evidence:undefined,factQuotes:undefined,reason});
+        const active=()=>{
+          a.active();this.read(a.scope,id,row.revision);this.unclaimed(row.source,a.owner);
+        };
+        try {
+          active();
+          if(track.settings!==a.revision||!first||!this.deps.checks||now>=track.until){
+            held("跟进期限已到或设置发生变化，请人工核对。没有重提操作。");continue;
+          }
+          const state=await a.sources.inspect(row.source,row.history);
+          active();
+          if(state.answered){
+            this.put(a.scope,{...withReply(row,state.answered,a.settings.work!.followMinutes),operation:row.operation});continue;
+          }
+          if(state.changed||state.later||state.ambiguous||contextHash(state)!==track.context){
+            held("上下文有变化，已停止自动复查。请查看原消息。");continue;
+          }
+          await a.identify();
+          const [result]=await this.deps.checks.investigate(row.source,a.owner,a.settings,this.deps.infer,active,true,first);
+          active();
+          if(!result?.verified||result.pin!==first.pin||!first.subject||result.subject!==first.subject ||
+             result.businessComplete===undefined) {
+            held("还无法证明同一事项已完成，请核对原查询。");continue;
+          }
+          if(!result.businessComplete){
+            const until=Math.min(track.until,result.deadline??Infinity);
+            this.put(a.scope,{...row,findings:[result],status:"following",preview:undefined,draft:undefined,tracking:{...track,until},
+              evidence:undefined,factQuotes:undefined,reason:"已查到新的业务状态，仍待完成。不会重复提交。",
+              nextCheck:nextVisit(until,a.settings.work!.followMinutes)});
+            continue;
+          }
+          const ready=this.put(a.scope,{...row,manual:true,status:"open",tracking:undefined,nextCheck:undefined,
+            preview:undefined,draft:undefined,findings:[result],reason:"已核实结果，准备最终回复。"});
+          await this.afterCheck(ready,track.context,a.revision);
+        }catch {
+          if(this.stopped||this.current().revision!==a.revision)return;
+          try {held("复查未通过或已有其他人接手，已停止自动跟进。请核实当前进度。");}
+          catch {this.problem="跟进期间状态已变化，请刷新查看最新结果。";}
+        }
+      }
+    } finally {this.checking=false;}
+  }
+
+  private notifying=false;
+  private async reminders() {
+    if(this.notifying || this.stopped)return;
+    const state=this.enabled(),settings=state.settings,work=settings.work,channel=this.deps.channel?.();
+    const now=new Date();
+    if(!work || !channel || quiet(settings,now))return;
+    const notices=new PersonalNotices(this.database(),state.scope);
+    const dateKey=`daily.${now.getFullYear()}-${now.getMonth()+1}-${now.getDate()}`;
+    const daily=work.digestHour!==null && now.getHours()>=work.digestHour && !notices.hasNote(dateKey);
+    const rows=this.rows(state.scope);
+    const imminent=(r:RecordState)=>r.findings?.[0]?.deadline && r.findings[0].businessComplete!==true &&
+      r.findings[0].deadline-now.getTime()<=30*60_000 && r.findings[0].deadline>now.getTime();
+    const reminders=work.reviewCards ? rows.filter(r=> {
+      if(imminent(r) && !r.assignment && (r.tracking || r.operation?.state==="pending"))return true;
+      if(r.status==="sending")return !this.activeSends.has(r.source.id) && !!r.delivery && now.getTime()-r.delivery.at>300_000;
+      if(!due(r,now.getTime()) || r.assignment && !r.nextCheck || r.tracking)return false;
+      return r.nextCheck || r.remindAt || r.status==="unknown" ||
+        (r.status==="open" && !r.manual && r.prepared===state.revision && !r.preparingAt &&
+          (r.source.kind==="mention" || r.source.kind==="document" || r.findings?.length)) ||
+        (r.status==="review" && r.updatedAt && r.updatedAt<now.getTime()-300000);
+    }).map(r=>({urgent:!!imminent(r),key:imminent(r)?hash(["deadline",r.source.id,r.findings![0]!.deadline]):
+      hash(["due",r.source.id,r.revision])})).filter(r=>!notices.hasNote(r.key)) : [];
+    if(!daily && !reminders.length)return;
+    const keys=reminders.map(r=>r.key).sort(),reminderKey=hash(keys);
+    const urgent=reminders.filter(r=>r.urgent).length;
+    const deadlineNote=urgent?`其中 ${urgent} 件将在 30 分钟内到期，请核对实际结果。`:"";
+    this.notifying=true;
+    try {
+      const {active,owner,revision}=await this.access();
+      if(revision!==state.revision)throw stale();
+      if(daily) {
+        await notices.notify(channel,owner,dateKey,digest(rows,now.getTime())+deadlineNote,keys);
+      } else if(reminders.length) {
+        active();
+        await notices.notify(channel,owner,reminderKey,`个人工作助手 · 有 ${reminders.length} 件事项需要你跟进或核实。${deadlineNote}请打开本机工作台查看。`,keys);
+      }
+    } finally { this.notifying=false; }
+  }
+
+  async requestAuthority(settingsRevision:string) {
+    const {scope,revision,settings,owner,active}=await this.access();
+    const channel=this.deps.channel?.(),work=settings.work;
+    if(!channel || !work?.reviewCards || !work.prepare || settingsRevision!==revision)throw stale();
+    const offers=await this.offers(),notices=new PersonalNotices(this.database(),scope);
+    for(const {pin,botReply} of work.checks) {
+      if(!botReply || notices.allowed(pin,revision))continue;
+      const offer=offers.find(o=>o.pin===pin && o.botEligible);
+      if(!offer || this.deps.channel?.()!==channel)throw stale();
+      active();
+      const ref={id:pin,revision:0,settings:revision,expires:Date.now()+300_000};
+      const status=notices.status(ref);
+      if(status==="sent")continue;
+      if(status==="uncertain")throw new PersonalProblem("上次授权卡送达未确认。请核对本人私聊，必要时重新保存范围。");
+      await notices.issue(channel,owner,ref,{
+        kind:"personal_scope",fields:[["仅限群",offer.group],["环境",offer.environment]],
+        sections:[["只读能力",offer.name+" · "+offer.version+"\n"+offer.summary],
+          ["授权内容","以后仅对本群已获查询权限的成员、明确 @ 你的单条新问题，由机器人按原话题答复已验证、可公开的查询结论。不能代表本人发送、执行写入或改变群权限。"]],
+        hint:"只影响确认以后的新消息。助手设置可随时收回。",
+      },[{label:"允许本群这项答复",action:"allow"},{label:"不开通",action:"deny"}]);
+    }
+    return this.snapshot();
+  }
+
+  async requestCard(id:string,revision:number) {
+    const access=await this.access(),channel=this.deps.channel?.();
+    const {scope,owner,settings,account}=access;
+    const row=this.read(scope,id,revision);
+    if(!settings.work?.reviewCards || !channel || row.status!=="review" || row.delivery || !row.draft ||
+       !row.preview || row.preview.deadline<=Date.now() || row.preview.settings!==access.revision)throw stale();
+    this.unclaimed(row.source,owner);
+    const state=await access.sources.inspect(row.source,row.history);
+    if(state.changed || state.otherBot || state.answered && !(row.manual && row.ownerResponse===state.answered.version) ||
+        row.preview.context!==contextHash(state)) throw stale();
+    await this.checkFindings(row,owner,settings,row.draft);
+    await access.identify();
+    if(row.preview.deadline<=Date.now() || this.deps.channel?.()!==channel)throw stale();
+    const token=randomUUID();
+    // Rotate the Web nonce before minting a private card. A previous tab can never send with it.
+    const saved=this.put(scope,{...row,preview:{...row.preview,tokenHash:hash(token)}});
+    const ref={id,revision:saved.revision,settings:access.revision,expires:row.preview.deadline};
+    const target=row.source.target;
+    const recipient=target.kind==="comment"?row.source.title+" · "+target.url:row.source.kind==="direct"?"私聊 · "+row.source.from:
+      row.source.title+" · "+row.source.from;
+    const proof=row.evidence?.join("\n")??"";
+    await new PersonalNotices(this.database(),scope).issue(channel,owner,ref,{
+      kind:"personal_reply",fields:[["发送账号",account||"本人飞书"],["送达",recipient]],
+      sections:[["对方原文",row.source.text],["核实依据",proof],["将发送的正文",row.draft]],
+      hint:(row.preview.progress==="following"?"发出后仍会保留跟进。":row.preview.progress==="waiting"?"发出后会等对方补充。":"确认仅发这一条。")+
+        "需要修改请直接引用这张卡片，写出替换后的完整正文。修改后须再次确认。",
+    },[{label:"确认本人发送",action:"approve",token},{label:"修改回复",action:"edit"},
+      {label:"继续核查",action:"continue"},{label:"我来处理",action:"take"},{label:"取消发送",action:"dismiss"}]);
+    return this.snapshot();
+  }
+
+  private async prepareOperation(row:RecordState,inspection:Inspection,background:boolean){
+    const a=await this.access();
+    const f=row.findings![0]!,checks=this.deps.checks;
+    if(f.deadline!==undefined && f.deadline<=Date.now())return this.put(a.scope,{...row,status:"open",manual:true,
+      draft:undefined,evidence:undefined,preview:undefined,remindAt:Date.now(),preparingAt:undefined,reason:"已过业务截止时间。请先核对最新状态，不会提交原操作。"});
+    if(!checks?.operation || !f.intent || !a.settings.work?.reviewCards || !this.deps.channel?.() ||
+       row.delivery || busyAction(row) || inspection.changed || inspection.answered || inspection.later || inspection.ambiguous)throw stale();
+    const active=()=>{
+      a.active();this.read(a.scope,row.source.id,row.revision);this.unclaimed(row.source,a.owner);
+    };
+    const preview=await checks.operation(row.source,a.owner,a.settings,f,"preview",active);
+    active();
+    const clean={...row,preparingAt:undefined,manual:true,tracking:undefined,botCandidate:false,preview:undefined,
+      evidence:undefined,factQuotes:undefined,draft:undefined,operation:undefined};
+    if(preview.kind==="no_op")return this.put(a.scope,{...clean,status:"open",reason:"业务端表示无需操作。请核实已有结果，不会重复提交。"});
+    if(preview.kind!=="preview")throw stale();
+    const {key,previewHash,freeze,requestId,name,environment}=preview;
+    const operation:PersonalPlan={...f.intent,key,previewHash,freeze,requestId,name,environment,
+      context:contextHash(inspection),settings:a.revision,state:"pending",expires:Math.min(Date.now()+preview.ttl*1000,f.at+300_000,f.deadline??Infinity)};
+    if(operation.expires<=Date.now())throw stale();
+    const db=this.database();
+    db.exec("BEGIN IMMEDIATE");
+    let saved:RecordState;
+    try {
+      const prior=db.prepare(`SELECT 1 FROM items WHERE scope=? AND id<>? AND json_extract(body,'$.operation.key')=?
+        AND json_extract(body,'$.operation.state')='pending' AND json_extract(body,'$.operation.settings')=?
+        AND json_extract(body,'$.operation.expires')>? LIMIT 1`).get(a.scope,row.source.id,key,a.revision,Date.now());
+      if(prior||db.prepare("SELECT 1 FROM personal_notices WHERE scope=? AND key=?").get(a.scope,key)) {
+        saved=this.put(a.scope,{...clean,status:"open",reason:"同一对象已有操作方案或提交记录，请先核对原事项。"});
+      } else saved=this.put(a.scope,{...clean,operation,status:"review",reason:"已核查并生成操作方案，等本人在飞书私聊确认。未执行、未回复。"});
+      db.exec("COMMIT");
+    } catch(e) {db.exec("ROLLBACK");throw e;}
+    if(!saved.operation)return saved;
+    if(background && !quiet(a.settings,new Date()))await this.issueOperation(saved,preview.preview);
+    return saved;
+  }
+
+  private async issueOperation(row:RecordState,preview:string){
+    const {scope,owner,revision,settings}=this.enabled(),op=row.operation!,channel=this.deps.channel?.();
+    if(!channel || !settings.work?.reviewCards || op.settings!==revision || op.state!=="pending"|| op.expires<=Date.now())throw stale();
+    this.read(scope,row.source.id,row.revision);
+    this.unclaimed(row.source,owner);
+    await new PersonalNotices(this.database(),scope).issue(channel,owner,{
+      id:row.source.id,revision:row.revision,settings:revision,expires:op.expires,
+    },{
+      kind:"personal_action",fields:[["来源",row.source.title],["请求人",row.source.from]],
+      sections:[["原消息（仅作线索）",row.source.text],["已核实的情况",row.findings![0]!.text],["完整操作",preview]],
+      hint:"只授权上面这一笔操作。执行后只读回查，给对方发消息还需另行确认。",
+    },[{label:"确认执行此单",action:"execute"},{label:"继续核查",action:"continue"},
+      {label:"我来处理",action:"take"},{label:"取消操作",action:"cancel_action"}]);
+  }
+
+  private async confirmable(row:RecordState){
+    const a=await this.access(),plan=row.operation!,f=row.findings?.[0],checks=this.deps.checks;
+    const active=()=>{
+      a.active();this.read(a.scope,row.source.id,row.revision);this.unclaimed(row.source,a.owner);
+      if(plan.state!=="pending" || plan.settings!==a.revision || !a.settings.work?.reviewCards ||
+         !this.deps.channel?.() || plan.expires<=Date.now())throw stale();
+    };
+    active();
+    if(!checks?.operation || !f?.intent || !checks.current(row.source,[f]))throw stale();
+    const preview=await checks.operation(row.source,a.owner,a.settings,f,"preview",active,plan);
+    if(preview.kind!=="preview")throw new PersonalProblem("这笔已经有结果或条件已变，未执行。");
+    const current=await a.sources.inspect(row.source,row.history);
+    await a.identify();
+    active();
+    if(current.changed||current.answered||current.otherBot||current.later||current.ambiguous||
+        contextHash(current)!==plan.context || !checks.current(row.source,[f]))throw stale();
+    return {a,preview,active};
+  }
+
+  async requestOperation(id:string,revision:number) {
+    const {scope}=this.enabled(),row=this.read(scope,id,revision);
+    if(!row.operation || row.operation.state!=="pending")throw stale();
+    const {preview,active}=await this.confirmable(row);
+    active();
+    await this.issueOperation(row,preview.preview);
+    return this.snapshot();
+  }
+
+  // Only reached after consuming the single-use native private card. Claim both the
+  // item revision and the target before I/O. A process loss can only lead to verify.
+  private async executeOperation(row:RecordState,message:string):Promise<string>{
+    const op=row.operation!,id=row.source.id;
+    const reviewed=await this.confirmable(row).catch(()=>undefined);
+    if(!reviewed) {
+      const state=this.enabled();
+      const reason="原文、权限或业务条件已变化，或暂时无法复核。本次未提交，请重新查证。";
+      if(state.revision===op.settings)this.put(state.scope,{...row,status:"open",reason,
+        operation:{...op,state:"cancelled"},findings:undefined});
+      return reason;
+    }
+    const {a,active}=reviewed;
+    active();
+    const db=this.database();
+    let claimed:RecordState;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const marker=db.prepare("INSERT OR IGNORE INTO personal_notices(scope,key,at,data) VALUES(?,?,?,?)")
+        .run(a.scope,op.key,Date.now(),JSON.stringify({operation:id,by:a.owner,message}));
+      if(marker.changes!==1)throw stale();
+      claimed=this.put(a.scope,{...row,operation:{...op,state:"executing",cardMessage:message,approvedAt:Date.now()},
+        reason:"已确认，正在核对业务提交回执。"});
+      db.exec("COMMIT");
+    }catch(e){db.exec("ROLLBACK");throw e;}
+    this.activeOperations.add(op.key);
+    try{
+      const result=await this.deps.checks!.operation!(row.source,a.owner,a.settings,row.findings![0]!,"execute",()=>{
+        a.active();this.read(a.scope,id,claimed.revision);this.unclaimed(row.source,a.owner);
+        if(op.expires<=Date.now() || !this.deps.channel?.())throw stale();
+      },claimed.operation);
+      if(result.kind==="failed"){
+        const reason="业务端明确未提交。请核对条件，不会自动重试。";
+        this.put(a.scope,{...claimed,status:"open",operation:{...claimed.operation!,state:"failed"},reason});
+        return reason;
+      }
+      if(result.kind!=="receipt")throw stale();
+      claimed=this.put(a.scope,{...claimed,operation:{...claimed.operation!,state:"verify_pending",receipt:result.receipt},
+        reason:"已取得提交回执，正在核实业务结果。"});
+    }catch{
+      const reason="操作结果未确认。只能按原操作查证，不能重复提交。";
+      if(!this.stopped)this.put(a.scope,{...claimed,operation:{...claimed.operation!,state:"unknown"},reason});
+      return reason;
+    }finally{this.activeOperations.delete(op.key);}
+    const next=await this.verifyOperation(id,claimed.revision);
+    const current=next.items.find(r=>r.id===id);
+    if(current?.operation?.state!=="verified")return current?.reason??"请在工作台核对回查结果。";
+    return "操作已提交，回查通过。"+(current.monitoring?"业务仍在跟进。":"")+
+      (current.cardStatus==="sent"?"还没有回复对方，请核对新的回复卡。":"尚未回复对方，请在工作台核对。");
+  }
+
+  async verifyOperation(id:string,revision:number) {
+    const a=await this.access(),row=this.read(a.scope,id,revision),op=row.operation;
+    const checks=this.deps.checks,f=row.findings?.[0];
+    // A new settings revision invalidates permission to execute or send, not
+    // the durable approval record. Verify only under the current, pinned grant.
+    if(!checks?.operation||!f?.intent||!op||!busyAction(row)||this.activeOperations.has(op.key)||
+       !op.approvedAt||!op.cardMessage)throw stale();
+    const lock=this.database().prepare("SELECT data FROM personal_notices WHERE scope=? AND key=?").get(a.scope,op.key);
+    const assertion=lock&&JSON.parse(String(lock.data));
+    if(!assertion||assertion.operation!==id||assertion.message!==op.cardMessage||assertion.by!==a.owner)throw stale();
+    const active=()=>{a.active();this.read(a.scope,id,revision);};
+    const live:PersonalPlan={...op,state:op.state==="executing"?"unknown":op.state};
+    let result;
+    try{
+      result=await checks.operation(row.source,a.owner,a.settings,f,"verify",active,live);
+      if(result.kind!=="verified")throw stale();
+    }catch{
+      active();
+      this.put(a.scope,{...row,operation:live,reason:"回查未通过。请核对原操作回执，只能再次查证。"});
+      return this.snapshot();
+    }
+    active();
+    const resolved:PersonalPlan={...op,state:"verified",receipt:result.receipt};
+    const finding={...f,text:result.summary,at:Date.now(),verified:true,intent:undefined,businessComplete:result.complete};
+    const db=this.database();
+    let saved:RecordState;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      // Keep the verified receipt with the original claim even if a later
+      // edit or reply replaces the inbox item.
+      const receipt=db.prepare(`UPDATE personal_notices SET data=json_set(data,'$.receipt',?,'$.verifiedAt',?)
+        WHERE scope=? AND key=? AND data=?`).run(result.receipt,Date.now(),a.scope,op.key,String(lock!.data));
+      if(receipt.changes!==1)throw stale();
+      saved=this.put(a.scope,{...row,operation:resolved,findings:[finding],manual:true,status:"open",
+        reason:result.complete?"操作已回查通过。尚未回复对方。":"提交已核验，业务仍待完成。尚未回复对方。"});
+      db.exec("COMMIT");
+    }catch(error){db.exec("ROLLBACK");throw error;}
+    if(op.settings===a.revision)await this.afterCheck(saved,op.context,a.revision);
+    return this.snapshot();
+  }
+
+  async handleCard(event:AssistantClick) {
+    const current=this.current();
+    if(!current.owner || event.actor!==current.owner || !current.settings.enabled || !current.settings.work?.reviewCards)return;
+    const channel=this.deps.channel?.();
+    if(!channel)return;
+    const a=await this.access();
+    if(current.revision!==a.revision||this.deps.channel?.()!==channel)return;
+    const result=new PersonalNotices(this.database(),a.scope).consume(event,a.owner,a.revision);
+    if(!result)return;
+    const {card,choice,nonce}=result;
+    let text="本次审核已失效，请回到工作台核实。";
+    try{
+      if (card.revision===0) {
+        text=choice==="allow"?"已允许指定群的该项只读答复，仅适用于新消息。":"未开通自动答复。";
+      } else {
+        const row=this.read(a.scope,card.id,card.revision);
+        if(row.delivery || row.status!=="review")throw stale();
+        if(row.operation?.state==="pending"){
+          if(row.operation.settings!==a.revision)throw stale();
+          if(choice==="execute"){
+            text=await this.executeOperation(row,event.messageId);
+          } else if(choice==="cancel_action"||choice==="take"){
+            this.decide(card.id,card.revision,choice==="take"?"following":"dismissed");
+            text=choice==="take"?"你已接手，未提交操作。":"已取消本次操作。";
+          } else if(choice==="continue") {
+            const reconfirm=this.put(a.scope,{...row,operation:undefined,manual:true,status:"open",
+              reason:"原预览已撤销，请核对新的查询结果。",findings:undefined});
+            const next=await this.review(card.id,reconfirm.revision,{facts:"",investigate:true});
+            if(next.item.operation?.state==="pending")await this.requestOperation(card.id,next.item.revision);
+            else if(next.approval)await this.requestCard(card.id,next.item.revision);
+            text=next.item.reason;
+          } else throw stale();
+        } else if (!row.draft || row.preview?.settings!==a.revision)throw stale();
+        else if(choice==="approve") {
+          text=(await this.send(card.id,card.revision,nonce,row.draft)).reason;
+        } else if(choice==="continue"){
+          const next=await this.review(card.id,card.revision,{facts:"",investigate:true});
+          text=next.item.reason;
+          if(next.item.operation?.state==="pending"){
+            await this.requestOperation(card.id,next.item.revision);
+          } else if(next.approval) {
+            await this.requestCard(card.id,next.item.revision);
+            text="已重新核验。请审核最新卡片。";
+          }
+        } else if(choice==="edit") {
+          this.put(a.scope,{...row,preview:undefined,manual:true,editingFrom:event.messageId,reason:"等待本人引用卡片修改。"});
+          text="已撤销原发送许可。请引用本卡，写出替换后的完整正文。";
+        } else if(choice==="take" || choice==="dismiss") {
+          this.decide(card.id,card.revision,choice==="take"?"following":"dismissed");
+          text=choice==="take"?"你已接手，助手不会发送。":"已取消发送。";
+        }
+      }
+    } catch {
+      text="审核未完成，可能已过期或原话题有变化。请核实工作台状态，勿重复发送。";
+    }
+    if(this.deps.channel?.()===channel)await channel.updateProposalCards([event.messageId],text);
+  }
+
+  async editFromQuote(message:FeishuMessage) {
+    if(message.chatType!=="p2p" || message.senderKind!=="user" || !message.replyToMessageId)return false;
+    const state=this.current();
+    const binding=state.config.personalAssistant?.binding;
+    if(!state.owner || message.senderId!==state.owner || !binding)return false;
+    if(!state.settings.enabled || binding!==state.scope)return isRetiredReview(this.deps.dataDir,binding,message);
+    if(!existsSync(path.join(this.deps.dataDir,"personal-assistant.sqlite")))throw Error("Review history unavailable");
+    const notices=new PersonalNotices(this.database(),state.scope);
+    const card=notices.quoted(message);
+    if(!card)return false;
+    if(!state.settings.work?.reviewCards || card.settings!==state.revision ||
+       card.revision===0 || Object.values(card.actions).includes("execute"))return true;
+    const channel=this.deps.channel?.();
+    if(!channel)return true;
+    let result="该卡片已失效。请在工作台重新核验。";
+    try {
+      const a=await this.access();
+      if(card.settings!==a.revision || card.expires<=Date.now() ||
+          (card.used && card.used!=="edit") || message.rawContentType!=="text" ||
+          !/^om_\w+$/.test(message.messageId) || !message.content.trim() || message.content.length>240 ||
+          unsafe(message.content)) throw stale();
+      const raw=await a.cli.personalPage({kind:"message",id:message.messageId});
+      const stored=(Array.isArray(raw.messages)?raw.messages:[]).find(r=>r.message_id===message.messageId);
+      if(!stored || stored.deleted || stored.msg_type!=="text" || stored.sender?.id!==a.owner ||
+         stored.chat_id!==message.chatId || stored.reply_to!==message.replyToMessageId ||
+         stored.content?.trim()!==message.content.trim())throw stale();
+      a.active();
+      const row=this.read(a.scope,card.id,card.revision+(card.used==="edit"?1:0));
+      if(row.delivery || row.status!=="review" || (card.used==="edit" && row.editingFrom!==card.message))throw stale();
+      const prepared=this.put(a.scope,{...row,preview:undefined,draft:undefined,manual:true,editingFrom:undefined,
+        status:"open",reason:"正在核实本人修改，原许可已撤销。"});
+      const response=await this.review(card.id,prepared.revision,{facts:row.factQuotes?.join("\n")??"",edit:message.content.trim()});
+      if(response.approval) {
+        await this.requestCard(card.id,response.item.revision);
+        result="已核验修改，请在新卡片确认。未发送到原会话。";
+      } else result=response.item.reason;
+    } catch {
+      result="无法核对这次修改。请在工作台查看，不会按这条消息直接发送。";
+    }
+    if(channel===this.deps.channel?.())await channel.updateProposalCards([card.message],result);
+    return true;
+  }
+
+  private async checkFindings(row:RecordState,owner:string,settings:PersonalAssistantSettings,reply?:string) {
+    if(!row.findings?.length)return;
+    if(!this.deps.checks)throw stale();
+    try { await this.deps.checks.recheck(row.source,owner,row.findings,settings,reply); }
+    catch { throw new PersonalProblem("无法确认查询依据仍然有效。请重新用已授权能力查证，或核对助手设置。"); }
+  }
+
+  /** Explicit, local-only picker. No history is inserted into a prompt without a user's selection. */
+  localResults() {
+    this.enabled();
+    const results: PersonalLocalResult[]=[];
+    for (const session of this.deps.catalog.listSessions().slice(0,50)) {
+      const [turn] = this.deps.workItems.listContextTurns(session.id,{channel:"web",actorId:"local",conversationId:null,limit:1});
+      if (!turn?.answer || unsafe(turn.answer) || turn.answer.length>1200 || unsafe(session.title ?? "")) continue;
+      results.push({title:session.title?.slice(0,90)||"本机会话",time:Date.parse(turn.createdAt),excerpt:turn.answer});
+      if(results.length===12)break;
+    }
+    return results;
+  }
+
+  async review(id:string, revision:number, request?: {facts:string; edit?:string; investigate?:boolean; background?:boolean;expectedContext?:string}): Promise<PersonalReview> {
+    const access = await this.access();
+    const {scope,owner,sources,settings,active,account}=access;
+    const row=this.read(scope,id,revision);
+    const source=row.source;
+    if (request && (!pending(row) || row.assignment || row.operation?.state==="pending" || busyAction(row) ||
+        row.possibleReply || !source.canReply || !settings.model)) throw new PersonalProblem("此项不能拟稿，请核对消息和模型设置。");
+    if(request)this.unclaimed(source,owner);
+    const state=await sources.inspect(source,row.history);
+    active();
+    if(request?.expectedContext && request.expectedContext!==contextHash(state))throw stale();
+    const context=state.lines.map(l=>({time:l.time,mine:l.author===owner,from:l.author===owner?"我":l.from,text:l.text}));
+    if (row.delivery) {
+      const deliveryActor=row.delivery.as==="app"?access.config.feishu.appId:owner;
+      // Same text in a sibling thread reply is not a receipt. If Feishu omits
+      // the native parent, rounds time backwards or returns ties, keep it open.
+      const candidates = state.lines.filter(l=>l.author===deliveryActor && l.text===row.draft &&
+        l.time>=row.delivery!.at && (source.target.kind==="comment" ? l.id!==source.target.reply :
+          source.target.kind==="im" && l.parent===source.target.message));
+      const receipt=candidates.length===1 ? candidates[0] : undefined;
+      if (receipt && row.status!=="sent" && !this.activeSends.has(id)) {
+        const saved=this.recordReceipt(scope,row,receipt.id);
+        return {context,item:visible(saved)};
+      }
+      if (row.status==="sending" && !this.activeSends.has(id)) {
+        return {context,item:visible({...row,status:"unknown",reason:"回执待核对，请在原会话检查。不会自动重发。"})};
+      }
+      return {context,item:visible(row)};
+    }
+    if (!pending(row) || row.assignment || busyAction(row)) return {context,item:visible(row)};
+    if(state.otherBot) {
+      const held=this.delegated(row,"other");
+      held.reason="同一问题已有其他机器人回复，请核对进展，不会重复发送。";
+      held.nextCheck=Date.now()+(settings.work?.followMinutes??120)*60_000;
+      return {context,item:visible(this.put(scope,held))};
+    }
+    if (state.changed || state.answered && !(row.manual && row.ownerResponse===state.answered.version)) {
+      const next=this.put(scope,state.answered ? withReply(row,state.answered,settings.work?.followMinutes??120) :
+        {...fresh(source),revision:row.revision,manual:true,reason:state.changed!});
+      return {context,item:visible(next)};
+    }
+    if (!request) {
+      if (row.preview && (row.preview.context!==contextHash(state) || row.preview.settings!==access.revision)) {
+        return {context,item:visible(this.put(scope,{...row,status:"open",preview:undefined,draft:undefined,evidence:undefined,factQuotes:undefined,manual:true,reason:"上下文或设置已变化，请重新拟稿"}))};
+      }
+      const observation = row.possibleReply || !source.canReply ? undefined : state.ambiguous
+        ? "原会话里有你后续发出的消息，请核实是否已经答复。"
+        : "已核实原消息，未找到你的直接回复。";
+      return {context,item:visible(row),observation};
+    }
+    if (request.facts.length>1600 || request.edit!==undefined && (!request.edit.trim() || request.edit.length>240)) {
+      throw new PersonalProblem("请缩短核实内容或回复。",400);
+    }
+    if(request.background && (state.ambiguous || state.later)) {
+      return {context,item:visible(this.put(scope,{...row,preparingAt:undefined,reason:"原会话有后续发言，已暂停自动处理，请先核对。"}))};
+    }
+    if(request.investigate && /先别(?:发|推|提交|改|做)|先不(?:发|推|提交|改|做)了|发错人|先暂停|暂停处理|取消刚才|暂缓操作|别再(?:发|推|提交)/u.test(source.text)) {
+      return {context,item:visible(this.put(scope,{...fresh(source),revision,manual:true,history:row.history,
+        reason:"对方可能更改了要求，已暂停自动处理。请先核对原话题。"}))};
+    }
+    let findings=row.findings;
+    if(request.investigate) {
+      try{
+        findings=await this.deps.checks?.investigate(source,owner,settings,this.deps.infer,()=>{
+          active();
+          this.read(scope,id,revision);
+          this.unclaimed(source,owner);
+        },!!request.background);
+      }catch(error){
+        if(!(error instanceof CheckPaused))throw error;
+        active();
+        return {context,item:visible(this.put(scope,{...fresh(source),revision,manual:true,history:row.history,reason:error.message}))};
+      }
+      if(!request.background && !findings?.length && !request.facts) {
+        const held=this.put(scope,{...fresh(source),manual:true,revision,reason:"未匹配到适用的已授权查询，请核对来源或补充依据。"});
+        return {context,item:visible(held)};
+      }
+    } else if(findings?.length)await this.checkFindings(row,owner,settings);
+    active();
+    if(request.investigate && findings?.length===1 && findings[0]?.intent && !state.later && !state.ambiguous &&
+        row.operation?.state!=="verified") {
+      const ready=await this.prepareOperation({...row,findings},state,!!request.background);
+      return {context,item:visible(ready)};
+    }
+    const botCandidate=!!(request.investigate && !row.manual && !state.ambiguous && !state.later &&
+      source.target.kind==="im" && source.target.group && source.target.mentionsOwner &&
+      findings?.length===1 && findings[0]?.publishable && !request.facts && !request.edit);
+    const facts=[request.facts,...(findings??[]).filter(f=>f.verified).map(f=>f.text)].filter(Boolean).join("\n");
+    const draft=await verifiedDraft(this.deps.infer, settings.model, {
+      question:source.text, context, verifiedFacts:facts, edited:botCandidate?findings![0]!.text:request.edit,
+    }).catch(()=>{ throw new PersonalProblem("助手模型暂不可用或返回格式不完整，未生成发送许可。",503); });
+    active();
+    const next: RecordState = {...row,preview:undefined,draft:undefined,evidence:undefined,factQuotes:undefined,remindAt:undefined,
+      findings,botCandidate:false,preparingAt:undefined,manual:!request.background||row.manual,
+      status:"open",reason:draft.reason};
+    if(findings?.length && findings.some(f=>!f.verified) && !request.facts.trim()) {
+      next.reason="只读结果还缺少明确核验，请人工检查后补充依据。";
+      return {context,item:visible(this.put(scope,next))};
+    }
+    if(request.investigate && findings?.length===1 && findings[0]?.businessComplete===false && !findings[0].intent &&
+       !state.later && !state.ambiguous && !state.answered) {
+      next.tracking=this.watch(next,contextHash(state),access.revision);
+      if(next.tracking)next.nextCheck=nextVisit(next.tracking.until,settings.work!.followMinutes);
+    }
+    if (!draft.text || !draft.quotes || draft.answered) return {context,item:visible(this.put(scope,next))};
+    if(row.history?.some(h=>h.text===draft.text)) {
+      next.reason="相同内容已经发出，已停止重复答复。";
+      return {context,item:visible(this.put(scope,next))};
+    }
+    const token=randomUUID(),expiresAt=Date.now()+300_000;
+    next.draft=draft.text;
+    next.evidence=draft.quotes;
+    next.factQuotes=draft.quotes.filter(q=>request.facts.includes(q));
+    next.status="review";
+    next.botCandidate=botCandidate;
+    if (state.ambiguous) next.reason="原会话有你的后续消息，请先核实这件事是否还要回复。";
+    const progress=replyProgress(draft.text,findings?.some(f=>f.businessComplete===false)?false:undefined);
+    next.preview={tokenHash:hash(token),context:contextHash(state),deadline:expiresAt,settings:access.revision,
+      progress:progress==="handled"?draft.progress??progress:progress};
+    const item=visible(this.put(scope,next));
+    return {context,item,approval:{token,expiresAt,account:account || "已核实的本人账号",model:settings.model}};
+  }
+
+  /** Recheck the exact reviewed text, account and thread, then durably claim one send before I/O. */
+  async send(id:string,revision:number,token:string,text:string): Promise<PersonalItem> {
+    return this.deliver(id,revision,token,text,false);
+  }
+
+  private async deliver(id:string,revision:number,token:string,text:string,app:boolean): Promise<PersonalItem> {
+    const access=await this.access();
+    const {scope,cli,identify,sources}=access;
+    const row=this.read(scope,id,revision);
+    const {preview,source}=row;
+    const target=source.target;
+    if (!source.canReply || target.kind==="task" || row.delivery || row.status!=="review" || !preview ||
+        preview.settings!==access.revision || preview.deadline<=Date.now() ||
+        preview.tokenHash!==hash(token) || !row.draft || row.draft!==text) throw stale();
+    const channel=this.deps.channel?.();
+    if(app) {
+      const f=row.findings?.[0],work=access.settings.work;
+      const at=f && new PersonalNotices(this.database(),scope).allowed(f.pin,access.revision);
+      if(!channel || !work?.prepare || !work.reviewCards || !row.botCandidate || row.manual || !at ||
+          source.time<=at || source.time>Date.now() || Date.now()-source.time>3600000 ||
+          target.kind!=="im" || !target.group || !target.mentionsOwner || target.parent ||
+          !resolveRequireMention(access.config.feishu.policy,target.chat) || row.findings?.length!==1 ||
+          !f?.publishable || !f.verified || f.text!==text || !work.checks.some(c=>c.botReply && c.pin===f.pin))throw stale();
+    }
+    await this.checkFindings(row,access.owner,access.settings,text);
+    const state=await sources.inspect(source,row.history);
+    await identify();
+    this.unclaimed(source,access.owner);
+    if (state.answered && !(row.manual && row.ownerResponse===state.answered.version) || state.changed ||
+        state.otherBot || preview.context!==contextHash(state) || preview.deadline<=Date.now() ||
+        (app && (state.later || state.ambiguous || channel!==this.deps.channel?.()))) {
+      const blocked=this.put(scope,state.answered ? withReply(row,state.answered,access.settings.work?.followMinutes??120) :
+        {...fresh(source),revision,manual:true,reason:"原文、上下文或审核时间发生变化，本次未发送，请重新核对"});
+      return visible(blocked);
+    }
+    if(row.findings?.length && !this.deps.checks?.current(source,row.findings)) throw stale();
+    const key=randomUUID(),db=this.database(),now=Date.now();
+    let claimed:RecordState;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if(app && target.kind==="im") {
+        const f=row.findings![0]!;
+        const topic=hash(["auto-reply",target.chat,source.author,f.subject??hash([f.pin,source.text])]);
+        // Two different messages may ask about exactly the same object. Serialize across processes.
+        const unique=db.prepare(`INSERT INTO personal_notices(scope,key,at,data) VALUES(?,?,?,?)
+          ON CONFLICT(scope,key) DO UPDATE SET at=excluded.at,data=excluded.data
+          WHERE personal_notices.at<? AND EXISTS (
+            SELECT 1 FROM items WHERE items.scope=personal_notices.scope
+              AND items.id=json_extract(personal_notices.data,'$.source')
+              AND json_extract(items.body,'$.status')='sent'
+          )`).run(scope,topic,now,JSON.stringify({source:id}),now-3600000);
+        if(!unique.changes) {
+          const held=this.put(scope,{...row,botCandidate:false,preview:undefined,manual:true,
+            reason:"最近已尝试回复同一提问人的相同事项。本次未自动发送，请核实是否要再答复。"});
+          db.exec("COMMIT");
+          return visible(held);
+        }
+      }
+      const progress=preview.progress??replyProgress(text,row.findings?.some(f=>f.businessComplete===false)?false:undefined);
+      claimed=this.put(scope,{...row,preview:undefined,delivery:{key,at:now,as:app?"app":"user",progress,
+        settings:access.revision,context:preview.context},status:"sending",reason:"正在核对发送回执"});
+      db.exec("COMMIT");
+    } catch(error){ db.exec("ROLLBACK");throw error; }
+    this.activeSends.add(id);
+    try {
+      let receipt: string | undefined;
+      try {
+        if(app && target.kind==="im" && channel) {
+          const message=await channel.replyAsPersonalAssistant(access.config.feishu.appId,access.owner,target.message,!!target.thread,text,key,target.chat);
+          if(/^om_\w+$/.test(message))receipt=message;
+        } else if(!app) {
+          const response = await cli.personalReply(target.kind==="im" ?
+            {message:target.message,thread:!!target.thread} : {url:target.url,comment:target.comment},text,key);
+          if (target.kind==="im" && response.chat_id===target.chat &&
+              typeof response.message_id==="string" && /^om_\w+$/.test(response.message_id)) receipt=response.message_id;
+          if (target.kind==="comment" && response.created===true && response.comment_id===target.comment &&
+              typeof response.reply_id==="string" && response.reply_id) receipt=response.reply_id;
+        }
+      } catch { /* Transport failure cannot establish non-delivery. The claim remains non-replayable. */ }
+      if(receipt)return visible(this.recordReceipt(scope,claimed,receipt));
+      return visible(this.put(scope,{...claimed,status:"unknown",
+        reason:"未确认发送结果。请回查原话题，不会自动重发。"}));
+    } finally { this.activeSends.delete(id); }
+  }
+}

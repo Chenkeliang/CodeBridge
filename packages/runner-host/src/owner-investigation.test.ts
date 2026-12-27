@@ -27,3 +27,25 @@ it("routes investigations to direct inference only, rejecting side effects and h
   expect(await reply({ ...run, sessionKey: { ...run.sessionKey, cwd: "/example" } })).toBe("error");
   expect(api.answerCollaborationQuestion).toHaveBeenCalledTimes(1);
 });
+
+it("keeps the personal model independent and rejects non-private or malformed sessions", async () => {
+  const api = await import("@codebridge/backends");
+  vi.mocked(api.answerCollaborationQuestion).mockClear();
+  const run: RunRequest = {
+    runId:"personal_fixture",sessionKey:{backendId:"personal-assistant",chatId:"personal-assistant",cwd:""},
+    model:"fixture/independent",prompt:JSON.stringify({personalProtocol:1,stage:"check",question:"Reply?",context:[]}),
+  };
+  const start=async (request:RunRequest)=>{
+    const host={acpPermissionPolicy:"auto_allow"} as unknown as RunnerHost;
+    const result=await RunnerHost.prototype.executeRun.call(host,request).next();
+    return result.value?.type;
+  };
+  expect(await start(run)).toBe("text_delta");
+  expect(api.answerCollaborationQuestion).toHaveBeenCalledWith(run.prompt,"fixture/independent",true);
+  for (const patch of [
+    {model:undefined},{delegated:true as const},{prompt:"not a request"},{runId:"group"},
+    {sessionKey:{...run.sessionKey,cwd:"/example"}},{resumeSessionId:"previous"},
+    {prompt:JSON.stringify({personalProtocol:1,stage:"send",question:"x",context:[]})},
+  ]) expect(await start({...run,...patch})).toBe("error");
+  expect(api.answerCollaborationQuestion).toHaveBeenCalledTimes(1);
+});

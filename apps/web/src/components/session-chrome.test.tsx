@@ -58,6 +58,29 @@ function panelProps(): ComponentProps<typeof SessionPanel> {
 }
 
 describe("SessionPanel menus", () => {
+  it("shows the current run only and leaves the title and status accessible without motion", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    for (const [runState, waiting, pose, label] of [
+      ["running", false, "work", "运行中"], ["running", true, "wait", "等待确认"],
+      ["paused", false, "hmm", "已暂停"], ["idle", false, undefined, null],
+    ] as const) {
+      act(() => root.render(<SessionHeader agent={agent} session={session} menuOpen={false}
+        menuView="actions" panelOpen={false} renameDraft="" runState={runState} waiting={waiting}
+        onDelete={vi.fn()} onMenu={vi.fn()} onMenuView={vi.fn()} onRenameDraft={vi.fn()}
+        onTogglePanel={vi.fn()} onUpdate={vi.fn()}/>));
+      const status = host.querySelector('[role=status]');
+      expect(status?.getAttribute("aria-label") ?? null).toBe(label);
+      expect(status?.querySelector("[data-pose]")?.getAttribute("data-pose")).toBe(pose);
+      if (status) expect(status.querySelector(".cb-run-indicator")?.classList.contains(
+        pose==="work" ? "bg-success" : "bg-warning"
+      )).toBe(true);
+      expect(host.querySelector("#cb-thread-title")).not.toBeNull();
+    }
+    act(() => root.unmount());
+    host.remove();
+  });
+
   it("keeps a hostile Session title inside the variable header region", () => {
     const host = document.body.appendChild(document.createElement("div"));
     const root = createRoot(host);
@@ -117,10 +140,10 @@ describe("SessionPanel menus", () => {
     const menuButton = host.querySelector(`button[aria-label="管理 ${session.title}"]`);
     if (!menuButton) throw new Error("Expected Session menu button");
     act(() => menuButton.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-    expect(host.textContent).toContain("PIN Session");
+    expect(host.textContent).toContain("置顶");
 
     act(() => document.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
-    expect(host.textContent).not.toContain("PIN Session");
+    expect(host.textContent).not.toContain("置顶");
 
     act(() => root.unmount());
     host.remove();

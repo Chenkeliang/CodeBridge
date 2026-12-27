@@ -2,7 +2,7 @@
 // preview, a confirmation code or the action values alongside it.
 type Pair = readonly [label: string, value: string];
 export type DecisionView = {
-  kind: "approval" | "permission" | "temporary" | "reply" | "choice";
+  kind: "approval" | "permission" | "temporary" | "reply" | "choice" | "personal_scope" | "personal_reply" | "personal_action";
   fields?: readonly [Pair, Pair];
   sections?: readonly Pair[];
   deadline?: number;
@@ -27,6 +27,9 @@ const titles = {
   temporary: ["orange", "待授权 · 临时使用个人 Agent"],
   reply: ["blue", "待确认 · 回复原群"],
   choice: ["blue", "请选择事项"],
+  personal_scope: ["orange", "个人工作助手 · 确认机器人答复范围"],
+  personal_reply: ["blue", "个人工作助手 · 核对本人回复"],
+  personal_action: ["orange", "个人工作助手 · 确认单笔业务操作"],
 } as const;
 
 function card(template: string, title: string, elements: object[]) {
@@ -58,7 +61,7 @@ function decision(text: string, view: DecisionView, buttons: Button[]) {
       // Only application-owned labels are markdown. Treat even an approved
       // tool's payload as literal text, including any <at> or link markup.
       elements.push({ tag: "div", text: { tag: "lark_md", content: "**" + label + "**" } });
-      if (["回群正文", "将使用你的本机登录态", "操作内容", "完整操作"].includes(label)) {
+      if (["回群正文", "将发送的正文", "将使用你的本机登录态", "操作内容", "完整操作"].includes(label)) {
         elements.push({ tag: "column_set", flex_mode: "stretch", background_style: "grey",
           columns: [{ tag: "column", width: "weighted", weight: 1, elements: [block(content)] }] });
       } else elements.push(block(content));

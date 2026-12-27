@@ -1,7 +1,6 @@
-import { memo, useEffect, useRef, useState } from "react";
-import { BrandAgentIcon } from "./brand-agent-icon";
+import { memo, useEffect, useId, useRef, useState } from "react";
 import { PixelMark } from "./pixel-mark";
-import { Check, Copy, ChevronDown, LoaderCircle } from "lucide-react";
+import { Check, Copy, ChevronDown, LoaderCircle } from "@/components/icons";
 import { LiveElapsed, Markdown, WorkMarkdown } from "@/components/conversation";
 import { Button } from "@/components/ui/button";
 import { RuntimeApprovalCard, type RuntimeApprovalAction, type RuntimeApprovalStatus } from "@/components/runtime-approval-card";
@@ -93,7 +92,8 @@ export function SessionTimeline(props: {
               approvalStatusOverrides={props.approvalStatusOverrides ?? {}}
               runId={turn.run_id}
             />)}
-
+        {turn.status === "cancelled" && <p className="text-xs text-muted">本轮已停止</p>}
+        {turn.status === "interrupted" && <p className="text-xs text-muted">本轮意外中断，请核实执行结果</p>}
       </article>;
     })}
   </div>;
@@ -140,10 +140,11 @@ const TimelineBlock = memo(function TimelineBlock(props: {
     return <div className="cb-user grid justify-items-end gap-2"><span className="font-brand text-xs uppercase tracking-[0.1em] text-muted">你</span><div className="max-w-[72%] rounded-xl bg-accent-soft px-3.5 py-3 text-sm leading-6 text-ink"><Markdown content={block.segments.map((segment) => segment.content).join("")} /></div>{more}</div>;
   }
   if (block.kind === "assistant") {
-    return <div className="cb-reply grid max-w-[780px] gap-2">
+    return <div className="cb-reply grid gap-2">
       <header className="cb-reply-head">
-        <span className="cb-header-avatar">{props.agent ? <BrandAgentIcon agentId={props.agent.agent_id} className="size-4"/> : <PixelMark/>}</span>
+        <span className="cb-header-avatar"><PixelMark className="size-8"/></span>
         <span>{props.agent?.display_name ?? "Agent"}</span>
+        {blockStartedAt(block) && <time dateTime={blockStartedAt(block)!}>{new Date(blockStartedAt(block)!).toLocaleTimeString("zh-CN",{hour:"2-digit", minute:"2-digit"})}</time>}
         {props.activeAssistantSegmentId ? <i aria-label="正在生成" className="cb-typing"/> : <CopyReply block={block}/>}
       </header>
       <div className="cb-answer">
@@ -176,6 +177,30 @@ const TimelineBlock = memo(function TimelineBlock(props: {
   />;
 });
 
+
+/** The waveform only indicates live activity. It never estimates a completion percentage. */
+function SignalWave() {
+  const id = useId();
+  return <svg aria-hidden="true" className="cb-signal-wave" viewBox="0 0 120 44">
+    <defs>
+      <pattern id={id+"-dots"} width="2.4" height="2.4" patternUnits="userSpaceOnUse">
+        <circle cx="1.2" cy="1.2" r=".76" fill="white"/>
+      </pattern>
+      <mask id={id+"-mask"}><rect width="120" height="44" fill={`url(#${id}-dots)`}/></mask>
+      <linearGradient id={id+"-ink"}>
+        <stop stopColor="var(--cb-signal)" stopOpacity=".25"/>
+        <stop offset=".38" stopColor="var(--cb-signal)"/>
+        <stop offset=".75" stopColor="var(--cb-peach)"/>
+        <stop offset="1" stopColor="var(--cb-peach)" stopOpacity=".16"/>
+      </linearGradient>
+    </defs>
+    <g mask={`url(#${id}-mask)`} fill={`url(#${id}-ink)`}>
+      <path d="M0 18Q12 38 38 12T76 12T120 19V36Q94 17 68 33T31 28T0 34Z"/>
+      <path opacity=".62" d="M0 28Q13 13 38 24T84 17T120 15V27Q98 16 75 33T32 35T0 40Z"/>
+    </g>
+  </svg>;
+}
+
 function ProcessBlock(props: {
   blocks: TimelineBlockView[];
   liveBlockId: string | null;
@@ -197,18 +222,32 @@ function ProcessBlock(props: {
   const completedElapsed = !isLive && startedAt && endedAt
     ? formatElapsed(startedAt, endedAt)
     : null;
+  const live = visible.find(b=>b.block_id===props.liveBlockId);
+  const label = [live?.metadata.title, live?.metadata.tool_name, live?.metadata.name]
+    .find(value => typeof value === "string" && value.trim());
+  const activity = typeof label === "string" && label.trim() ? label :
+    live?.kind === "thought" ? "正在推理" : live?.kind === "tool" ? "正在调用工具" : "正在处理";
+  const tools = visible.filter(b=>b.kind==="tool");
+  const repeatedError = visible[0]?.kind === "error" && visible.length > 1;
   return <details
+    data-live={isLive || undefined}
     open={hasThought || isLive || visible.some((block) => block.kind === "error") || undefined}
-    className="group max-w-[780px] border-t border-line"
+    className="cb-process group min-w-0 border-t border-line"
   >
     <summary className="flex cursor-pointer list-none items-center gap-2 py-3 text-xs text-muted">
-      {isLive && <LoaderCircle className="size-3.5 animate-spin text-control-accent" />}
-      <span className="font-medium text-ink-soft">{isLive ? "工作中" : completedElapsed ? `耗时 ${completedElapsed}` : blockLabel(visible[0]!.kind)}</span>
+      {isLive && <SignalWave/>}
+      <span className="cb-phase">
+        {isLive ? <><strong>{activity}</strong><small><LoaderCircle className="size-3 animate-spin"/>工作中
+          {!!tools.length && " · " + tools.length + " 次工具调用"}</small></>
+          : repeatedError ? `同一错误出现 ${visible.length} 次`
+          : tools.length ? `${tools.length} 次工具调用${completedElapsed ? " · " + completedElapsed : ""}`
+          : completedElapsed ? `耗时 ${completedElapsed}` : blockLabel(visible[0]!.kind)}
+      </span>
       {isLive && elapsedStart && <LiveElapsed startedAt={elapsedStart} />}
       <ChevronDown className="size-3.5 transition-transform group-open:rotate-180" />
     </summary>
     <div className="grid gap-2 pb-4">
-      {visible.map((block) => {
+      {(repeatedError ? visible.slice(-1) : visible).map((block) => {
         const more = block.next_segment_cursor !== null && block.block_id !== props.liveBlockId && (
           <Button
             disabled={props.loadingBlockId === block.block_id}
@@ -219,7 +258,9 @@ function ProcessBlock(props: {
             {props.loadingBlockId === block.block_id ? "正在加载…" : "加载更多输出"}
           </Button>
         );
-        if (block.segments.length === 0) return more;
+        if (block.segments.length === 0 && block.kind !== "tool") return more || null;
+        const toolName = [block.metadata.name, block.metadata.tool_name, block.metadata.title]
+          .find(value => typeof value === "string" && value.trim());
         const roundElapsed = blockStartedAt(block) && blockEndedAt(block)
           ? formatElapsed(blockStartedAt(block)!, blockEndedAt(block)!)
           : null;
@@ -230,6 +271,10 @@ function ProcessBlock(props: {
               block.kind === "error" ? "text-danger" : "text-ink-soft",
             )}
           >
+            {block.kind === "tool" && <p className="text-xs font-mono">
+              {typeof toolName === "string" ? toolName : "工具调用"}
+              {block.status === "failed" ? " · 失败" : block.status === "running" ? " · 进行中" : ""}
+            </p>}
             {block.kind === "thought" && (
               <p className="mb-1 font-brand text-xs font-normal uppercase tracking-[0.1em] text-warning">
                 {roundElapsed ? `推理 ${roundElapsed}` : "推理"}
@@ -253,12 +298,20 @@ function groupProcessBlocks(blocks: TimelineBlockView[]): Array<
     { kind: "group"; blocks: TimelineBlockView[] } | { kind: "single"; block: TimelineBlockView }
   > = [];
   for (const block of blocks) {
+    const previous = items.at(-1);
+    if (block.kind === "error" && block.segments.length && block.next_segment_cursor === null) {
+      const last = previous?.kind === "group" ? previous.blocks.at(-1) : null;
+      if (previous?.kind === "group" && last?.kind === "error" &&
+          last.segments.map(s=>s.content).join("") === block.segments.map(s=>s.content).join("")) {
+        previous.blocks.push(block);
+      } else items.push({ kind: "group", blocks: [block] });
+      continue;
+    }
     if (!isProcessKind(block.kind)) {
       items.push({ kind: "single", block });
       continue;
     }
-    const previous = items.at(-1);
-    if (previous?.kind === "group") previous.blocks.push(block);
+    if (previous?.kind === "group" && previous.blocks[0]?.kind !== "error") previous.blocks.push(block);
     else items.push({ kind: "group", blocks: [block] });
   }
   return items;
@@ -301,12 +354,12 @@ function isProcessKind(kind: TimelineBlockView["kind"]): boolean {
 }
 
 function isEmptyProcessBlock(block: TimelineBlockView): boolean {
-  return isProcessKind(block.kind) && block.segments.every((segment) => !segment.content);
+  return block.kind !== "tool" && isProcessKind(block.kind) && block.segments.every((segment) => !segment.content);
 }
 
 function blockTimestamp(block: TimelineBlockView, key: "started_at" | "ended_at"): string | null {
   const value = block.metadata[key];
-  return typeof value === "string" && value ? value : null;
+  return typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null;
 }
 
 function blockStartedAt(block: TimelineBlockView): string | null {

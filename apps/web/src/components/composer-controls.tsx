@@ -18,8 +18,7 @@ import {
   Gauge,
   Paperclip,
   Boxes, FolderPlus, ShieldCheck,
-  Plus,
-} from "lucide-react";
+} from "@/components/icons";
 import { useState, type ReactNode } from "react";
 
 export function ComposerActions({ hasWorkspace, onFiles, onPickDirectory, onWorkspaceContext }: {
@@ -38,7 +37,7 @@ export function ComposerActions({ hasWorkspace, onFiles, onPickDirectory, onWork
   return <Popover open={open} onOpenChange={setOpen}>
     <PopoverTrigger asChild>
       <Button aria-label="Composer actions" className="size-8 px-0" size="icon" title="添加内容" variant="ghost">
-        <Plus className="size-4" />
+        <Paperclip className="size-[18px]" />
       </Button>
     </PopoverTrigger>
     <PopoverContent align="start" className="grid w-64 gap-1 border-line-strong p-1.5 text-ink-soft shadow-panel" side="top" surface="frosted">
@@ -92,7 +91,7 @@ export function ModelControls({ configOverrides, effort, model, modelOption, onC
       <Boxes size={14}/><span className="truncate">{preference || "Agent 默认"}</span>
     </span>;
   }
-  const effectiveModel = model || modelOption?.currentValue || "";
+  const effectiveModel = (modelOption?.fixed ? modelOption.currentValue : model || modelOption?.currentValue) || "";
   const effortId = effort || thoughtLevelOption?.currentValue;
   const level = thoughtLevelOption?.values.find(v=>v.value === effortId);
   const intensity = level?.name || level?.value;
@@ -106,7 +105,9 @@ export function ModelControls({ configOverrides, effort, model, modelOption, onC
     </PopoverTrigger>
     <PopoverContent align="end" className="grid w-80 gap-4 border-line-strong text-ink-soft shadow-panel" side="top" surface="frosted">
       {modelOption && <ControlGroup label="Model">
-        <SessionConfigSelect ariaLabel={modelOption.name} label={defaultModelLabel(modelOption)} onValue={onModel} option={modelOption} value={model} wide />
+        {modelOption.fixed
+          ? <span className="break-words text-xs text-muted">{modelLabel} · 主机已固定模型</span>
+          : <SessionConfigSelect ariaLabel={modelOption.name} label={defaultModelLabel(modelOption)} onValue={onModel} option={modelOption} value={model} wide />}
       </ControlGroup>}
       {thoughtLevelOption && <ReasoningLevelControl onValue={onEffort} option={thoughtLevelOption} value={effort} />}
       {speedOption && <ControlGroup label="速度">
@@ -233,7 +234,7 @@ function SessionConfigSelect({ ariaLabel, label, onValue, option, value, wide = 
         wide ? "w-full" : "max-w-44",
         value ? "text-ink-soft" : "text-muted",
       )}
-      title={selected?.description}
+      title={selected?.description ?? triggerLabel}
     >
       {ariaLabel === "Permission" && <ShieldCheck size={14}/>}
       <SelectValue>{triggerLabel}</SelectValue>

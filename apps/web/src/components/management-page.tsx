@@ -5,7 +5,7 @@ import { AlertIncidentsPanel } from "./alert-incidents-panel";
 import { ChannelConnectionForm } from "./channel-connection-form";
 import { channelConnectionLabel } from "./workbench-shared";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import { ArrowLeft, Check, ChevronRight, FileText, Link2, MessageSquare, PlugZap, ShieldCheck, Pause, Play, Plus, RefreshCw, Save, Users, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Globe, Check, ChevronRight, FileText, Link2, MessageSquare, PlugZap, ShieldCheck, Pause, Play, Plus, RefreshCw, Save, Users, X } from "@/components/icons";
 import type { ManagedAlert, ManagedCalendar, ManagedChannel, ManagedLocalTask, ManagedPublisher, ManagedRule, ManagedChat, ManagedAlertSource, ManagementSnapshot } from "@codebridge/core";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -56,8 +56,10 @@ export function moveResourceFocus(event: KeyboardEvent<HTMLElement>) {
   buttons[index]?.focus();
 }
 
-export function ManagementPage({ area, onCollaboration, taskTab, onCounts, initialChannel = "feishu", initialSection = "connect", onNotify, onOpenSession, onDirtyChange }: {
+export function ManagementPage({ area, navigation, startAtIndex, onHost, onCollaboration, taskTab, onCounts, initialChannel = "feishu", initialSection = "connect", onNotify, onOpenSession, onDirtyChange }: {
   taskTab?: Task["kind"]; onCounts?: (counts: Record<Task["kind"], number>) => void;
+  navigation?: ReactNode;
+  onHost?: () => void; startAtIndex?: boolean;
   onCollaboration?: () => void;
   initialChannel?: ManagedChannel["channel"]; initialSection?: ChannelSection; area: "channels" | "tasks";
   onNotify: (text: string, kind?: "info" | "error") => void; onOpenSession?: (id: string) => Promise<void>;
@@ -67,6 +69,7 @@ export function ManagementPage({ area, onCollaboration, taskTab, onCounts, initi
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [channel, setChannel] = useState(initialChannel);
+  const [atIndex, setAtIndex] = useState(!!startAtIndex);
   const [section, setSection] = useState<ChannelSection>(initialChannel === "telegram" && (initialSection === "replies" || initialSection === "grants") ? "connect" : initialSection);
   const dirty = useRef(false);
   const markDirty = useCallback((next: boolean) => {
@@ -151,7 +154,7 @@ export function ManagementPage({ area, onCollaboration, taskTab, onCounts, initi
   return <section aria-label={area === "channels" ? "渠道管理" : "任务管理"} className="resource-page flex min-h-0 flex-1 flex-col overflow-y-auto">
     {decision}
     <header className="resource-heading">
-      <div><h1 className="font-brand text-xl font-normal tracking-tight text-ink">{area === "channels" ? "消息渠道" : heading?.[0] ?? "计划、推送与告警"}</h1><p className="mt-1 max-w-prose text-sm leading-6 text-muted">{area === "channels" ? "连接机器人，管理成员准入、回复规则和协作权限。" : heading?.[1] ?? "在一个地方管理本地计划、推送与告警。"}</p></div>
+      <div><h1 className="font-brand text-xl font-normal tracking-tight text-ink">{area === "channels" ? "消息渠道" : navigation ? "自动化任务" : heading?.[0] ?? "计划、推送与告警"}</h1><p className="mt-1 max-w-prose text-sm leading-6 text-muted">{area === "channels" ? "检查连接状态，配置谁可以发送消息以及何时回复。" : heading?.[1] ?? "在一个地方管理本地计划、推送与告警。"}</p></div>
       <div className="flex flex-wrap gap-2">
       <Button aria-label="刷新管理数据" disabled={busy} onClick={async () => { if (area !== "channels" || await discard("刷新")) await load(); }} size="sm" variant="outline"><RefreshCw className="mr-1.5 size-3.5" />刷新</Button>
       {area === "tasks" && data && !selected && <>
@@ -161,15 +164,21 @@ export function ManagementPage({ area, onCollaboration, taskTab, onCounts, initi
       </div>
     </header>
     <div className="resource-content grid gap-5">
+      {navigation}
       {error && <div className="flex items-start gap-2 rounded-md bg-danger-soft px-4 py-3 text-sm text-danger" role="alert"><X className="mt-0.5 size-4 shrink-0" /><span>{error}</span></div>}
       {backup && <p className="break-all text-xs leading-5 text-muted" role="status">修改前的加密备份：{backup}</p>}
       {!data ? !error && <div aria-label="正在读取管理数据" className="grid gap-3">{[1, 2, 3].map((i) => <div className="h-14 animate-pulse rounded-md bg-surface-soft motion-reduce:animate-none" key={i} />)}</div> : area === "channels" ? <>
-        <div aria-label="选择渠道" className="resource-channels" role="group" onKeyDown={moveResourceFocus}>
+        {!atIndex && onHost && <button type="button" disabled={busy} className="cb-back-index"
+          onClick={async()=>{ if(await discard("返回消息渠道")) { markDirty(false); setAtIndex(true); } }}>
+          <ArrowLeft size={14}/>全部渠道
+        </button>}
+        <div aria-label="选择渠道" data-index={atIndex} className="resource-channels" role="group" onKeyDown={moveResourceFocus}>
           {data.channels.map((item) => {
             const state = item.connection?.state ?? (!item.configured ? "unconfigured" : item.connected ? "connected" : "unknown");
-            return <button type="button" aria-pressed={channel === item.channel} key={item.channel} disabled={busy}
+            return <button type="button" aria-pressed={!atIndex && channel === item.channel} key={item.channel} disabled={busy}
               onClick={async () => {
-                if (item.channel === channel || !await discard(item.channel === "feishu" ? "切换到飞书" : "切换到 Telegram")) return;
+                if ((!atIndex && item.channel === channel) || !await discard(item.channel === "feishu" ? "切换到飞书" : "切换到 Telegram")) return;
+                setAtIndex(false);
                 setChannel(item.channel);
                 setSection("connect");
               }}>
@@ -179,10 +188,17 @@ export function ManagementPage({ area, onCollaboration, taskTab, onCounts, initi
                 <span className="block truncate text-xs text-muted">{item.connection?.identity || (item.configured ? item.connection?.appId ?? "已保存凭据" : "待接入机器人")}</span>
               </span>
               <span key={state} className="resource-state" data-state={state}>{channelConnectionLabel(item)}</span>
+              {atIndex && <span className="cb-card-hint">{item.configured ? "连接设置" : "接入渠道"} <ArrowRight size={14}/></span>}
             </button>;
           })}
+          {atIndex && onHost && <button type="button" onClick={onHost} disabled={busy}>
+            <span className="resource-icon"><Globe size={23}/></span>
+            <span><strong>Web</strong><span className="block text-xs text-muted">本机工作台</span></span>
+            <span className="resource-state" data-state="connected">本机</span>
+            <span className="cb-card-hint">主机与安全 <ArrowRight size={14}/></span>
+          </button>}
         </div>
-        {data.channels.filter((item) => item.channel === channel).map((item) => <ChannelForm separate={!!onCollaboration} busy={busy} change={change} key={`${item.channel}:${data.revision}:${reload}`} revision={data.revision} value={item} section={item.configured ? section : "connect"} onSection={s=>s==="grants" && onCollaboration ? onCollaboration() : setSection(s)} onDirty={markDirty} />)}
+        {!atIndex && data.channels.filter((item) => item.channel === channel).map((item) => <ChannelForm onCollaboration={onCollaboration} separate={!!onCollaboration} busy={busy} change={change} key={`${item.channel}:${data.revision}:${reload}`} revision={data.revision} value={item} section={item.configured ? section : "connect"} onSection={setSection} onDirty={markDirty} />)}
       </> : selected === "new-alert" ? <>
         <Button className="w-fit" onClick={() => setSelected(null)} size="sm" variant="ghost"><ArrowLeft className="mr-1 size-4" />{heading ? "全部" + heading[0] : "所有任务"}</Button>
         <div><h2 className="text-lg font-semibold text-ink">新增告警</h2><p className="mt-1 text-sm text-muted">选择群聊和负责人，其他设置按需调整。</p></div>
@@ -209,7 +225,7 @@ function ReplyMode({ label, value, onValue }: { label: string; value: boolean; o
   ].map((option) => <label className={cn("flex min-h-11 cursor-pointer items-start gap-3 rounded-md border px-3 py-2.5", value === option.requireMention ? "border-line-strong bg-surface-soft" : "border-line")} key={option.id}><input aria-label={option.text} checked={value === option.requireMention} className="mt-1" name="group-reply-mode" onChange={() => onValue(option.requireMention)} type="radio" value={option.id} /><span className="min-w-0"><span className="block text-sm font-medium text-ink">{option.text}</span><span className="mt-1 block text-xs leading-5 text-muted">{option.hint}</span></span></label>)}</fieldset>;
 }
 
-function ChannelForm({ separate,value, change, busy, revision, section, onSection, onDirty }: { separate?:boolean;
+function ChannelForm({ onCollaboration, separate,value, change, busy, revision, section, onSection, onDirty }: { separate?:boolean; onCollaboration?:()=>void;
   value: ManagedChannel; change: Change; busy: boolean; revision: string;
   section: ChannelSection; onSection: (section: ChannelSection) => void; onDirty: (dirty: boolean) => void;
 }) {
@@ -282,7 +298,10 @@ function ChannelForm({ separate,value, change, busy, revision, section, onSectio
         <strong>能力目录</strong>
         {value.catalog.map(item=><p className="break-all" key={item.id}>{item.name} · {item.version} · {item.risk==="read_only"?"只读":"受控写入"} · {item.status==="published"?"已上架":item.status==="disabled"?"已停用":"需重新审核"}</p>)}
       </div>}
-      {separate&&<Button type="button" className="w-fit" variant="outline" onClick={()=>onSection("grants")}>进入协作管理</Button>}
+      {onCollaboration && <div className="resource-section-title">
+        <p className="text-sm text-muted">本页管理旧项目授权和问答模型。群组、能力目录和临时授权在协作管理中维护。</p>
+        <Button type="button" className="w-fit" variant="outline" onClick={onCollaboration}>进入协作管理<ArrowRight size={14}/></Button>
+      </div>}
       {!separate&&value.groupAccess?.map(group => {
         const restrict = async (action: "pause" | "revoke", member?: string) => {
           if (busy || credentialsDirty || accessDirty || (action === "pause" && !group.writes)) return;

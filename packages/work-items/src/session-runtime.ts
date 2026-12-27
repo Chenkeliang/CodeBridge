@@ -174,6 +174,8 @@ export interface ProviderHistoryImportInput {
   priorDigest: string;
   nextDigest: string;
   events: ImportedHistoryEntry[];
+  /** Offsets already represented in the local timeline. Keep raw provider positions stable. */
+  localOffsets?: ReadonlySet<number>;
   idempotencyKey: string;
 }
 
@@ -1519,6 +1521,10 @@ export function importProviderHistory(
   if (!cursor && input.priorPosition !== 0) {
     throw new Error("provider_history_cursor_conflict");
   }
+  const runtime = transaction.getRuntime(input.sessionId);
+  if (runtime?.activeRunId || runtime?.queueState === "paused" || transaction.countQueuedTurns(input.sessionId)) {
+    throw new Error("provider_history_busy");
+  }
 
   const workItemId = transaction.getOrCreateWorkItem(input.sessionId, {
     title: "Imported Session",
@@ -1632,7 +1638,13 @@ export function importProviderHistory(
     importedTurns += 1;
   };
 
+  let importedEvents = 0;
   for (const [offset, entry] of input.events.entries()) {
+    if (input.localOffsets?.has(offset)) {
+      finishActive();
+      continue;
+    }
+    importedEvents += 1;
     const providerPosition = input.priorPosition + offset;
     if (entry.kind === "message") {
       finishActive();
@@ -1662,7 +1674,7 @@ export function importProviderHistory(
     importedAt: new Date().toISOString(),
   });
   const result: ProviderHistoryImportResult = {
-    importedEvents: input.events.length,
+    importedEvents,
     importedTurns,
     lastEventSequence:
       transaction.getRuntime(input.sessionId)!.lastEventSequence,

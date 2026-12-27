@@ -208,7 +208,6 @@
 }
 
 /* Resource controls use container widths so the sidebar can collapse independently. */
-.resource-page .lucide, .resource-switcher .lucide { flex: none; stroke-width: 1.75; }
 .resource-page :where(p, h1, h2, h3, dd) { overflow-wrap: anywhere; }
 .resource-page :where(input:not([type=radio],[type=checkbox]),select,textarea,[role=combobox]) {
   border-radius: 9px;

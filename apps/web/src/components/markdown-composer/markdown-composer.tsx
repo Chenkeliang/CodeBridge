@@ -173,7 +173,9 @@ export function MarkdownComposer({
     immediatelyRender: false,
     onUpdate: ({ editor: current }) => {
       const storage = current.storage.composerEvents as ComposerEventsStorage;
-      if (!storage.callbacks || !storage.codec) return;
+      // Mounting a disabled EditorContent can emit its initial blank document.
+      // It is not a user edit and must never replace a pending submission.
+      if (!current.isEditable || !storage.callbacks || !storage.codec) return;
       try {
         const document = current.getJSON();
         const markdown = storage.codec.serialize(document);
@@ -195,7 +197,9 @@ export function MarkdownComposer({
   }, [extensions, initialContent]);
 
   useEffect(() => {
-    editor?.setEditable(!disabled);
+    // Toggling interactivity must not emit the previous document as a new
+    // edit. On a lost receipt it would overwrite the draft being restored.
+    editor?.setEditable(!disabled, false);
   }, [disabled, editor]);
 
   useEffect(() => {

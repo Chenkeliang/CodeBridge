@@ -107,6 +107,8 @@ export interface ProposalResult {
 export interface FeishuBridgeOptions {
   proposalButtons?:(msg:FeishuMessage,reply:string)=>CardButtons|undefined;
   handleCard?:(event:{actor:string;messageId:string;chatId:string;value:unknown})=>Promise<ProposalResult | undefined>;
+  /** A native owner reply quoting a private assistant review card, never a general DM router. */
+  personalEdit?: (message: FeishuMessage) => Promise<boolean>;
   /** The host supplies the trusted owner binding, independent of the chat administrator list. */
   isHostOwner?: (senderId: string) => boolean;
   temporaryAgent?: (message: FeishuMessage) => TemporaryAgentGrant | undefined;
@@ -612,6 +614,7 @@ export class FeishuBridge {
       }
     }
     this.options.onLog?.(
+      msg.chatType === "p2p" && msg.replyToMessageId ? `[inbound] ${msg.messageId} 私聊引用回复` :
       /^\s*\/(?:case|escalate)(?:\s|$)/iu.test(content) ? "[inbound] 专项工单指令" :
       `[inbound] ${msg.messageId} ${content.slice(0, 60).replace(/\n/g, " ")}`,
     );
@@ -679,6 +682,28 @@ export class FeishuBridge {
     let topicId = route.topicId;
     const hostOwner = msg.senderKind === "user" && (this.options.isHostOwner?.(msg.senderId)
       ?? (this.config.access?.superAdmin === msg.senderId));
+    if (isDm && hostOwner && msg.replyToMessageId && this.options.personalEdit) {
+      try {
+        if (await this.options.personalEdit(msg)) return;
+      } catch {
+        // A lost card receipt or a damaged inbox must not swallow a reply
+        // to a known Agent turn. Verify the parent before allowing fallthrough.
+        this.options.onLog?.("个人助手无法核对私聊引用，正在核实原消息类型");
+        const turns = await this.sessionIngress?.listDeliveries("feishu", undefined, msg.replyToMessageId).catch(() => []);
+        if (!turns?.some(t => t.channel==="feishu" && t.surfaceMessageId===msg.replyToMessageId &&
+            t.conversationId.startsWith(`${msg.chatId}|`))) {
+          const original = await this.channel?.rawClient.im.v1.message.get({
+            path: { message_id: msg.replyToMessageId },
+          }).catch(() => undefined);
+          const parent = original?.code === 0 && original.data?.items?.find(item =>
+            item.message_id === msg.replyToMessageId && item.chat_id === msg.chatId);
+          if (!parent || parent.deleted || !parent.msg_type || parent.msg_type === "interactive") {
+            await this.sendMarkdown(msg.chatId, "无法核对引用的卡片。本条未执行，请在工作台核实。", msg.messageId);
+            return;
+          }
+        }
+      }
+    }
     const collaboration = this.options.collaborate;
     const restricted = !hostOwner && Boolean(collaboration || this.options.isHostOwner || this.config.access?.superAdmin
       || this.config.access?.feishuGrants || this.config.access?.admins?.length);
@@ -1836,7 +1861,7 @@ export class FeishuBridge {
   }
 
   /** Native identities from this app only; no organization-wide search or role inference. */
-  async sendCaseChoices(actor:string,heading:string,choices:{label:string;value:{kind:"case_choice" | "question";token:string}}[],view?:DecisionView){
+  async sendCaseChoices(actor:string,heading:string,choices:{label:string;value:{kind:"case_choice" | "question" | "personal_review";token:string}}[],view?:DecisionView){
     if(!this.channel||!/^ou_\w+$/.test(actor)||!choices.length||choices.length>5)throw Error("Invalid case choice");
     const content = choiceCard(heading, choices, view);
     const res=await this.channel.rawClient.im.v1.message.create({params:{receive_id_type:"open_id"},data:{receive_id:actor,msg_type:"interactive",content,uuid:groupPostUuid(content)}});
@@ -1869,6 +1894,27 @@ export class FeishuBridge {
     } catch {
       this.options.onLog?.("接管通知未能获取群名称。");
     }
+  }
+
+  async personalRoom(appId:string,chatId:string) {
+    const channel=this.channel;
+    if(!channel || !this.isConnected || this.config.feishu.appId!==appId || !/^oc_\w+$/.test(chatId)) return;
+    const result=await channel.rawClient.im.v1.chat.get({path:{chat_id:chatId}});
+    const info=result.data;
+    if (this.channel!==channel || result.code!==0 || !info?.name || info.external!==false ||
+        !["group","topic"].includes(info.chat_mode??"") || ["dissolved","dissolved_save"].includes(info.chat_status??"")) return;
+    return {name:info.name,bot:channel.botIdentity?.openId};
+  }
+
+  /** Use the application identity. Personal user credentials cannot reach this code path. */
+  async replyAsPersonalAssistant(appId:string,owner:string,source:string,thread:boolean,text:string,key:string,chatId:string) {
+    if(!this.channel || !this.isConnected || this.disconnecting || this.options.isMaintenance?.() ||
+       !this.options.isHostOwner?.(owner) || this.config.feishu.appId!==appId || !/^om_\w+$/.test(source) ||
+       !/^oc_\w+$/.test(chatId) || !text.trim() || text.length>240 || /[<>@\r\n]/.test(text)) throw Error("Assistant reply unavailable");
+    const uuid=groupPostUuid("personal:"+key);
+    const sent=await this.sendGroupPost(source,thread,uuid,JSON.stringify({text}),"text",chatId);
+    this.clearGroupPostAttempt(uuid);
+    return sent.messageId;
   }
 
   async sendCaseNotice(actor: string,text:string,deliveryKey?:string) {
@@ -1967,7 +2013,8 @@ export class FeishuBridge {
     finally { if (this.groupPostWrites.get(turnId) === job) this.groupPostWrites.delete(turnId); }
   }
 
-  private async sendGroupPost(sourceMessageId: string, replyInThread: boolean, uuid: string, content: string,msgType:"post"|"interactive"="post") {
+  private async sendGroupPost(sourceMessageId: string, replyInThread: boolean, uuid: string, content: string,
+    msgType:"post"|"interactive"|"text"="post", expectedChat?:string) {
     if (!this.channel) throw new Error("飞书通道未连接");
     const contentHash = groupPostUuid(content);
     const attempt = this.groupPostAttempts.read()[uuid];
@@ -1981,6 +2028,7 @@ export class FeishuBridge {
       data: { msg_type: msgType, content, uuid, ...(replyInThread ? { reply_in_thread: true } : {}) },
     });
     if (response.code !== 0 || !response.data?.message_id) throw new Error(`飞书话题回复发送失败（${response.code}）`);
+    if (expectedChat && response.data.chat_id!==expectedChat) throw new Error("尚未核实回复的目标会话");
     const created = Number(response.data.create_time);
     return { messageId: response.data.message_id,
       displayedThrough: Number.isFinite(created) && created > 0 ? Math.floor(created / 1000) * 1000 + 999 : undefined };

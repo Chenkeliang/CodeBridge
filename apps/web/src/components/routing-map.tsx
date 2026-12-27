@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
-import { Waypoints, Maximize2, Minimize2, Pause, Play } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type Ref, type CSSProperties } from "react";
+import { Waypoints, Maximize2, Minimize2, Pause, Play } from "@/components/icons";
 import { ChannelIcon } from "./channel-icon";
 import { BrandAgentIcon } from "./brand-agent-icon";
 import type { Theme } from "./workbench-shared";
@@ -9,6 +9,9 @@ import "./routing-map.css";
 export type RouteNode = { id: string; label: string; value: string; online: boolean };
 type Side = "channel" | "agent";
 type Props = {
+  paused: boolean;
+  pause: (value:boolean) => void;
+  trigger: Ref<HTMLButtonElement>;
   left: RouteNode[];
   right: RouteNode[];
   // Keep channel IDs separate from user-configurable agent IDs.
@@ -21,16 +24,9 @@ function nodeY(index: number, total: number) {
   return ((index + 0.5) * 100) / total;
 }
 
-export function RoutingMap({ left, right, onNode, theme, activeRun }: Props) {
+export function RoutingMap({ left, right, onNode, theme, activeRun, paused, pause, trigger }: Props) {
   const overlay = useRef<HTMLDialogElement>(null);
   const [fullscreen, expand] = useState(false);
-  const [paused, pause] = useState(() => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false);
-  useEffect(() => {
-    const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
-    const update = () => pause(!!media?.matches);
-    media?.addEventListener?.("change", update);
-    return () => media?.removeEventListener?.("change", update);
-  }, []);
   const [focus, highlight] = useState("");
   const [pulse, signal] = useState("");
   const previousRun = useRef(activeRun?.id);
@@ -126,7 +122,7 @@ export function RoutingMap({ left, right, onNode, theme, activeRun }: Props) {
         data-focus={!!focus}
         onMouseLeave={() => highlight("")}
       >
-        <canvas ref={canvas} className="cb-scene" aria-hidden="true" />
+        <canvas ref={canvas} className="cb-route-scene" aria-hidden="true" />
         {sides.map(([side, nodes], n) => (
           <div className={"rail side" + n} key={side}>
             {nodes.map(({ id, label, value, online }, i) => {
@@ -177,7 +173,14 @@ export function RoutingMap({ left, right, onNode, theme, activeRun }: Props) {
   );
   return (
     <>
-      {!fullscreen && content}
+      <button type="button" className="icon" title={paused ? "播放动效" : "暂停动效"}
+        aria-label={paused ? "播放动效" : "暂停动效"} onClick={()=>pause(!paused)}>
+        {paused?<Play size={15}/>:<Pause size={15}/>}
+      </button>
+      <button className="icon" ref={trigger} type="button" title="查看连接拓扑" aria-label="放大拓扑"
+        onClick={()=>{highlight("");expand(true);overlay.current?.showModal();}}>
+        <Waypoints size={17}/>
+      </button>
       <dialog ref={overlay} aria-label="连接拓扑" onCancel={exit}>
         {fullscreen && content}
       </dialog>

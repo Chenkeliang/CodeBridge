@@ -171,7 +171,43 @@ export const OrchestrationConfigSchema = z.object({
   session: SessionRuntimeConfigSchema.optional(),
 });
 
+// An absent section must not start a poller, open a database or read a CLI login.
+export const PersonalAssistantSchema = z.object({
+  enabled: z.boolean().default(false),
+  model: z.string().trim().max(160).regex(/^(?:[a-zA-Z0-9_.-]+\/[\w./:-]+)?$/).default(""),
+  lookbackHours: z.number().int().min(1).max(168).default(24),
+  intervalMinutes: z.union([z.literal(0), z.literal(15), z.literal(30), z.literal(60)]).default(0),
+  includeTasks: z.boolean().default(true),
+  includeDocuments: z.boolean().default(true),
+  checkReplies: z.boolean().default(false),
+  // Optional on older installations. Rules refer to server-issued, version-bound offers only.
+  work: z.object({
+    prepare: z.boolean(),
+    reviewCards: z.boolean(),
+    followMinutes: z.number().int().min(15).max(10080),
+    digestHour: z.number().int().min(0).max(23).nullable(),
+    quietStart: z.number().int().min(0).max(23),
+    quietEnd: z.number().int().min(0).max(23),
+    checks: z.array(z.object({
+      pin:z.string().regex(/^[a-f0-9]{64}$/), botReply:z.boolean(),
+      // The owner selects each direct conversation separately. No selection means manual only.
+      contacts:z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(24).optional(),
+      actionPin:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    }).strict()).max(24),
+  }).strict().optional(),
+  watchDocuments: z.array(z.string().trim().max(320).regex(
+    /^https:\/\/(?:[a-z0-9-]+\.)*(?:feishu\.cn|larksuite\.com)\/(?:docx?|wiki|sheets|base|slides)\/[A-Za-z0-9_-]+\/?$/i,
+  )).max(12).default([]),
+  aliases: z.array(z.string().trim().min(2).max(40).regex(/^[^\x00-\x1f\x7f]+$/)).max(16).default([]),
+}).strict();
+export type PersonalAssistantSettings = z.infer<typeof PersonalAssistantSchema>;
+
 export const ConfigSchema = z.object({
+  personalAssistant: PersonalAssistantSchema.extend({
+    binding: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    generation: z.string().uuid().optional(),
+    activatedAt: z.number().int().positive().optional(),
+  }).optional(),
   contextRetrieval: z.object({
     enabled: z.boolean().optional(),
     scope: z.enum(["session", "related", "project"]).optional(),

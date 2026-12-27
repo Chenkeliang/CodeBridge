@@ -1,7 +1,7 @@
 import { useDecision } from "./decision-dialog";
 import { BrandAgentIcon } from "@/components/brand-agent-icon";
 import { WorkspaceIcon } from "./workspace-icon";
-import { PixelMark } from "@/components/pixel-mark";
+import { Mascot, PixelMark } from "@/components/pixel-mark";
 import { Button } from "@/components/ui/button";
 import {
   relativeTime,
@@ -14,7 +14,7 @@ import {
 import type { AgentProfile, AgentSession } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import {
-  Archive, Moon, ChevronDown, Folder, SquarePen, Shapes, Bell,
+  Archive, Moon, ChevronDown, Folder, SquarePen, Shapes, Bell, Star, StarFilled, PanelLeftOpen, Settings, Bot,
   X,
   MoreHorizontal,
   Pencil,
@@ -24,7 +24,7 @@ import {
   Search,
   Sun,
   Trash2,
-} from "lucide-react";
+} from "@/components/icons";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 function useDismissOnOutside(open: boolean, onDismiss: () => void) {
@@ -48,15 +48,18 @@ function useDismissOnOutside(open: boolean, onDismiss: () => void) {
   return rootRef;
 }
 
-export function AgentRail({ pending, area, theme, onArea, onTheme, onSearch }: {
+export function AgentRail({ pending, personalDue, area, theme, onArea, onTheme, onSearch }: {
   area: PanelArea;
   pending?: number | null;
+  personalDue?: number;
   onArea: (area: PanelArea) => void;
   theme: Theme;
   onTheme: () => void;
   onSearch?: () => void;
 }) {
   const more = useRef<HTMLDialogElement>(null);
+  const [managing,setManaging] = useState(false);
+  const controls = useDismissOnOutside(managing, ()=>setManaging(false));
   const tabs = useRef<HTMLElement>(null);
   const marker = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
@@ -64,32 +67,36 @@ export function AgentRail({ pending, area, theme, onArea, onTheme, onSearch }: {
     const line = marker.current;
     if (!menu || !line) return;
     const position = () => {
-      if (window.innerWidth >= 768 && more.current?.open) more.current.close();
-      const active = Array.from(menu.querySelectorAll<HTMLElement>("button[aria-current]")).find(el=>el.offsetWidth);
+      if (window.innerWidth > 760 && more.current?.open) more.current.close();
+      if (window.innerWidth <= 760) setManaging(false);
+      const active = Array.from(menu.querySelectorAll<HTMLElement>(".cb-work button[aria-current],.cb-manage>button[aria-current],.cb-management-trigger[data-active=true]")).find(el=>el.offsetWidth);
       if (!active) return;
       line.style.width = active.offsetWidth+"px";
-      line.style.transform = "translateX("+active.offsetLeft+"px)";
+      line.style.transform = "translateX("+(active.getBoundingClientRect().left - menu.getBoundingClientRect().left - menu.clientLeft)+"px)";
     };
     position();
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(position) : null;
     observer?.observe(menu);
     window.addEventListener("resize", position);
     return () => {observer?.disconnect();window.removeEventListener("resize",position)};
-  }, [area,pending]);
+  }, [area,pending,personalDue]);
   const short:Record<PanelArea,string> = {
-    overview:"总览",agents:"会话",tasks:"任务",inbox:"待办",collaboration:"协作",settings:"Agent",channels:"渠道",skills:"Skills",system:"配置",
+    personal: "工作助手",
+    overview:"总览",agents:"会话",tasks:"任务",inbox:"待处理",collaboration:"协作",settings:"Agent",channels:"渠道",skills:"Skills",system:"配置",
   };
-  const secondary: PanelArea[] = ["collaboration","settings","channels","skills","system"];
-  function link(id:PanelArea) {
+  const secondary: PanelArea[] = ["collaboration","personal","settings","channels","skills","system"];
+  function link(id:PanelArea, full = false) {
     return <button type="button" key={id} className="cb-nav" title={areaLabels[id]}
       aria-label={areaLabels[id]} data-short={short[id]} aria-current={area===id?"page":undefined}
       onClick={()=>{
         more.current?.close?.();
+        setManaging(false);
         if (id === "skills") onArea("skills");
         else onArea(id);
       }}>
-      <WorkspaceIcon area={id}/><span>{areaLabels[id]}</span>
+      <WorkspaceIcon area={id}/><span>{full ? areaLabels[id] : short[id]}</span>
       {id==="inbox" && !!pending && <b>{pending}</b>}
+      {id==="personal" && !!personalDue && <b>{personalDue}</b>}
     </button>;
   }
   return <header className="cb-mast">
@@ -100,22 +107,39 @@ export function AgentRail({ pending, area, theme, onArea, onTheme, onSearch }: {
       <nav aria-label="工作台导航" className="cb-tabs" ref={tabs}>
         <span className="cb-active-track" aria-hidden="true" ref={marker}/>
         <div className="cb-work">
-          {link("overview")}{link("agents")}{link("inbox")}{link("tasks")}
+          {link("overview")}{link("agents")}{link("tasks")}{link("inbox")}
           <button type="button" aria-label="更多" aria-haspopup="dialog" className="cb-nav cb-more"
             data-short="更多" aria-current={secondary.includes(area)?"page":undefined} onClick={()=>more.current?.showModal()}>
             <Shapes size={18}/>
           </button>
         </div>
-        <div className="cb-manage">{secondary.map(link)}</div>
+        <div className="cb-manage" ref={controls}>
+          {link("collaboration")}
+          <div className="cb-management-trigger" data-active={secondary.slice(1).includes(area)}>
+            <button type="button" title="配置中心" aria-label="配置中心" className="cb-quick-config"
+              onClick={()=>{setManaging(false);onArea("system");}}><Settings size={16}/></button>
+            <button className="cb-nav cb-settings" type="button" aria-expanded={managing}
+              aria-current={secondary.slice(1).includes(area)?"page":undefined} onClick={()=>setManaging(v=>!v)}>
+              <span>管理</span><ChevronDown size={13}/>
+            </button>
+          </div>
+          <div className="cb-management-list" hidden={!managing}>
+            {secondary.slice(1).map(id=>link(id,true))}
+          </div>
+        </div>
       </nav>
       <div className="cb-tools-top">
-        {onSearch && <button type="button" className="cb-trigger" aria-label="搜索功能和会话" title="搜索功能和会话" onClick={onSearch}><Search size={16}/><kbd>⌘ K</kbd></button>}
-        <button type="button" aria-label="切换主题" title="切换主题" onClick={onTheme}>{theme==="carbon"?<Sun size={17}/>:<Moon size={17}/>}</button>
-        <button type="button" aria-label="查看待办" title="查看待办" onClick={()=>onArea("inbox")}><Bell size={17}/>{!!pending&&<i/>}</button>
+        <button type="button" className="cb-quick-agent" title="Agent 与模型" aria-label="Agent 与模型" onClick={()=>onArea("settings")}><Bot/></button>
+        {onSearch && <button type="button" className="cb-trigger" aria-label="搜索功能和会话" title="搜索功能和会话" onClick={onSearch}><Search size={18}/></button>}
+        <button type="button" className="cb-theme" aria-label="切换主题" aria-pressed={theme==="carbon"}
+          title={theme==="carbon"?"切换到浅色":"切换到深色"} onClick={onTheme}><Sun size={17}/><Moon size={17}/></button>
+        <button type="button" aria-label="查看待办" title={personalDue ? `工作助手有 ${personalDue} 项待查看` : "查看待办"}
+          onClick={()=>onArea("inbox")}><Bell size={17}/>{!!(pending || personalDue)&&<i/>}</button>
       </div>
       <dialog ref={more} aria-label="更多功能" className="cb-more-sheet" onClick={event=>{if(event.target===event.currentTarget)more.current?.close()}}>
-        <div><header><strong>管理</strong><button type="button" aria-label="关闭更多功能" onClick={()=>more.current?.close()}><X size={18}/></button></header>
-        {secondary.map(link)}</div>
+        <div><header><strong>工作台</strong><button type="button" aria-label="关闭更多功能" onClick={()=>more.current?.close()}><X size={18}/></button></header>
+        {area==="agents" && <>{link("overview",true)}{link("tasks",true)}{link("inbox",true)}</>}
+        {secondary.map(id=>link(id,true))}</div>
       </dialog>
     </div>
   </header>;
@@ -125,10 +149,10 @@ function SessionRow({ session, selected, onSession, onUpdateSession, onDeleteSes
   session: AgentSession;
   selected: boolean;
   onSession: (session: AgentSession) => void;
-  onUpdateSession: (session: AgentSession, update: Record<string, unknown>) => Promise<void>;
+  onUpdateSession: (session: AgentSession, update: Record<string, unknown>) => Promise<void | boolean>;
   onDeleteSession: (session: AgentSession) => Promise<void>;
 }) {
-  const title = session.title || "未命名 Session";
+  const title = session.title || "未命名会话";
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuView, setMenuView] = useState<MenuView>("actions");
   const [renameDraft, setRenameDraft] = useState(title);
@@ -148,19 +172,20 @@ function SessionRow({ session, selected, onSession, onUpdateSession, onDeleteSes
     </button>
     <Button aria-label={`管理 ${title}`} className={cn("absolute right-1.5 top-2.5 size-8 px-0", "text-muted", menuOpen ? cn("bg-surface-soft", "text-ink") : "")} onClick={(event) => { event.stopPropagation(); setMenuOpen((current) => !current); setMenuView("actions"); }} size="icon" variant="ghost"><MoreHorizontal className="size-3.5" /></Button>
     {menuOpen && <div className={cn("cb-menu absolute right-1.5 top-10 z-40 w-48 rounded-lg border p-1", "bg-surface", "border-line-strong", "shadow-panel")} onClick={(event) => event.stopPropagation()}>
-      {menuView === "rename" ? <div className="space-y-2 p-2"><label className={cn("text-xs", "text-muted")} htmlFor={`session-name-${session.session_id}`}>Session 名称</label><input autoFocus className={cn("h-8 w-full rounded-md border bg-transparent px-2 text-xs outline-none", "text-ink", "border-line-strong", "focus:border-muted focus-visible:ring-line-strong")} id={`session-name-${session.session_id}`} onChange={(event) => setRenameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && renameDraft.trim()) { void onUpdateSession(session, { title: renameDraft.trim() }); closeMenu(); } if (event.key === "Escape") closeMenu(); }} value={renameDraft} /><div className="flex justify-end gap-1"><MenuButton onClick={closeMenu}>取消</MenuButton><MenuButton disabled={!renameDraft.trim()} onClick={() => { void onUpdateSession(session, { title: renameDraft.trim() }); closeMenu(); }}>保存</MenuButton></div></div>
-        : menuView === "delete" ? <div className="space-y-3 p-2"><p className={cn("text-xs leading-5", "text-muted")}>{session.trashed?"永久删除可能同时清除本机 Agent 记录，无法恢复。":"将移到回收站，可以恢复。"}</p><div className="flex justify-end gap-1"><MenuButton onClick={() => setMenuView("actions")}>取消</MenuButton><MenuButton danger onClick={() => { void onDeleteSession(session); closeMenu(); }}>{session.trashed?"永久删除":"删除"}</MenuButton></div></div>
-          : <><MenuButton onClick={() => { void onUpdateSession(session, { pinned: !session.pinned_at }); closeMenu(); }}><Pin className="size-3.5" />{session.pinned_at ? "取消 PIN" : "PIN Session"}</MenuButton><MenuButton onClick={() => { setRenameDraft(title); setMenuView("rename"); }}><Pencil className="size-3.5" />重命名</MenuButton><MenuButton onClick={() => { void onUpdateSession(session, { archived: !session.archived_at }); closeMenu(); }}><Archive className="size-3.5" />{session.archived_at ? "恢复会话" : "归档"}</MenuButton><MenuButton danger onClick={() => setMenuView("delete")}><Trash2 className="size-3.5" />{session.trashed?"永久删除":"删除"}</MenuButton></>}
+      {menuView === "rename" ? <div className="space-y-2 p-2"><label className={cn("text-xs", "text-muted")} htmlFor={`session-name-${session.session_id}`}>会话名称</label><input autoFocus className={cn("h-8 w-full rounded-md border bg-transparent px-2 text-xs outline-none", "text-ink", "border-line-strong", "focus:border-muted focus-visible:ring-line-strong")} id={`session-name-${session.session_id}`} onChange={(event) => setRenameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && renameDraft.trim()) { void onUpdateSession(session, { title: renameDraft.trim() }); closeMenu(); } if (event.key === "Escape") closeMenu(); }} value={renameDraft} /><div className="flex justify-end gap-1"><MenuButton onClick={closeMenu}>取消</MenuButton><MenuButton disabled={!renameDraft.trim()} onClick={() => { void onUpdateSession(session, { title: renameDraft.trim() }); closeMenu(); }}>保存</MenuButton></div></div>
+        : menuView === "delete" ? <div className="space-y-3 p-2"><strong className="block truncate text-xs">{title}</strong><p className={cn("text-xs leading-5", "text-muted")}>{session.trashed?"永久删除可能同时清除本机 Agent 记录，无法恢复。":"将移到回收站，可以恢复。"}</p><div className="flex justify-end gap-1"><MenuButton onClick={() => setMenuView("actions")}>取消</MenuButton><MenuButton danger onClick={() => { void onDeleteSession(session); closeMenu(); }}>{session.trashed?"永久删除":"删除"}</MenuButton></div></div>
+          : <><MenuButton onClick={() => { void onUpdateSession(session, { pinned: !session.pinned_at }); closeMenu(); }}><Pin className="size-3.5" />{session.pinned_at ? "取消置顶" : "置顶"}</MenuButton><MenuButton onClick={() => { setRenameDraft(title); setMenuView("rename"); }}><Pencil className="size-3.5" />重命名</MenuButton><MenuButton onClick={() => { void onUpdateSession(session, { archived: !session.archived_at }); closeMenu(); }}><Archive className="size-3.5" />{session.archived_at ? "恢复会话" : "归档"}</MenuButton><MenuButton danger onClick={() => setMenuView("delete")}><Trash2 className="size-3.5" />{session.trashed?"永久删除":"删除"}</MenuButton></>}
     </div>}
   </div>;
 }
 
-export function SessionPanel({ trashCount=0, agent, agents, onAgent, activeSessionCount, area, archivedSessionCount, loading, query, sessions, selectedSessionId, showArchived, onClose, onCreate, onQuery, onRefresh, onSession, onUpdateSession, onDeleteSession, onToggleArchived }: {
+export function SessionPanel({ initialTrash=false, trashCount=0, agent, agents, onAgent, activeSessionCount, area, archivedSessionCount, loading, query, sessions, selectedSessionId, showArchived, onClose, onCreate, onQuery, onRefresh, onSession, onUpdateSession, onDeleteSession, onToggleArchived }: {
   agent: AgentProfile | null;
   agents?: AgentProfile[];
   onAgent?: (id:string)=>void;
   activeSessionCount: number;
   area: PanelArea;
+  initialTrash?: boolean;
   archivedSessionCount: number;
   trashCount?:number;
 
@@ -177,14 +202,15 @@ export function SessionPanel({ trashCount=0, agent, agents, onAgent, activeSessi
   onQuery: (value: string) => void;
   onRefresh: () => void;
   onSession: (session: AgentSession) => void;
-  onUpdateSession: (session: AgentSession, update: Record<string, unknown>) => Promise<void>;
+  onUpdateSession: (session: AgentSession, update: Record<string, unknown>) => Promise<void | boolean>;
   onDeleteSession: (session: AgentSession) => Promise<void>;
   onToggleArchived: () => void;
 }) {
   const drawer = useRef<HTMLDialogElement>(null);
   const [ask,decision]=useDecision();
+  const [failed,setFailed]=useState("");
   const [batch,setBatch]=useState(false), [busy,setBusy]=useState(false);
-  const [trash,setTrash]=useState(false), [ids,setIds]=useState<string[]>([]);
+  const [trash,setTrash]=useState(initialTrash), [ids,setIds]=useState<string[]>([]);
   if(!showArchived&&trash)setTrash(false);
   const rows=sessions.filter(s=>!showArchived||!!s.trashed===trash);
   const chosen=rows.filter(s=>ids.includes(s.session_id));
@@ -193,8 +219,13 @@ export function SessionPanel({ trashCount=0, agent, agents, onAgent, activeSessi
     if(!chosen.length||busy||await ask({title:label+" "+chosen.length+" 个会话？",detail:chosen.map(s=>s.title||"未命名会话").join("、")+"。保留原始聊天记录，不会执行会话中的指令。",confirmLabel:label,danger:action==="trash"})===null)return;
     setBusy(true);
     try{
-      for(const s of chosen) await onUpdateSession(s,action==="unpin"?{pinned:false}:action==="trash"?{archived:true,trashed:true}:{archived:action==="archive"});
-      setIds([]);
+      const problems = [];
+      for (const s of chosen) {
+        const ok = await onUpdateSession(s,action==="unpin"?{pinned:false}:action==="trash"?{archived:true,trashed:true}:{archived:action==="archive"});
+        if (ok === false) problems.push(s);
+      }
+      setIds(problems.map(s=>s.session_id));
+      setFailed(problems.length ? "未完成 " + problems.length + " 项，请刷新核对后再试" : "");
     }finally{setBusy(false);}
   }
   useEffect(() => {
@@ -219,6 +250,7 @@ export function SessionPanel({ trashCount=0, agent, agents, onAgent, activeSessi
         <Button aria-label="关闭会话列表" title="关闭" className="size-8 px-0" onClick={onClose} size="icon" variant="ghost"><X className="size-4" /></Button>
       </div>
     </header>
+    {failed && <p className="px-5 py-2 text-xs text-danger" role="alert">{failed}</p>}
     {onAgent && agents && agents.length > 1 &&
       <div className="cb-agent-pick" role="group" aria-label="选择 Agent">
         {agents.map(a=><button type="button" key={a.agent_id} aria-pressed={agent?.agent_id===a.agent_id}
@@ -241,7 +273,7 @@ export function SessionPanel({ trashCount=0, agent, agents, onAgent, activeSessi
       <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-4">
         <div className={cn("px-2.5 py-2 font-brand text-xs font-normal uppercase tracking-[0.1em]", "text-faint")}><span>{showArchived ? trash?"回收站":"已归档" : "会话"}</span><span className="float-right font-mono">{rows.length}</span></div>
         {rows.map(session=><div key={session.session_id} className="flex items-center gap-1">
-        {batch&&<input aria-label={"选择 "+session.title} type="checkbox" disabled={busy} checked={ids.includes(session.session_id)} onChange={e=>setIds(e.target.checked?[...ids,session.session_id]:ids.filter(x=>x!==session.session_id))}/>}
+        {batch&&<input aria-label={"选择 "+session.title} type="checkbox" disabled={busy || (ids.length>=100 && !ids.includes(session.session_id))} checked={ids.includes(session.session_id)} onChange={e=>setIds(e.target.checked?[...ids,session.session_id]:ids.filter(x=>x!==session.session_id))}/>}
         <div className="min-w-0 flex-1"><SessionRow key={session.session_id} onDeleteSession={onDeleteSession} onSession={onSession} onUpdateSession={onUpdateSession} selected={selectedSessionId === session.session_id} session={session} /></div></div>)}
         {!loading && !rows.length && <div className={cn("px-3 py-8 text-center text-xs", "text-muted")}>{query ? "没有匹配的会话" : showArchived ? trash?"回收站为空":"暂无已归档会话" : "当前 Agent 暂无会话"}</div>}
       </div>
@@ -252,11 +284,15 @@ export function SessionPanel({ trashCount=0, agent, agents, onAgent, activeSessi
     onClick={event=>{if(event.target===event.currentTarget) onClose()}} ref={drawer}>{content}</dialog>;
 }
 
-export function SessionHeader({ agent, session, onNew, runState, menuOpen, menuView, panelOpen, renameDraft, onDelete, onMenu, onMenuView, onRenameDraft, onTogglePanel, onUpdate }: {
+export function SessionHeader({ agent, session, onNew, onDrawer, favorite, onFavorite, runState, waiting, menuOpen, menuView, panelOpen, renameDraft, onDelete, onMenu, onMenuView, onRenameDraft, onTogglePanel, onUpdate }: {
   agent: AgentProfile | null;
   session: AgentSession | null;
   onNew?: () => void;
+  onDrawer?: () => void;
+  favorite?: boolean;
+  onFavorite?: () => void;
   runState: "running" | "paused" | "idle";
+  waiting?: boolean;
   menuOpen: boolean;
   menuView: MenuView;
   panelOpen: boolean;
@@ -269,7 +305,8 @@ export function SessionHeader({ agent, session, onNew, runState, menuOpen, menuV
   onUpdate: (update: Record<string, unknown>) => void;
 }) {
   const menuRef = useDismissOnOutside(menuOpen, onMenu);
-  const title = session?.title || (session ? "未命名会话" : "新会话");
+  const title = session?.title || (session ? "未命名会话" : "新建会话");
+  const activity = waiting ? "等待确认" : runState === "running" ? "运行中" : "已暂停";
   const workspace = session?.cwd?.split(/[\\/]/).filter(Boolean).at(-1) || session?.cwd;
   return <header className="cb-thread-head flex min-w-0 shrink-0 items-center border-b border-line">
     <div className="flex min-w-0 flex-1 items-center gap-3 overflow-hidden">
@@ -301,16 +338,23 @@ export function SessionHeader({ agent, session, onNew, runState, menuOpen, menuV
           </span>
         </button>
       </h2>
+      {onDrawer && <button className="cb-drawer-trigger" type="button" aria-label="打开工作空间" title="打开工作空间" onClick={onDrawer}><PanelLeftOpen/></button>}
+      {runState !== "idle" && <span className="cb-run-badge" aria-label={activity} title={activity} data-phase={waiting ? "paused" : runState} role="status">
+        <Mascot pose={waiting ? "wait" : runState === "paused" ? "hmm" : "work"}/>
+        <i aria-hidden="true" className={cn("cb-run-indicator", waiting ? "bg-warning" : runState === "running" ? "bg-success" : "bg-warning")}/>
+        <span>{activity}</span>
+      </span>}
     </div>
     {onNew && <Button type="button" className="cb-new-session shrink-0" aria-label="新建会话" title="新建会话" onClick={onNew} disabled={agent?.status!=="healthy"} variant="secondary">
       <SquarePen size={15}/><span>新建会话</span>
     </Button>}
     {session && <div className="relative flex shrink-0 items-center gap-2" ref={menuRef}>
-      {runState !== "idle" && <span className={cn("hidden items-center gap-1.5 text-xs sm:flex", "text-muted")}><span className={cn("size-1.5 rounded-full", runState === "running" ? "bg-success" : "bg-warning")} />{runState === "running" ? "运行中" : "已暂停"}</span>}
-      <Button size="sm" variant="ghost" className="hidden md:flex" onClick={onMenu} title="重命名、归档或删除">管理会话</Button>
+      {onFavorite ? <Button size="icon" variant="ghost" aria-label={favorite?"取消收藏":"收藏会话"} title={favorite?"取消收藏":"收藏会话"}
+        aria-pressed={favorite} onClick={onFavorite}>{favorite?<StarFilled/>:<Star/>}</Button> :
+        <Button size="sm" variant="ghost" className="hidden md:flex" onClick={onMenu} title="重命名、归档或删除">管理会话</Button>}
       <Button aria-label="Session 操作" className={cn("size-8 px-0", "text-muted")} onClick={onMenu} size="icon" variant="ghost"><MoreHorizontal className="size-4" /></Button>
-      {menuOpen && <div className={cn("cb-menu absolute right-0 top-11 z-30 w-56 rounded-lg border p-1", "bg-surface", "border-line-strong", "shadow-panel")}>{menuView === "rename" ? <div className="space-y-2 p-2"><label className={cn("text-xs", "text-muted")} htmlFor="session-name">Session 名称</label><input autoFocus className={cn("h-9 w-full rounded-md border bg-transparent px-2.5 text-sm outline-none", "text-ink", "border-line-strong", "focus:border-muted focus-visible:ring-line-strong")} id="session-name" onChange={(event) => onRenameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && renameDraft.trim()) onUpdate({ title: renameDraft.trim() }); if (event.key === "Escape") onMenuView("actions"); }} value={renameDraft} /><div className="flex justify-end gap-1"><MenuButton onClick={() => onMenuView("actions")}>取消</MenuButton><MenuButton disabled={!renameDraft.trim()} onClick={() => onUpdate({ title: renameDraft.trim() })}>保存</MenuButton></div></div> : menuView === "delete" ? <div className="space-y-3 p-2"><p className={cn("text-xs leading-5", "text-muted")}>{session.trashed?"永久删除可能同时清除本机 Agent 记录，无法恢复。":"将移到回收站，可以恢复。"}</p><div className="flex justify-end gap-1"><MenuButton onClick={() => onMenuView("actions")}>取消</MenuButton><MenuButton danger onClick={onDelete}>{session.trashed?"永久删除":"删除"}</MenuButton></div></div> : <>
-        <MenuButton onClick={() => onUpdate({ pinned: !session.pinned_at })}><Pin className="size-3.5" />{session.pinned_at ? "取消 PIN" : "PIN Session"}</MenuButton>
+      {menuOpen && <div className={cn("cb-menu absolute right-0 top-11 z-30 w-56 rounded-lg border p-1", "bg-surface", "border-line-strong", "shadow-panel")}>{menuView === "rename" ? <div className="space-y-2 p-2"><label className={cn("text-xs", "text-muted")} htmlFor="session-name">会话名称</label><input autoFocus className={cn("h-9 w-full rounded-md border bg-transparent px-2.5 text-sm outline-none", "text-ink", "border-line-strong", "focus:border-muted focus-visible:ring-line-strong")} id="session-name" onChange={(event) => onRenameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && renameDraft.trim()) onUpdate({ title: renameDraft.trim() }); if (event.key === "Escape") onMenuView("actions"); }} value={renameDraft} /><div className="flex justify-end gap-1"><MenuButton onClick={() => onMenuView("actions")}>取消</MenuButton><MenuButton disabled={!renameDraft.trim()} onClick={() => onUpdate({ title: renameDraft.trim() })}>保存</MenuButton></div></div> : menuView === "delete" ? <div className="space-y-3 p-2"><strong className="block truncate text-xs">{title}</strong><p className={cn("text-xs leading-5", "text-muted")}>{session.trashed?"永久删除可能同时清除本机 Agent 记录，无法恢复。":"将移到回收站，可以恢复。"}</p><div className="flex justify-end gap-1"><MenuButton onClick={() => onMenuView("actions")}>取消</MenuButton><MenuButton danger onClick={onDelete}>{session.trashed?"永久删除":"删除"}</MenuButton></div></div> : <>
+        <MenuButton onClick={() => onUpdate({ pinned: !session.pinned_at })}><Pin className="size-3.5" />{session.pinned_at ? "取消置顶" : "置顶"}</MenuButton>
         <MenuButton onClick={() => { onRenameDraft(session.title || ""); onMenuView("rename"); }}><Pencil className="size-3.5" />重命名</MenuButton>
         <MenuButton onClick={() => onUpdate({ archived: !session.archived_at })}><Archive className="size-3.5" />{session.archived_at ? "恢复会话" : "归档"}</MenuButton>
         <MenuButton danger onClick={() => onMenuView("delete")}><Trash2 className="size-3.5" />{session.trashed?"永久删除":"删除"}</MenuButton>

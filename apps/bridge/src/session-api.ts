@@ -15,6 +15,7 @@ import { Hono } from "hono";
 import { createHash, randomUUID } from "node:crypto";
 import { isNativeChannelRequest } from "./channel-origin.js";
 import { isLocalManagementRequest } from "./local-management.js";
+import { localWorkbench, workbenchLibrary } from "./workbench-library.js";
 import { ProviderHistoryImporter } from "./session-history-import.js";
 import { registerSessionRuntimeCommandRoutes, registerSessionRuntimeReadRoutes } from "./session-runtime-api.js";
 
@@ -80,6 +81,9 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     await next();
   });
 
+
+  const library = options.trashFile && workbenchLibrary(options, options.trashFile);
+  if (library) library.register(app);
 
   registerSessionRuntimeReadRoutes(app, {
     catalog: options.catalog,
@@ -241,7 +245,14 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     const agentId = c.req.query("agent_id");
     const trashDates=trash?.read(),links=options.relatedTasks?.(),sources=options.catalog.sessionSources();
     const profiles = currentProfiles();
+    let workbench: import("@codebridge/core").WorkbenchSidebar | undefined;
+    if (library && c.req.query("workbench") === "true" && localWorkbench(c.req.raw)) {
+      workbench = { states: options.workItems.workbenchStates() };
+      try { workbench.library = library.read(); }
+      catch { workbench.problem = "工作空间索引读取失败，仍可按原目录浏览会话"; }
+    }
     return c.json({
+      ...(workbench ? { workbench } : {}),
       sessions: options.catalog.listSessions(agentId, {
         includeArchived: c.req.query("include_archived") === "true",
       }).map((session) => ({
@@ -287,20 +298,42 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     if (agent.status !== "healthy") {
       return c.json({ error: "agent_unavailable", status: agent.status }, 409);
     }
+    const sessionBody = body ?? {};
+    const creatingInProject = Object.hasOwn(sessionBody, "workbench_project");
+    if (creatingInProject && (!library || !localWorkbench(c.req.raw))) return c.json({ error: "local_management_only" }, 403);
+    const creationScope = creatingInProject ? "session:create:project" : "session:create";
     const idempotencyKey = c.req.header("idempotency-key");
     if (idempotencyKey) {
-      const cached = options.workItems.getIdempotencyResponse("session:create", idempotencyKey);
+      const cached = options.workItems.getIdempotencyResponse(creationScope, idempotencyKey);
       if (cached !== undefined) return c.json(cached, 201);
     }
-    const sessionBody = body ?? {};
     const configOverrides = Object.hasOwn(sessionBody, "config_overrides")
       ? parseConfigOverrides(sessionBody.config_overrides)
       : {};
     if (!configOverrides) return c.json({ error: "config_overrides must contain only string or boolean values" }, 400);
     const requestedCwd = asNullableString(sessionBody.cwd) ?? options.defaultCwd ?? null;
+    const checkProject = () => {
+      if (!library) return c.json({ error: "local_management_only" }, 403);
+      if (!options.runner) return c.json({ error: "runner_unavailable", message: "无法连接 Runner，请稍后重试" }, 503);
+      try {
+        const project = library.project(asNullableString(sessionBody.workbench_project) ?? "");
+        if (project?.cwd && project.cwd === sessionBody.cwd && project.id === sessionBody.folder_id) return;
+        return c.json({ error: "project_changed", message: "项目路径已变更或不可用，请重新选择目录" }, 409);
+      } catch {
+        return c.json({ error: "library_unavailable", message: "无法读取工作空间索引，未创建会话" }, 503);
+      }
+    };
+    if (creatingInProject) {
+      const problem = checkProject();
+      if (problem) return problem;
+    }
     let cwd = requestedCwd;
     if (requestedCwd && options.runner) {
-      const authorization = await options.runner.authorizeDirectory(requestedCwd);
+      const authorization = await options.runner.authorizeDirectory(requestedCwd).catch(error => {
+        if (!creatingInProject) throw error;
+        return null;
+      });
+      if (!authorization) return c.json({ error: "runner_unavailable", message: "无法连接 Runner，请稍后重试" }, 503);
       if (!authorization.ok) {
         return c.json(
           { error: "workspace_not_authorized", detail: authorization.error ?? "目录无法访问" },
@@ -308,6 +341,18 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
         );
       }
       cwd = authorization.path ?? requestedCwd;
+    }
+    // A project selection binds the exact requested path. Only the Runner may
+    // resolve a symlink, including legacy sessions with a non-canonical cwd.
+    if (creatingInProject) {
+      const problem = checkProject();
+      if (problem) return problem;
+    }
+    // Directory authorization yielded to other requests. From this second
+    // lookup through creation and receipt storage there is no async boundary.
+    if (requestedCwd && options.runner && idempotencyKey) {
+      const cached = options.workItems.getIdempotencyResponse(creationScope, idempotencyKey);
+      if (cached !== undefined) return c.json(cached, 201);
     }
     const session = options.catalog.createSession({
       agentId: agent.agentId,
@@ -320,7 +365,7 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
       title: asNullableString(sessionBody.title),
     });
     const response = toApiSession(session);
-    if (idempotencyKey) options.workItems.putIdempotencyResponse("session:create", idempotencyKey, response);
+    if (idempotencyKey) options.workItems.putIdempotencyResponse(creationScope, idempotencyKey, response);
     return c.json(response, 201);
   });
 
@@ -1404,6 +1449,7 @@ function providerHistoryError(c: Context, error: unknown) {
   }
   if (
     code === "provider_session_not_bound"
+    || code === "provider_history_busy"
     || code === "provider_history_prefix_changed"
     || code === "provider_history_cursor_conflict"
   ) {
@@ -1440,8 +1486,8 @@ async function syncProviderSessions(
           providerSessionId: provider.id,
           cwd: provider.cwd,
           additionalDirectories: provider.additionalDirectories,
-          title: provider.preview || session.title,
-          status: "idle",
+          title: session.title || provider.preview || null,
+          status: session.status,
           updatedAt: provider.updatedAt,
         });
       }

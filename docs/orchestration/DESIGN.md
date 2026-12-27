@@ -1,88 +1,35 @@
 # CodeBridge Workbench
 
-- Version: `1.0.0`
-- Status: `Implementation baseline`
-- Updated: `2026-08-14`
-- Product: Multi-agent conversation workbench
-- Themes: `Paper Jade` / `Carbon Jade`
-- Reference viewport: `1440 × 900`
-- Design controls: `DESIGN_VARIANCE 3` / `MOTION_INTENSITY 4` / `VISUAL_DENSITY 6`
-
-本文档是 CodeBridge Web 工作台的视觉与交互单一事实源。它覆盖 Agent 管理、多个 Session、Flow、对话、工具调用、审批、代码与 Diff、输入器以及双主题。
-
-实现优先级为：
-
-```text
-DESIGN.md → Semantic Tokens → shadcn Base Components → Feature Components → Page Composition
-```
-
-任何实现与本文档冲突时，先修改 Token 或组件规范；禁止在页面层继续添加硬编码尺寸来“看起来差不多”。
+工作台当前源码的视觉与交互基线。参考视口为 1440 × 900，同时覆盖 320 px 窄屏、平板、桌面和超宽屏。安装版能力以[发布记录](../release-status.md)为准。
 
 ## 1. 产品目标
 
-工作台默认打开运行总览。桌面使用横向顶栏。会话列表按需居中打开，在列表顶部切换 Agent。手机底栏固定四个工作入口和「更多」。按 ⌘K 或 Ctrl+K 搜索会话、Agent、任务和配置分组。
+工作台从运行总览开始。先看服务与待办，再进入会话、任务或管理。只有会话常驻项目树，其他页面让出完整内容区。
 
-拓扑按实际连接和 Agent 状态绘制。桥体由多层立体曲面投影构成，指针控制视角，悬停或聚焦点亮线路。流光是方向示意，不代表实时流量。观察到当前会话的新运行时，只强调对应 Agent。支持放大、暂停、页面不可见时停止以及系统减少动态效果。新增和活跃会话统计分别按未归档会话的创建和最近更新时间分桶，不代表请求总量。
+- 工作空间组织项目，项目组织会话。Agent 表示会话由谁执行。移动归属只整理列表，实际运行目录显示在标题下。
+- Agent 健康、队列暂停、任务启用、消息送达和用户审批各自读取对应状态。进度动画不能代替业务回执。
+- 首页展示可采取行动的摘要。详情提供来源、编辑、校验、撤销或重试。未配置能力显示真实限制。
+- 日夜模式共用布局、控件顺序和阅读位置。只在明确的提交动作后执行写入，保留原有渠道鉴权和审批。
 
-用户可以在 Pi、Codex、Cursor、Claude Code、OpenCode 和后续注册的 Agent 之间切换，并为每个 Agent 管理多个独立 Session。
+### 1.1 视觉资产
 
-核心任务顺序：
+桥仔的识别特征是双芽、竖眼和带小拱口的轮廓。顶栏和回复头像使用 32 px 简化标志，大图保留同色压纹和手势。新建、读取、待确认、已核验、异常和空状态按需使用挥手、工作、等待、完成、检查和休息姿态。只在收到对应结果后显示完成状态。
 
-1. 看清当前 Agent、运行状态和 Session 数量。
-2. 快速切换 Agent，并保留每个 Agent 上次打开的 Session。
-3. 在当前 Agent 下新建、搜索和切换多个 Session。
-4. 阅读 Agent 输出、计划、工具调用、代码和 Diff。
-5. 处理需要审批、失败、离线等阻塞状态。
-6. 持续输入下一条指令，不因切换 Agent 或 Session 丢失上下文。
-
-### 1.1 设计原则
-
-#### 精炼，不空洞
-
-简洁来自明确的信息优先级，而不是减少必要信息。Agent、Session、状态、时间和阻塞原因必须一次扫视可见。
-
-#### 精致来自几何秩序
-
-所有精致度由统一网格、固定列、字重、圆角关系、图标光学尺寸和交互反馈建立。禁止依赖大面积渐变、发光、全局玻璃拟态或装饰性背景制造高级感；Composer 与浮动交互层可使用克制、Token 驱动的局部磨砂表面。
-
-#### 双主题同构
-
-白色与黑色主题只替换颜色、阴影和局部对比度，不改变布局、尺寸、组件位置或信息层级。主题切换不能导致元素跳动。
-
-#### Agent 与 Session 是两级对象
-
-Agent 是一级切换对象；Session 是当前 Agent 下的二级对象。界面不能把 Agent 和 Session 混成同一列表，也不能让用户误以为切换 Agent 会删除当前 Session。
-
-#### 状态不只靠颜色
-
-Running、Needs approval、Offline、Failed 必须同时由文字以及圆点或图标表达。任何状态都不能只靠颜色区分。
-
-#### 运行时决定能力
-
-页面不写死业务、模型、命令、Skill、MCP 或 Flow。界面只渲染 Registry、Session API、Flow Catalog 和 Event Stream 返回的能力与状态。
+字标、标志和角色位于 `apps/web/public/brand/`。通用图标来自 `components/bridge-icons.svg`，通过 `icons.tsx` 引用。24 单位画布、圆角实心轮廓、镂空细节，常用尺寸为 16–20 px。文件夹在当前项目显示橙色页签，展开和空目录使用不同造型。保留可辨认的 Agent 和渠道品牌图形。
 
 ## 2. 视觉基调
 
 | Theme | 主色 | 气质 | 使用环境 |
 | --- | --- | --- | --- |
-| `Paper Jade` | 瓷白 + 松绿 `#155941` | 清晰、轻盈、精确 | 明亮环境、日间工作 |
-| `Carbon Jade` | 石墨黑 + 玉绿 `#9BDBBC` | 沉稳、专注、技术感 | 暗光环境、长时间编码 |
+| `Paper Jade` | 雾白 + 墨黑 `#18181C` | 清晰、轻盈、精确 | 明亮环境、日间工作 |
+| `Carbon Jade` | 石墨黑 + 月白 `#F5F5F6` | 沉稳、专注、技术感 | 暗光环境、长时间编码 |
 
-### 2.1 明确禁止
+### 2.1 色彩与层次
 
-- 不使用纯黑 `#000000`。
-- 不使用紫蓝色 AI 渐变。
-- 例外：Agent 品牌标识色（`agnet.agent-*`）仅允许用于 3px 身份条（会话身份标识），不得用于背景、文字或其他组件。
-- 不使用外发光、霓虹阴影或彩色光晕。
-- 不使用大面积渐变文字。
-- 不使用全局玻璃拟态。
-- 局部磨砂仅允许用于 Composer、Popover、Select、命令/上下文浮层和 Command Palette；主导航、Session Panel、Header、对话画布、Timeline 内容和普通卡片保持不透明。
-- 不使用圆角过大的玩具感胶囊容器。
-- 不使用 Emoji 代替图标。
-- 不用字母方块伪造 Agent Logo；已知 Agent 使用对应品牌图形，未知 Agent 使用统一通用图标。
-- 不使用默认 shadcn/ui 外观；基础组件必须应用本规范语义 Token。
-- 不用单独卡片包裹每一条普通信息；优先使用留白与分割线分组。
-- 不在空状态展示虚构 Session、Flow、工具或业务示例。
+- 页面以中性色为主。`--cb-signal` 使用 `#FF4927` 标识活动、启用和主标题句点。该色不承担小字内容，说明文字在浅底用 `#BD351B`，深底用 `#FF856D`。
+- 消息比例图用蓝、绿和粉红区分来源，图例同时给名称和条数。成功、提醒、失败、过期分别有对应文案。
+- 顶栏导航使用平移的反色底片。输入框和新建入口允许局部低透明度光影。目录、正文和表格使用不透明表面。
+- 页面图标继承文字颜色。品牌标识可保留原色，功能图标配有状态或可读的辅助名称。
 
 ## 3. Design Tokens
 
@@ -98,27 +45,27 @@ Running、Needs approval、Offline、Failed 必须同时由文字以及圆点或
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `agnet.canvas` | `#F5F8F7` | 应用画布 |
-| `agnet.sidebar` | `#FBFDFC` | 顶部导航 |
+| `agnet.canvas` | `#F4F4F3` | 应用画布 |
+| `agnet.sidebar` | `#F6F6F6` | 项目树 |
 | `agnet.surface` | `#FFFFFF` | 对话区、浮层和面板 |
-| `agnet.surfaceSoft` | `#EBF1EE` | 次级控件 |
-| `agnet.surfaceTint` | `#F1F5F3` | 代码、Diff 和分组底色 |
+| `agnet.surfaceSoft` | `#F1F1F3` | 次级控件 |
+| `agnet.surfaceTint` | `#F8F8F9` | 代码、Diff 和分组底色 |
 | `agnet.overlay` | `#FFFFFF` | Composer 与浮动交互层；Paper 使用 94% 强度 |
-| `agnet.ink` | `#182721` | 一级文字 |
-| `agnet.inkSoft` | `#2C4038` | 正文 |
-| `agnet.muted` | `#52635D` | 次级文字 |
-| `agnet.faint` | `#5A6C64` | 辅助信息 |
-| `agnet.line` | `#DCE5E0` | 普通边线 |
-| `agnet.lineStrong` | `#C8D5CF` | 强调边线 |
-| `agnet.accent` | `#155941` | 主动作和活动标识 |
+| `agnet.ink` | `#151518` | 一级文字 |
+| `agnet.inkSoft` | `#36363D` | 正文 |
+| `agnet.muted` | `#67676E` | 次级文字 |
+| `agnet.faint` | `#696972` | 辅助信息 |
+| `agnet.line` | `#E9E9EB` | 普通边线 |
+| `agnet.lineStrong` | `#DADADD` | 强调边线 |
+| `agnet.accent` | `#18181C` | 主动作和活动标识 |
 | `agnet.accentInk` | `#FFFFFF` | Accent 底色上的文字 |
-| `agnet.accentSoft` | `#DDEEE6` | 用户消息和轻强调 |
-| `agnet.success` | `#226D54` | 成功 |
-| `agnet.warning` | `#93600F` | 等待和审批 |
-| `agnet.danger` | `#AF452B` | 失败和删除 |
-| `agnet.dangerSoft` | `#FCEBE6` | 错误卡片与 Diff 删除行底色 |
-| `agnet.successSoft` | `#E2EEE7` | Diff 新增行底色 |
-| `agnet.controlAccent` | `#166047` | 高亮不足场景下的控件强调（Slider 等） |
+| `agnet.accentSoft` | `#EAEAEC` | 次级强调 |
+| `agnet.success` | `#18734F` | 成功 |
+| `agnet.warning` | `#82520A` | 等待和审批 |
+| `agnet.danger` | `#AC3122` | 失败和删除 |
+| `agnet.dangerSoft` | `#FFF0EA` | 错误卡片与 Diff 删除行底色 |
+| `agnet.successSoft` | `#E3F5EC` | Diff 新增行底色 |
+| `agnet.controlAccent` | `#24242B` | 高亮不足场景下的控件强调（Slider 等） |
 
 Agent 标识色（Paper / Carbon）：`codex #10A37F / #2FC79E`，`claude #D97757 / #E88A68`，`cursor #525761 / #9AA0AA`，`pi #7A6FF0 / #9A8FF7`，`opencode #E8863C / #F09A55`。仅用于 3px 身份条。
 
@@ -126,27 +73,27 @@ Agent 标识色（Paper / Carbon）：`codex #10A37F / #2FC79E`，`claude #D9775
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `agnet.canvas` | `#101111` | 应用画布 |
-| `agnet.sidebar` | `#141515` | 顶部导航 |
-| `agnet.surface` | `#1A1B1B` | 对话区、浮层和面板 |
-| `agnet.surfaceSoft` | `#242525` | 次级控件 |
-| `agnet.surfaceTint` | `#1F2020` | 代码、Diff 和分组底色 |
+| `agnet.canvas` | `#0E0E0F` | 应用画布 |
+| `agnet.sidebar` | `#141415` | 项目树 |
+| `agnet.surface` | `#19191A` | 对话区、浮层和面板 |
+| `agnet.surfaceSoft` | `#252526` | 次级控件 |
+| `agnet.surfaceTint` | `#1E1E1F` | 代码、Diff 和分组底色 |
 | `agnet.overlay` | `#1D1D1D` | Composer 与浮动交互层；Carbon 使用 84% 强度 |
-| `agnet.ink` | `#F0F5F3` | 一级文字 |
-| `agnet.inkSoft` | `#D5DEDA` | 正文 |
-| `agnet.muted` | `#A5B1AC` | 次级文字 |
-| `agnet.faint` | `#96A49F` | 辅助信息（满足 WCAG AA） |
-| `agnet.line` | `#303131` | 普通边线 |
-| `agnet.lineStrong` | `#3A4240` | 强调边线 |
-| `agnet.accent` | `#9BDBBC` | 主动作和活动标识 |
-| `agnet.accentInk` | `#0C2B21` | Accent 底色上的文字 |
-| `agnet.accentSoft` | `#1E342F` | 用户消息和轻强调 |
-| `agnet.success` | `#62C7AB` | 成功 |
-| `agnet.warning` | `#EBC17F` | 等待和审批 |
-| `agnet.danger` | `#F78B84` | 失败和删除 |
-| `agnet.dangerSoft` | `#41231D` | 错误卡片与 Diff 删除行底色 |
-| `agnet.successSoft` | `#1C342E` | Diff 新增行底色 |
-| `agnet.controlAccent` | `#8DD3B5` | 高亮不足场景下的控件强调（Slider 等） |
+| `agnet.ink` | `#F7F6F4` | 一级文字 |
+| `agnet.inkSoft` | `#DADAE0` | 正文 |
+| `agnet.muted` | `#ACACB4` | 次级文字 |
+| `agnet.faint` | `#9A9BA3` | 辅助信息（满足 WCAG AA） |
+| `agnet.line` | `#303031` | 普通边线 |
+| `agnet.lineStrong` | `#414147` | 强调边线 |
+| `agnet.accent` | `#F5F5F6` | 主动作和活动标识 |
+| `agnet.accentInk` | `#141415` | Accent 底色上的文字 |
+| `agnet.accentSoft` | `#2C2C30` | 次级强调 |
+| `agnet.success` | `#75DFA9` | 成功 |
+| `agnet.warning` | `#F9C17C` | 等待和审批 |
+| `agnet.danger` | `#FF9989` | 失败和删除 |
+| `agnet.dangerSoft` | `#48231E` | 错误卡片与 Diff 删除行底色 |
+| `agnet.successSoft` | `#163C31` | Diff 新增行底色 |
+| `agnet.controlAccent` | `#F2F2F5` | 高亮不足场景下的控件强调（Slider 等） |
 
 Agent 标识色 Carbon 取值见 §3.2 末。
 
@@ -154,23 +101,17 @@ Agent 标识色 Carbon 取值见 §3.2 末。
 
 ### 3.4 几何 Token
 
-| Role | Value |
+| 部位 | 几何与定位 |
 | --- | --- |
-| 主导航 | 桌面高度 `68px`，手机顶栏 `55px` 和底部五项导航 |
-| Session Panel | 居中弹窗，最大宽度 `590px` |
-| Header | 主导航下方为各页面标题和操作 |
-| Conversation max width | `880px` |
-| Agent target | `42px` |
-| Agent brand icon | `18px` |
-| Compact icon target | `36px` |
-| Input radius | `12px` |
-| Panel radius | `8px` |
-| Control radius | `6px` |
-| Body font | `14px` |
-| Conversation font | `14px / 28px` |
-| Metadata font | `11–12px`(控件 12px) |
+| 顶栏 | 桌面高度 84 px。导航、搜索、主题和待办按钮的外框同高 40 px。窄屏采用 36 或 34 px |
+| 常规页面 | 宽度上限 1192 px。标题、筛选器、列表和顶栏左右共线。手机侧距 16 px |
+| 会话画布 | 宽度上限 1480 px，桌面占视口 94%。左栏 285–330 px，折叠轨 68 px |
+| 内容列 | 以主窗剩余空间居中，宽度上限 808 px。标题、分隔线、消息、错误栏、队列与输入框共用 `--thread-width` |
+| 项目管理 | 项目树和正文独立滚动。批量管理弹窗上限 590 px，手机目录抽屉上限 315 px |
+| 阅读 | 界面正文 14 px，对话正文 15 px，时间与路径使用 Commit Mono 和等宽数字 |
+| 圆角 | 大面板 22–26 px，输入框 20 px，小控件 8–14 px。选项切换使用短圆角轨道 |
 
-间距使用 `4px` 基础网格。常用间距为 `4 / 8 / 12 / 16 / 20 / 24 / 32`，禁止为单个页面引入没有语义的近似值。
+常用间距为 4、8、12、16、20、24、32 px。中文长标题允许省略，保留完整可访问名称。
 
 ### 3.5 字体与文字层级
 
@@ -205,30 +146,32 @@ Agent 标识色 Carbon 取值见 §3.2 末。
 
 ## 4. 信息架构
 
-### 4.1 主导航和路径
+### 4.1 顶部导航与页面入口
 
-- 工作区依次提供运行总览、会话、待处理、自动化任务。管理区包含 Agent 与模型、消息渠道、Skills 和配置中心。页面切换时保持入口位置，细线标记当前页面。
-- 手机将管理入口和外观切换放在「更多」面板。窄屏总览在有待办时优先显示待办，主动筛选会话后优先显示筛选结果。
-- 自动化任务分为定时任务、本地计划、推送和告警。仅标注已读取的数量。搜索「告警群」「群告警」进入群管理，搜索「全局告警」进入配置中心。
-- 已连接渠道先显示连接概况，主动选择更新凭据才展开表单。配置中心按组展示摘要，编辑时在字段、分组和核对条上标记未保存的改动。
-- 点击总览的事项直接进入核对详情。仅支持原有的 Agent 权限申请就地处置，运行步骤审批回到原会话并匹配对应运行和审批。找不到时不代选其他卡片。通过「返回待处理」恢复筛选、分页和列表位置。
-- 页面跳转、Agent 切换、任务标签和表单显示均不代表授予权限或执行写入。
+品牌返回总览。主导航依次为总览、会话、任务、待处理、协作、管理。管理菜单包含个人工作助手、Agent 与模型、消息渠道、Skills、配置中心。手机通过「更多」访问次级功能。搜索和主题始终可达。
 
-### 4.2 Session Panel
+| 页面 | 正常路径 | 保护与返回 |
+| --- | --- | --- |
+| 运行总览 | 点阵双手、在线 Agent 和待办摘要。近 24 小时、7 天、30 天的会话分布与渠道消息数。点状态卡展开 3D 拓扑 | 连接异常指向检查入口。缺消息统计时显示已连接渠道。暂停按钮和系统弱动效偏好控制手势、图表和拓扑 |
+| 会话 | 工作空间 → 项目 → 会话。按标题、目录、来源或运行状态筛选，标题可打开全量会话管理 | 运行中或暂停的队列先处理。移动不改变历史和磁盘路径。回收站可恢复，永久删除需再次确认 |
+| 自动化任务 | 定时任务、本地计划、推送、告警分区。定时任务可按下次触发查看、预检、编辑和批量整理 | 普通计划切换先确认。等待核对、已结束和限时跟进走专用详情。暂停仅影响未来触发 |
+| 待处理 | 按类型筛选，进入对应会话或运行，返回时保留筛选和位置 | Agent 权限请求、运行步骤审批和流程审核分开处理。无法确认目标时不代选其他审批 |
+| [个人工作助手](../zh-CN/personal-assistant.md) | 顶部切换现在、待审核、跟进、稍后和已处理。宽屏左侧筛选，右侧核对操作进度、上次回复和下次复查时间。窄屏点击事项进入详情。查询、联系人和操作按需展开 | 单笔操作只在本人私聊确认，工作台只提供预览、停止和结果查证。本人回复、机器人答复分别授权。已接管的群事项保留原跟进人。回复进度后保留后续事项 |
+| 协作管理 | 群组授权、能力目录、临时授权、操作记录。先显示名称与适用环境，再展开有效权限和例外 | 沿用所有者确认、群成员复核和版本检查。未识别的对象保留核对入口 |
+| Agent 与模型 | 列表卡片展示安装、配置和运行状态。按需展开安装与配置。另有供应商、运行环境与阅读偏好 | 只显示运行时可用选项。诊断结果区分未测试和已验证 |
+| 消息渠道 | 先选择飞书、Telegram 或本机 Web。飞书详情含连接、成员、回复规则和协作权限 | Web 跳转到主机信息。飞书第四页签保留旧项目授权与问答模型，新策略统一进入协作管理 |
+| Skills | 技能目录、Agent 分发、软链对账和活动记录。列表显示说明、全局状态和可见范围 | 变更先预览。覆盖冲突、指纹变化与失效需要重新核对 |
+| 配置中心 | 八张场景卡进入设置。支持搜索、还原、分组预览、版本冲突核对和差异确认 | 主机与安全只读。目录与详情都能看到保存结果和重启提示 |
 
-- 顶部显示当前 Agent 名称、健康状态和 Session 数量。
-- 当前 Agent 由会话列表上方的切换器选择，支持键盘操作。
-- 支持搜索、按 PIN 和最近活动排序、归档入口。
-- Session 行只显示标题；PIN、运行状态和时间属于必要元数据，不重复显示 Agent 名称。
-- 重命名、PIN、归档、删除属于 Session 操作，不占用常驻卡片区域。
+### 4.2 工作空间与会话
 
-### 4.3 Conversation Workspace
+空间名打开纵向切换和管理。目录可单独或全部折叠，折叠后保留活跃提示。新建按钮打开空白编辑区，首次发送才创建会话。项目旁的加号支持先选 Agent 和标题，再选择「仅创建」或「创建并进入」。目录选择器只回填表单，Runner 在登记和创建时重新核验路径。
 
-- 点击会话标题与下拉箭头打开会话切换器。标题下显示 Agent 和工作目录简称，悬停查看完整路径。工具栏的左右操作与 880px 消息列对齐，底部分隔线保持全宽。
-- 模型、权限、目录和 Flow 是可选上下文，不是创建会话的必填表单。
-- 主区以对话为骨架，Plan、Tool、Diff、Approval、Artifact 是时间线中的结构化块。
-- 有历史时输入器固定在视口底部；无 Session 或空 Session 时输入器位于视觉中心。
-- 不展示原始事件瀑布。未知事件保留在 Event Store，但默认 UI 只渲染可理解的投影。
+切换保留当前页面内的草稿、附件和阅读位置。只在浏览器持久保存非敏感的界面偏好。结果不明时显示待核实提示，原样重试沿用请求编号。修改正文、附件、模型、权限或推理参数后按新请求处理。
+
+### 4.3 对话窗口
+
+标题和 Agent 头像靠内容列左沿，收藏与更多靠右，用户气泡和输入框的右沿一致。主标题下显示实际 Agent 和目录简称。长路径可通过提示查看。活动状态用波形、动作、耗时和已知的工具调用次数表达，展开查看步骤。历史记录不播放实时动画。
 
 ## 5. 组件规范
 
@@ -248,7 +191,7 @@ Agent 标识色 Carbon 取值见 §3.2 末。
 
 ### 5.3 ConversationMessage
 
-- 用户消息靠右并使用 `accentSoft`，最大宽度 `72%`。
+- 用户消息靠右并使用 `accent` 和 `accentInk`，最大宽度 `72%`。
 - Agent 消息靠左，不加普通聊天气泡；Markdown 正文使用舒展行高。
 - 思考/进度与最终回答由事件 phase 区分，但不显示模型内部推理原文。
 - Markdown 支持标题、列表、表格、链接、引用、行内代码和代码块。
@@ -270,8 +213,8 @@ Agent 标识色 Carbon 取值见 §3.2 末。
 ### 5.6 Composer
 
 - Composer 是一个圆角输入表面，垂直顺序固定为：可选附件区、Rich Markdown 编辑区、最小操作行。Paper Jade 与 Carbon Jade 的几何、间距、字体和控件位置完全一致。
-- 操作行左侧只放 `+` 与权限；右侧放模型/Reasoning/Speed 分组、活动 Run 的 Stop 与 Send。不存在 Markdown toolbar、Preview tab、模式标签、语音按钮或常驻 Enter 提示。
-- `+` 菜单承载文件、Workspace 上下文、添加 Workspace 与 Flow；`/` 和 `@` 继续作为编辑器内的直接键盘触发。
+- 操作行左侧是附件、可用目录、权限与模型，右侧是字数、浏览器支持的语音输入、停止与发送。语音需先确认浏览器可能使用外部识别服务，只回填草稿。
+- 回形针菜单提供添加文件、插入目录上下文和添加工作目录。输入 `/` 或 `@` 可直接筛选候选。
 - 图片与其他文件都显示在编辑器上方：图片为可移除缩略图，其他文件为可移除文件卡。
 - 模型与权限选项来自当前 Agent 的 Session Config Options；禁止在 Web 枚举 Codex、Claude Code、Cursor 或其他厂商的固定值。
 - `model` 使用 Select，`thought_level` 使用离散 Slider，`mode` 使用 Select；`model_config` 中具备 fast/speed 语义的选项使用 Speed Select。控件形态由配置类别与语义决定，具体值与说明始终由 Agent Adapter 提供。
@@ -301,6 +244,23 @@ Agent 标识色 Carbon 取值见 §3.2 末。
 - `prefers-reduced-motion: reduce` 关闭 reveal、caret、Composer sweep；Composer breathe 与附件 chip pop 仅通过 `motion-safe` 启用。
 - 动效不改变布局测量、滚动锚点、事件处理或完成 Segment 的 memoization。
 
+### 5.8 桥仔
+
+使用一个轮廓，分别驱动眼睛、手臂、小芽和阴影。欢迎区宽 112 px，窄屏缩小。标题栏的状态标记宽 25 px，保留状态色和文字。动作只响应已发生的界面事件。
+
+| 界面状态 | 动作 | 解除条件 |
+| --- | --- | --- |
+| 空白会话 | hello 挥手，品牌悬停时眨眼 | 开始输入或选择项目 |
+| 有草稿 | focus 低头读字 | 清空草稿或提交 |
+| 有附件 | file 接住纸页 | 移除附件或提交 |
+| 加载、核验、执行 | work 交替敲击，左右括号错开移动 | 回应、停止或进入等待 |
+| 选择目录、待确认 | wait 托手，看向依次跳动的三个点 | 操作已确认、取消或过期 |
+| 请求失败、队列暂停 | hmm 歪头，提示核实原因 | 恢复或关闭 |
+| 明确成功的反馈 | joy 跃起一次，阴影随离地缩小 | 提示消失 |
+| 待办为空 | sleep 闭眼呼吸 | 列表有新事项 |
+
+会话标题只跟随当前执行轮次。历史审批、已过期请求与普通通知不会触发等待或庆祝。动画隐藏于辅助技术，状态文本独立可读。系统减少动态效果时保留静态姿态。
+
 ## 6. 状态与空态
 
 每个数据组件至少处理：
@@ -325,20 +285,17 @@ Agent 标识色 Carbon 取值见 §3.2 末。
 
 ## 8. 响应式与可访问性
 
-- 导航在桌面端保持横向排列，宽度不足时先缩短标签，手机端收为底部四个工作入口和「更多」。
-- 会话和技能详情以居中弹窗展示。手机端待办详情从底部进入，桌面端在视口中央展示。
-- 交互目标最小 `36px`，手机工作入口高度为 `50px`。
-- 所有按钮具备可读 `aria-label`，纯装饰 SVG 使用 `aria-hidden`。
-- 键盘可完成 Agent/Session 切换、新建、发送、审批和关闭菜单。
-- 焦点状态必须可见；颜色对比满足 WCAG AA。
-- 动效优先使用 `opacity` 和 `transform`，并尊重 `prefers-reduced-motion`。例外仅限待审批边框的 `stroke-dashoffset`、流式 caret 的 opacity blink，以及 Composer 活动边线；它们都必须有 reduced-motion 关闭路径。
+- 1041 px 以上展示完整工作空间，761–1040 px 默认显示图标轨，760 px 及以下使用原生模态抽屉。点遮罩、按 Esc 或选中会话后可收起。
+- 手机优先保留输入、发送和停止操作。空间不足时先隐藏计数等补充信息，保留文件和目录入口。
+- 搜索面板支持上下键、Enter、Esc，中文组字不触发发送或快捷键。图标按钮带可读名称，焦点可见。
+- 浅深两套主题分别检查正文、反色消息、图表和表单。动效遵循系统偏好。切后台或滚出视野后停绘点阵。
 
 ## 9. 工程约束
 
 - 技术栈固定为 React + Vite + TypeScript + Tailwind CSS + shadcn/ui。
 - Hono 只提供 API、SSE 和可选静态资源托管。
 - 不引入第二套全局状态机；服务端 Session、Run 和 Event 是事实来源。
-- 不新增页面级业务 CSS；Tailwind Utility 和 shadcn 组件源码负责布局与组件外观。仅允许在 `index.css` 中维护语义 Token、共享动效/accessibility 规则和 `.markdown-composer` 等第三方控件作用域。
+- 语义变量放在 `index.css`，共享几何与交互放在工作台样式中，页面专属布局用局部选择器限定。所有浮层继承当前主题。
 - 功能组件不得访问虚构数据；Demo 数据只允许存在于显式 Preview 入口。
 - 页面不枚举厂商模型、Skill、MCP 或命令；全部由 Agent Adapter 和 Registry 动态报告。
 - 视觉调整先更新本文档和语义 Token，再更新基础组件，最后组合页面。
@@ -347,7 +304,7 @@ Agent 标识色 Carbon 取值见 §3.2 末。
 
 ### 导航
 
-- Agent 与 Session 层级清晰，Flow 与 Agent 平级。
+- Agent 与 Session 层级清晰，工作空间与执行身份分开。
 - Agent 品牌图标尺寸一致，选中态与健康状态均可辨识。
 - 每个 Agent 保留最近打开的 Session。
 
@@ -370,7 +327,3 @@ Agent 标识色 Carbon 取值见 §3.2 末。
 - 磨砂表面只出现在 Composer 与获准浮层，其他结构表面保持不透明。
 - `1440 × 900` 无溢出，主要动作不落出视口。
 - `pnpm lint`、Web 测试和生产构建通过。
-
-### 整体工作台补充约束
-
-导航交互目标统一44px；页面标题使用20px的既有品牌字体层级，章节标题为14px半粗体。设置项优先分组行，状态只显示一次。手机会话列表使用原生 dialog 弹窗，提供关闭与Esc、遮罩退出；选中会话后回到对话，桌面按需居中打开会话选择器。浅色主题的成功/警告/错误文字使用更深的语义颜色，普通文字达到4.5:1；warningSoft补齐为Paper #F7EDD9、Carbon #382C1D。焦点、文本选择、光标及原生复选框均使用已有语义色。

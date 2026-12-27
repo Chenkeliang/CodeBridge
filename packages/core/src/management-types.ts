@@ -55,3 +55,36 @@ export interface ManagedRule {
   root: string; entry: string; name: string; description: string; files: string[];
   relative: string; content: string; revision: string; issues?: string[];
 }
+
+/** Workbench-only organization. These labels never change the Runner's allowed roots. */
+export interface WorkbenchSpace {
+  id: string;
+  name: string;
+  trashed?: boolean;
+}
+export interface WorkbenchProject extends WorkbenchSpace {
+  spaceId: string;
+  cwd: string | null;
+}
+export interface WorkbenchLibrary {
+  revision: number;
+  spaces: WorkbenchSpace[];
+  projects: WorkbenchProject[];
+  assignment: Record<string, string>;
+  favorites: string[];
+}
+export type WorkbenchEdit =
+  | { action: "addSpace"; name: string }
+  | { action: "addProject"; spaceId: string; name: string; cwd: string }
+  | { action: "renameSpace" | "renameProject"; id: string; name: string }
+  | { action: "trashSpace" | "restoreSpace" | "trashProject" | "restoreProject"; id: string }
+  | { action: "moveProject"; id: string; spaceId: string }
+  | { action: "moveSession"; id: string; projectId: string }
+  | { action: "favorite"; id: string; value: boolean };
+
+export interface WorkbenchSidebar {
+  library?: WorkbenchLibrary;
+  problem?: string;
+  states: Record<string, "running" | "paused" | "queued">;
+}
+export type WorkbenchActivity = Record<"web" | "feishu" | "telegram" | "other", number>;

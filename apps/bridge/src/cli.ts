@@ -5,6 +5,9 @@ import { followupAlertStatus, followupSource } from "./task-followup.js";
 import { AgentTaskService } from "./agent-tasks.js";
 import { withRetrievedContext } from "./context-retrieval.js";
 import { PrivateQuestions } from "./private-questions.js";
+import { isRetiredReview, PersonalAssistant } from "./personal-assistant.js";
+import { PersonalChecks } from "./personal-checks.js";
+import { assignedCase } from "./personal-followup.js";
 import { TaskAttentionService } from "./task-attention.js";
 import { runTaskCommand, TASK_COMMAND_HELP } from "@codebridge/core/task-cli";
 import { ChannelConnections, type ManagedChannelAdapter } from "./channel-connections.js";
@@ -136,14 +139,25 @@ program
     let connections: ChannelConnections | undefined;
     let tasks: AgentTaskService;
     const isHostOwner = (id: string) => feishuRole(store.get(), id, actor => deployment.isOwner(actor)) === "owner";
+    let personal:PersonalAssistant|undefined;
     const createFeishu = (current: typeof config) => new FeishuBridge({
       config: current, dataDir,
       isHostOwner,
+      personalEdit: async m=>{
+        const live=store.get();
+        return personal && current.feishu.appId===live.feishu.appId
+          ? personal.editFromQuote(m)
+          : isRetiredReview(dataDir,current.personalAssistant?.binding??live.personalAssistant?.binding,m);
+      },
       temporaryAgent: m => groups.temporaryAgent(m),
       groupCommand: m => groups.groupCommand(m),
       routeOwner: (m,topic)=>groups.routeOwner(m,topic),
       proposalButtons: (m,reply)=>groups.buttons(m,reply),
       handleCard: event=>{
+        if ((event.value as {kind?:string} | null)?.kind==="personal_review") {
+          if(!personal || current.feishu.appId!==store.get().feishu.appId) return Promise.resolve(undefined);
+          return personal.handleCard(event).then(()=>undefined);
+        }
         if (questions.handle(event)) return Promise.resolve(undefined);
         directory.catalog.audit("card.action.trigger","",{appId:current.feishu.appId});
         return groups.handleCardAction(event);
@@ -719,7 +733,40 @@ program
       missedMentionIssues: () => bridge?.missedMentionIssues ?? [],
       pendingPermissions: () => runnerClient.listPendingPermissions() });
 
+    const personalChannel=()=>bridge?.isConnected && !deployment.isMaintenance() && !connections?.isApplying("feishu") ? bridge : undefined;
+    personal = surfaces.web ? new PersonalAssistant({
+      store, dataDir, isOwner: isHostOwner, catalog: sessionCatalog, workItems: workItemStore,
+      channel:personalChannel,
+      checks:new PersonalChecks({directory,policy:policyEngine,config:()=>store.get(),channel:personalChannel,isOwner:isHostOwner}),
+      assignment:(source,owner,cache)=>{
+        const t=source.target;
+        if(t.kind!=="im" || !t.group)return;
+        const alerts=store.get().feishu.alertMonitor;
+        const managed=alerts && alerts.enabled!==false && alerts.groups.some(g=>g.chatId===t.chat && g.enabled!==false);
+        const incidents=cache?.get(t.chat)??(managed?alertMonitor?.listIncidents(t.chat):[]);
+        if(!incidents)return "other";
+        cache?.set(t.chat,incidents);
+        return assignedCase(source,owner,incidents,(chat,id)=>tasks.hasActiveFollowup(chat,id));
+      },
+      maintenance: () => deployment.isMaintenance() || Boolean(connections?.isApplying("feishu")),
+      infer: async (model, prompt) => {
+        let text = "", done = false;
+        for await (const event of runnerClient.run({
+          runId: "personal_" + crypto.randomUUID(),
+          sessionKey: { chatId: "personal-assistant", backendId: "personal-assistant", cwd: "" },
+          model, prompt,
+        }, {signal: AbortSignal.timeout(95_000)})) {
+          if (event.type === "error") throw new Error("personal_model_error");
+          if (event.type === "text_delta" && event.phase === "final_answer") text+=event.text;
+          if (event.type === "done") done=event.exitCode===0;
+          if (text.length>12_000) throw new Error("personal_answer_too_large");
+        }
+        if (!done) throw new Error("personal_answer_incomplete");
+        return text;
+      },
+    }) : undefined;
     const shutdown = async () => {
+      personal?.close();
       questions.cancelAll();
       await tasks.stop();
       await alertMonitor?.stop();
@@ -827,7 +874,7 @@ skillApp,
 );
     questions.mount(apiApp);
     apiApp.route("/", createManagementApp({
-      groups, isHostOwner,
+      groups, isHostOwner, personal,
       store, dataDir, token: config.runner.token,
       local: new LocalTaskManager({ dataDir }), runbooks: new ManagedRunbooks(dataDir),
       connections, tasks, attention,
@@ -843,7 +890,7 @@ skillApp,
       fetch: apiApp.fetch,
       hostname: "127.0.0.1",
       port: apiPort,
-    }, () => tasks.start());
+    }, () => { tasks.start(); personal?.schedule(); });
     console.log(`Core API 监听 http://127.0.0.1:${apiPort}`);
     console.log(`Web: ${surfaces.web ? `enabled at http://127.0.0.1:${apiPort}/workbench/` : "disabled"}`);
     console.log(`Feishu: ${surfaces.feishu ? "enabled" : "disabled"}`);

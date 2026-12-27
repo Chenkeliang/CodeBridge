@@ -416,6 +416,23 @@ describe("Pi session runner", () => {
     expect(payload.text).not.toContain(imgPath);
   });
 
+  it("binds a new Pi session during the first stream so stopping it does not orphan native history", async () => {
+    const session=new FakePiSession();
+    const prompt=session.prompt.bind(session);
+    let finish!:()=>void;
+    const pending=new Promise<void>(resolve=>{finish=resolve;});
+    session.prompt=async text=>{await prompt(text);await pending;};
+    let stopped=false;
+    const stream=runPiSession(context(),{createSession:async()=>session,isAborted:()=>stopped});
+    try {
+      expect((await stream.next()).value).toMatchObject({type:"text_delta"});
+      expect((await stream.next()).value).toEqual({type:"session",sessionId:session.sessionId});
+      stopped=true;
+      expect((await stream.next()).done).toBe(true);
+      expect(session.aborted).toBe(true);
+    } finally { finish();await stream.return(undefined); }
+  });
+
   it("does not bind a provider Session when the first prompt fails", async () => {
     const session = new FakePiSession();
     session.prompt = async () => {

@@ -140,7 +140,13 @@ See [examples/config.full.yaml](https://github.com/Chenkeliang/CodeBridge/blob/m
 
 ### Web Workbench
 
-The redesigned Workbench opens on the overview. Select **会话** in the top navigation and open **会话列表** to switch Agents or sessions, or press **⌘K / Ctrl+K** to find a session or jump to a setting. Open a pending item to review its details. Runtime approvals stay in their original sessions. Find schedules, local tasks, publishers and alerts under **自动化任务**. On mobile, open **更多** for management pages. The [configuration center](docs/zh-CN/system-settings.md) groups common settings, previews edits and flags changes requiring a restart. Host identity, launch commands and listeners remain host-managed.
+The source Workbench opens on a live overview. Select **会话** to organize sessions in workspaces and project folders. The title opens session history and bulk actions. Moving a session changes its display group only. Existing sessions keep their working directory. New project sessions use a directory verified by Runner. Drafts and attachments stay in the current tab. Browser dictation is optional and requires confirmation.
+
+**New session** starts a draft in the selected project. To choose settings before the first message, use the project’s **+** and open the empty session. When importing Pi history, the Workbench checks both the request and saved output. If a local run was interrupted or only partly saved, the native turn remains available for import.
+
+Use **⌘K / Ctrl+K** for direct navigation. **自动化任务** groups schedules, local tasks, publishers and alerts. **协作** shows group access and the capability catalog. **管理** opens Agents, channels, Skills and the [configuration center](docs/zh-CN/system-settings.md). On mobile, use **更多**. Runtime approvals stay in their original sessions. See the [Workbench design](docs/orchestration/DESIGN.md) for the layout and interaction rules.
+
+In the source checkout, **待处理 → 个人工作助手** opens the opt-in [personal Feishu assistant](docs/zh-CN/personal-assistant.md). It tracks requests, commitments and assigned tasks, and defers to active investigations in the same conversation. Select a separate Pi model and reviewed read-only checks per contact. Optionally pair a query with an owner-only operation. A private card authorizes one frozen operation. Each reply as you needs separate approval of the exact text and destination. Unfinished work can be checked again without repeating the operation. An independent grant can allow the app to answer verified questions in one internal group.
 
 Web is disabled by default. Use `codebridge start --web` for npm, or `node apps/bridge/dist/cli.js start --web` from source, to enable it for this launch. To persist the choice, set `web.enabled: true` in the configuration. Open `http://127.0.0.1:19790/workbench/`, or the port configured by `bridge.apiPort`.
 

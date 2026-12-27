@@ -6,6 +6,8 @@ import type { TaskAttentionService } from "./task-attention.js";
 import type { AlertIncidentView, AppConfig } from "@codebridge/core";
 import { ChannelConnections, type ManagedChannelId } from "./channel-connections.js";
 import { isLocalManagementRequest } from "./local-management.js";
+import { registerPersonalAssistant } from "./personal-api.js";
+import type { PersonalAssistant } from "./personal-assistant.js";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -35,6 +37,7 @@ export interface AlertSettings {
   name?: string; enabled: boolean; groupEnabled?: boolean; pollIntervalMs: number;
 }
 export interface ManagementOptions {
+  personal?: PersonalAssistant;
   runtime?: Parameters<typeof diagnoseTaskRuntime>[1];
   groups?: Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"summary"|"restrict"|"management"|"grantVersions"> & Partial<Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"requestAccessChange"|"manageCapability"|"revokeTemporaryAccess">>;
   isHostOwner?: (id: string) => boolean;
@@ -128,6 +131,7 @@ export function createManagementApp(options: ManagementOptions): Hono {
   });
   app.onError((error, c) => c.json({ error: "management_action_failed", message: error.message }, error instanceof HTTPException ? error.status : "status" in error && error.status === 409 ? 409 : 400));
   app.get("/v1/management", (c) => c.json(snapshot()));
+  if (options.personal) registerPersonalAssistant(app, options.personal);
   registerSystemSettings(app, options.store, revision, checkRevision, options.isHostOwner);
   app.post("/v1/management/runtime-check", async c => {
     c.header("Cache-Control", "no-store");

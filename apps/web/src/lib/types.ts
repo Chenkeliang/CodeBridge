@@ -58,6 +58,7 @@ export interface AgentListResponse {
 }
 
 export interface AgentSession {
+  folder_id?: string | null;
   session_id: string;
   agent_id: string;
   provider_session_id: string | null;
@@ -89,6 +90,7 @@ export interface ConfigOptionValue {
 export interface ConfigOption {
   id: string;
   name: string;
+  fixed?: boolean;
   type: string;
   category?: string;
   currentValue?: string;

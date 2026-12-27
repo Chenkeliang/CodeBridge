@@ -1,7 +1,8 @@
 import "./resource-pages.css";
 import "./task-attention-page.css";
+import { Mascot } from "./pixel-mark";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { ArrowUpRight, Check, ChevronRight, Inbox, RefreshCw, X, ShieldCheck, MessageCircleQuestion, CirclePause, TriangleAlert, Send } from "lucide-react";
+import { ArrowUpRight, Check, ChevronRight, Inbox, RefreshCw, X, ShieldCheck, MessageCircleQuestion, CirclePause, TriangleAlert, Send } from "@/components/icons";
 import type { TaskAttentionItem } from "@codebridge/core";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -15,6 +16,9 @@ export interface AttentionListPosition {
   scrollTop: number;
 }
 interface AttentionProps {
+  onPersonal?: () => void;
+  personalDue?: number;
+  onPending?: (total: number | null) => void;
   initialItem?: TaskAttentionItem;
   initialPosition?: AttentionListPosition;
   onLeave?: (position: AttentionListPosition) => void;
@@ -29,7 +33,7 @@ function matches(item: TaskAttentionItem, original: TaskAttentionItem) {
     && (item.kind !== "agent_permission" || (item.summary === original.summary && item.expiresAt === original.expiresAt));
 }
 
-export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpenSession, onOpenTask }: AttentionProps) {
+export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpenSession, onOpenTask, onPending, onPersonal, personalDue }: AttentionProps) {
   const [kind, setKind] = useState<AttentionListPosition["kind"]>(initialPosition?.kind ?? "");
   const [offset, setOffset] = useState(initialPosition?.offset ?? 0);
   const [selected, select] = useState(initialPosition ? undefined : initialItem);
@@ -47,6 +51,10 @@ export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpe
   const resource = useTaskResource(loader);
   // Ignore the previous filter's rows while a new page is loading.
   const page = resource.data?.kind === kind && resource.data.offset === offset ? resource.data : null;
+  useLayoutEffect(() => {
+    // The global badge must not shrink to the size of a filtered list.
+    if (page && !page.kind) onPending?.(page.total);
+  }, [page, onPending]);
   const current = selected && page?.items.find(item => matches(item, selected));
   const item = current ?? selected;
   const target = selected ?? (initialPosition && initialItem);
@@ -138,10 +146,16 @@ export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpe
   const DetailIcon = success ? Check : problem ? TriangleAlert : item ? icons[item.kind] : Inbox;
   return <section ref={list} aria-label="待处理总览" className="resource-page flex min-h-0 flex-1 flex-col overflow-y-auto">
     <header className="resource-heading">
-      <h1 className="font-brand text-xl font-normal tracking-tight text-ink">待处理{page && <span className="attention-count">{page.total}</span>}</h1>
-      <Button ref={refresh} aria-label="刷新待处理" onClick={() => void resource.reload()} size="sm" variant="outline">
-        <RefreshCw size={15} />刷新
-      </Button>
+      <div><h1 className="font-brand text-xl font-normal tracking-tight text-ink">待处理</h1>
+        <p>需要你确认的操作和未完成的结果。{page && <span className="attention-count">{page.total} 项</span>}</p>
+      </div>
+      <div className="resource-actions">
+        {onPersonal && <Button size="sm" variant="secondary" onClick={onPersonal}><MessageCircleQuestion size={15}/>个人工作助手
+          {!!personalDue && <span className="attention-count">{personalDue}</span>}</Button>}
+        <Button ref={refresh} aria-label="刷新待处理" onClick={() => void resource.reload()} size="sm" variant="outline">
+          <RefreshCw size={15} />刷新
+        </Button>
+      </div>
     </header>
     <div className="resource-content grid gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -155,7 +169,7 @@ export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpe
       {page?.issues.map(message => <TaskError key={message} message={message} />)}
       {!page ? !resource.error && <p className="py-10 text-sm text-muted" role="status">正在读取待处理事项…</p>
         : !page.items.length ? <div className="resource-panel resource-empty" role="status">
-          <Inbox /><h2 className="text-base font-medium">{page.issues.length || resource.error ? "部分待办暂时无法核实" : offset ? "这一页已没有待办" : kind ? "当前没有这类待办" : "暂无待处理事项"}</h2>
+          <Mascot pose={page.issues.length || resource.error ? "hmm" : "sleep"}/><h2 className="text-base font-medium">{page.issues.length || resource.error ? "部分待办暂时无法核实" : offset ? "这一页已没有待办" : kind ? "当前没有这类待办" : "暂无待处理事项"}</h2>
           {kind && <Button size="sm" onClick={() => { setKind(""); setOffset(0); }}>查看全部类型</Button>}
         </div> : <div className="resource-list divide-y divide-line" aria-busy={resource.loading}>
           {page.items.map(entry => {
@@ -164,8 +178,8 @@ export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpe
             return <button key={entry.id} type="button" className="attention-row" data-kind={entry.kind}
               ref={marked ? trigger : undefined} aria-haspopup="dialog" aria-expanded={!!selected && marked}
               data-returned={marked && !selected || undefined} onClick={() => { select(entry); void resource.reload(); }}>
-              <span className="attention-label"><Icon size={16} />{labels[entry.kind]}</span>
-              <span className="attention-copy"><strong>{entry.title}</strong><span>{entry.summary}</span></span>
+              <span className="attention-label" aria-hidden="true"><Icon size={17} /></span>
+              <span className="attention-copy"><strong>{entry.title}</strong><span>{labels[entry.kind]}{entry.summary && " · " + entry.summary}</span></span>
               <span className="attention-meta">{entry.agentId && <span>{entry.agentId}</span>}<time dateTime={entry.updatedAt}>{taskDate(entry.updatedAt)}</time></span>
               <ChevronRight size={16} className="text-muted" />
             </button>;
@@ -181,7 +195,10 @@ export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpe
       onCancel={event => { event.preventDefault(); close(); }} onClick={event => { if (event.target === event.currentTarget) close(); }}>
       <div className="attention-details" data-kind={item.kind} data-state={success ? "done" : problem ? "error" : busy ? "busy" : "idle"}>
         <header className="flex items-center">
-          <span className="attention-stamp" aria-hidden="true"><DetailIcon size={22} key={success ? "done" : problem ? "error" : item.kind} /></span>
+          <span className="attention-stamp" aria-hidden="true">
+            {success ? <Mascot pose="joy"/> : problem ? <Mascot pose="hmm"/> :
+              permission || item.kind==="runtime_approval" ? <Mascot pose="wait"/> : <DetailIcon size={22}/>}
+          </span>
           <span className="attention-label">{labels[item.kind]}</span>
           <Button aria-label="关闭待办详情" disabled={!!busy} size="icon" variant="ghost" onClick={close}><X size={18} /></Button>
         </header>

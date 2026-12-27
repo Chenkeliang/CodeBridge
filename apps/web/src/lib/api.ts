@@ -1,6 +1,6 @@
 import type { AgentTaskDraft, AgentTaskDefinition, AgentTaskAttempt, AgentTaskAttemptDetail, AgentTaskOptions, TaskCoverage, TaskPreflight, TaskAttentionItem, AlertIncidentView } from "@codebridge/core";
 import type { ManagementSnapshot, ManagedRule, ManagedChat, ManagedAlertSourcePage, ManagedChannel, ChannelVerification } from "@codebridge/core";
-import type { SessionCompactionResult, SessionObservationKind } from "@codebridge/core";
+import type { SessionCompactionResult, SessionObservationKind, WorkbenchActivity, WorkbenchEdit, WorkbenchLibrary, WorkbenchSidebar } from "@codebridge/core";
 import type { NativeSessionCommand } from "@codebridge/core/native-session-command";
 import { parseSessionEventWire } from "@codebridge/core/session-event-wire";
 import { parseSseFrames } from "./sse";
@@ -294,12 +294,15 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ agent_id: agentId }),
     }),
-  sessions: async (importProvider = false, includeArchived = false) => {
+  sessions: async (importProvider = false, includeArchived = false, onSidebar?: (data?: WorkbenchSidebar) => void) => {
     const params = new URLSearchParams();
     if (importProvider) params.set("import", "true");
     if (includeArchived) params.set("include_archived", "true");
+    if (onSidebar) params.set("workbench", "true");
     const query = params.toString();
-    return (await request<{ sessions: AgentSession[] }>(`/v1/sessions${query ? `?${query}` : ""}`)).sessions;
+    const response = await request<{ sessions: AgentSession[]; workbench?: WorkbenchSidebar }>(`/v1/sessions${query ? `?${query}` : ""}`);
+    onSidebar?.(response.workbench);
+    return response.sessions;
   },
   importSessions,
   session: (id: string) => request<AgentSession>(`/v1/sessions/${encodeURIComponent(id)}`),
@@ -318,8 +321,20 @@ export const api = {
         body: JSON.stringify({ confirm: true }),
       },
     ),
-  createSession: (agentId: string) =>
-    request<AgentSession>("/v1/sessions", { method: "POST", body: JSON.stringify({ agent_id: agentId }) }),
+  pickProject: () => request<{path:string} | {cancelled:true}>("/v1/workbench/directories/pick", { method: "POST" }),
+  changeLibrary: (revision: number, edit: WorkbenchEdit) =>
+    request<{ library: WorkbenchLibrary; id: string }>("/v1/workbench/library", {
+      method: "PATCH", body: JSON.stringify(edit), headers: { "If-Match": String(revision) },
+    }),
+  workbenchActivity: (days: number) => request<WorkbenchActivity>(`/v1/workbench/activity?days=${days}`),
+  createSession: (agentId: string, options?: { project?: { id: string; cwd: string }; title?: string; key?: string }) =>
+    request<AgentSession>("/v1/sessions", {
+      method: "POST", headers: options?.key ? { "Idempotency-Key": options.key } : undefined,
+      body: JSON.stringify({
+        agent_id: agentId, title: options?.title, cwd: options?.project?.cwd,
+        folder_id: options?.project?.id, workbench_project: options?.project?.id,
+      }),
+    }),
   updateSession: (id: string, update: Record<string, unknown>) =>
     request<AgentSession>(`/v1/sessions/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(update) }),
   deleteSession: (id: string, version: string) => request<void>(`/v1/sessions/${encodeURIComponent(id)}`, { method: "DELETE", headers:{"If-Match":version} }),

@@ -1,9 +1,9 @@
 import { useEffect, useId, useRef, useState } from "react";
 import {
-  ArrowRight, Bot, CalendarClock, Check, ChevronDown, CircleAlert, CircleCheck, Clock3, Cpu, FileDiff,
+  ArrowRight, ArrowLeft, ArrowUpRight, Bot, CalendarClock, Check, ChevronDown, CircleAlert, CircleCheck, Clock3, Cpu, FileDiff,
   HardDrive, LoaderCircle, LockKeyhole, MessageSquare, RadioTower, RefreshCw,
   RotateCcw, Search, X,
-} from "lucide-react";
+} from "@/components/icons";
 import { ApiError, request } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -216,6 +216,13 @@ function Editor({field:f, value, set, paths, errorId}:{field:Field; value:Value;
       </Select>:<span>{f.unit}</span>}
     </div>;
     const choices = presets[fieldId(f)];
+    if (!choices && f.min!==undefined && f.max!==undefined && f.max<=1000 && typeof value==="number") {
+      return <div className="sys-bounded">
+        <input type="range" aria-label={`滑动调节，${f.min} 至 ${f.max} ${f.unit}`} aria-description={f.label} min={f.min} max={f.max} step="1"
+          value={value} onChange={e=>set(e.target.valueAsNumber)}/>
+        {entry}
+      </div>;
+    }
     if (!choices) return entry;
     const index = typeof value === "number" ? choices.indexOf(value) : -1;
     return <div className="sys-precision">
@@ -296,6 +303,7 @@ function HostInfo({meta}:{meta:Snapshot["maintenance"]}) {
 }
 
 type Props = {
+  startAtIndex?: boolean;
   initialGroup?: GroupId;
   onSaved?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
@@ -303,7 +311,8 @@ type Props = {
 const same = (a: Value,b: Value) => a && b && typeof a==="object" && typeof b==="object"
   ? reactionKeys.every(key=>a[key]===b[key]) : a===b;
 
-export function SystemConfig({initialGroup="session",onDirtyChange,onSaved}:Props = {}) {
+export function SystemConfig({initialGroup="session",startAtIndex=false,onDirtyChange,onSaved}:Props = {}) {
+  const [atIndex, setAtIndex] = useState(startAtIndex);
   const [saved,setSaved]=useState<Snapshot | null>(null);
   const [edits,edit]=useState<Edits>({});
   const [group,setGroup]=useState<GroupId>(initialGroup);
@@ -324,7 +333,8 @@ export function SystemConfig({initialGroup="session",onDirtyChange,onSaved}:Prop
   const body=useRef<HTMLDivElement>(null);
   const dirty=Object.keys(edits).length>0;
   const editing=!review&&!replacement;
-  const selecting=editing&&!query.trim();
+  const indexVisible = atIndex && editing && !query.trim();
+  const selecting=!indexVisible && editing&&!query.trim();
   const loaded=!!saved;
   useEffect(()=>{
     const viewport=tabs.current;
@@ -341,8 +351,8 @@ export function SystemConfig({initialGroup="session",onDirtyChange,onSaved}:Prop
     return ()=>observer.disconnect();
   },[loaded,group,selecting]);
   useEffect(()=>{
-    if (!editing||notice) title.current?.focus({preventScroll:true});
-  },[editing,notice]);
+    if (!indexVisible && (!editing||notice)) title.current?.focus({preventScroll:true});
+  },[editing,notice,indexVisible]);
   useEffect(()=>{
     const controller = new AbortController();
     request<Snapshot>(endpoint,{signal:controller.signal}).then(data=>{
@@ -396,6 +406,7 @@ export function SystemConfig({initialGroup="session",onDirtyChange,onSaved}:Prop
   };
   const resetScroll=()=>{ if(body.current)body.current.scrollTop=0; };
   const chooseGroup=(index:number)=>{
+    setAtIndex(false);
     setDirection(index<activeIndex?"previous":"next");
     setGroup(groups[index].id);
     search("");
@@ -462,7 +473,13 @@ export function SystemConfig({initialGroup="session",onDirtyChange,onSaved}:Prop
   const step = typeof notice==="object" ? "saved" : review ? "review" : "editing";
   return <section className="sys-config" aria-label="系统配置" aria-busy={busy} data-dirty={dirty} data-step={step} ref={body}>
     <div className="sys-wrap">
-      <header className="sys-heading"><h1>系统配置</h1>{refreshButton}
+      <header className="sys-heading">
+        <div className="sys-intro"><h1>配置中心</h1>
+          {indexVisible ? <p>按使用场景调整工作台，保存前核对变化。</p> : editing && <button
+            type="button" className="cb-back-index" disabled={busy} onClick={()=>{search("");setAtIndex(true);resetScroll();}}>
+            <ArrowLeft size={14}/>全部配置</button>}
+        </div>
+        {refreshButton}
         {(dirty||step==="saved")&&<div className="sys-steps" aria-hidden="true">
           <span>编辑</span><i/><span>核对</span><i/><span>保存</span>
         </div>}
@@ -471,7 +488,11 @@ export function SystemConfig({initialGroup="session",onDirtyChange,onSaved}:Prop
           {query&&<button aria-label="清空搜索" type="button" onClick={()=>search("")}><X size={14}/></button>}
         </label>
       </header>
-      <div className="sys-layout">
+      {!!notice&&<div role="status" className="sys-message"><CircleCheck size={16}/>
+        {typeof notice==="object"?"配置已保存 · 已更新 "+notice.savedCount+" 项":notice}
+      </div>}
+      {!!requiresRestart&&<div className="sys-message warning"><RefreshCw size={15}/>{requiresRestart}，保存不会自动重启服务。</div>}
+      <div className="sys-layout" data-index={indexVisible}>
         <nav aria-label="配置分组" ref={tabs}>
           <div className="sys-segments" role="tablist" aria-label="配置分组" aria-orientation="horizontal"
             style={{gridTemplateColumns:"repeat("+groups.length+",minmax(0,1fr))"}}>
@@ -482,30 +503,37 @@ export function SystemConfig({initialGroup="session",onDirtyChange,onSaved}:Prop
               const count=updated.filter(f=>f.group===g.id).length;
               return <button key={g.id} id={panelId+"-"+g.id} type="button" role="tab" aria-controls={panelId}
                 data-changed={!!count} disabled={busy||!editing} aria-selected={selecting&&group===g.id}
-                tabIndex={group===g.id?0:-1} aria-label={g.label} aria-description={summary[g.id]+(count?"，"+count+" 项未保存":"")}
+                tabIndex={indexVisible || group===g.id?0:-1} aria-label={g.label} aria-description={summary[g.id]+(count?"，"+count+" 项未保存":"")}
                 onKeyDown={event=>{
                   if (event.altKey||event.ctrlKey||event.metaKey) return;
+                  const step = indexVisible && tabs.current && tabs.current.clientWidth>650 ? 2 : 1;
+                  if (indexVisible && (event.key==="ArrowDown" || event.key==="ArrowUp")) {
+                    event.preventDefault();
+                    const next = (index + (event.key==="ArrowDown"?step:-step)+groups.length)%groups.length;
+                    tabs.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+                    return;
+                  }
                   const target=event.key==="Home"?0:event.key==="End"?groups.length-1
                     :event.key==="ArrowLeft"?(index+groups.length-1)%groups.length
                     :event.key==="ArrowRight"?(index+1)%groups.length:null;
                   if (target===null) return;
                   event.preventDefault();
-                  chooseGroup(target);
+                  if (!indexVisible) chooseGroup(target);
                   tabs.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[target]?.focus({preventScroll:true});
                 }}
                 onClick={()=>chooseGroup(index)}>
-                <g.icon size={18}/><span>{g.label}<small>{summary[g.id]}</small></span>
+                {indexVisible ? <>
+                  <span className="sys-tile-icon"><g.icon size={22}/></span><ArrowUpRight size={17}/>
+                  <span className="sys-tile-label">{g.label}<small>{g.hint}</small></span>
+                  <span className="sys-tile-value">{summary[g.id]}</span>
+                </> : <><g.icon size={18}/><span>{g.label}<small>{summary[g.id]}</small></span></>}
                 {count>0&&<b aria-label={count+" 项未保存"}>{count}</b>}
               </button>;
             })}
           </div>
         </nav>
-        <div className="sys-main" id={panelId} role={selecting?"tabpanel":"region"} data-direction={direction}
+        <div className="sys-main" hidden={indexVisible} id={panelId} role={selecting?"tabpanel":"region"} data-direction={direction}
           aria-labelledby={panelId+"-"+(selecting?group:"heading")}>
-          {!!notice&&<div role="status" className="sys-message"><CircleCheck size={16}/>
-            {typeof notice==="object"?"配置已保存 · 已更新 "+notice.savedCount+" 项":notice}
-          </div>}
-          {!!requiresRestart&&<div className="sys-message warning"><RefreshCw size={15}/>{requiresRestart}，保存不会自动重启服务。</div>}
           <fieldset disabled={busy} className="sys-panel" key={selected?heading:needle?"search":group}>
             <div className="sys-panel-head"><div className="sys-glyph"><Icon size={19}/></div>
               <div><h2 ref={title} tabIndex={-1} id={panelId+"-heading"}>{heading}</h2><p>{review?"将更新 "+updated.length+" 项设置，保存前会再次核对版本。":replacement?"草稿尚未提交。请对照最新值，选择是否保留修改。":needle?matches.length+" 个匹配项":current.hint}</p></div>

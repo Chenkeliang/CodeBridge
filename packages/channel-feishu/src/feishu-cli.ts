@@ -4,15 +4,19 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { onlyReactionScope, ReactionScopeMissing, readPersonalIM, type PersonalIMQuery } from "./personal-im-read.js";
 
 export const FEISHU_CLI_VERSION = "1.0.98";
 const require = createRequire(import.meta.url);
+const documentUrl = /^https:\/\/(?:[a-z0-9-]+\.)*(?:feishu\.cn|larksuite\.com)\/(?:docx?|wiki|sheets|base|slides)\/[A-Za-z0-9_-]+\/?$/i;
+const commentId = /^\w[\w-]{0,127}$/;
 
 /** Official CLI, isolated from personal profiles; app secrets never enter argv or output. */
 export class FeishuCli {
+  private plainMessages = false;
   constructor(private readonly options: { dataDir: string; appId: string; appSecret: string; domain: string }) {}
 
-  private execute(args: string[], input?: string, timeout = 120_000): Promise<string> {
+  private execute(args: string[], input?: string, timeout = 120_000, personal = false): Promise<string> {
     const launcher = require.resolve("@larksuite/cli/scripts/run.js");
     const binary = path.resolve(path.dirname(launcher), "../bin", process.platform === "win32" ? "lark-cli.exe" : "lark-cli");
     const native = existsSync(binary);
@@ -52,6 +56,12 @@ export class FeishuCli {
         clearTimeout(timer);
         const stdout = Buffer.concat(stdoutChunks).toString("utf8");
         if (failure || spawnError || code !== 0 || signal) {
+          // Personal shortcuts may echo the private text or a document URL even on failure.
+          if (personal) {
+            if (code===3 && !failure && !spawnError && !signal && args.includes("--no-reactions") &&
+                onlyReactionScope(Buffer.concat(stderrChunks).toString("utf8"))) return reject(new ReactionScopeMissing());
+            return reject(new Error("个人飞书请求未完成，请检查登录状态和所需权限"));
+          }
           const stderr = stripVTControlCharacters(Buffer.concat(stderrChunks).toString("utf8"))
             .replaceAll(this.options.appSecret, "[REDACTED]")
             .slice(0, 4096)
@@ -164,5 +174,81 @@ export class FeishuCli {
   async searchUser(query: string): Promise<unknown> {
     if (!query.trim() || query.length > 50) throw new Error("请提供明确姓名（最多50字）");
     return this.json(["--profile", "codebridge", "contact", "+search-user", "--query", query, "--as", "user"]);
+  }
+
+  // Separate from read(): neither the group command endpoint nor a Run can select this identity.
+  async personalAccount(owner: string): Promise<string> {
+    const info = JSON.parse(await this.execute(["--profile", "codebridge", "whoami", "--as", "user"], undefined, 10_000, true));
+    if (!/^ou_\w+$/.test(owner) || info.profile !== "codebridge" || info.identity !== "user" ||
+        info.appId !== this.options.appId || info.available !== true || info.onBehalfOf?.openId !== owner) {
+      throw new Error("请用本机所有者的飞书账号授权当前应用");
+    }
+    return typeof info.onBehalfOf.userName === "string" ? info.onBehalfOf.userName.trim() : "";
+  }
+
+  private async personalData(args: string[], input?: string): Promise<Record<string, unknown>> {
+    const value = JSON.parse(await this.execute(["--profile", "codebridge", ...args, "--as", "user", "--json"], input, 30_000, true));
+    if (value?.ok !== true || value.identity !== "user" || !value.data || typeof value.data !== "object") {
+      throw new Error("未获得可验证的飞书用户结果");
+    }
+    return value.data;
+  }
+
+  async personalPage(query:
+    | PersonalIMQuery
+    | { kind: "comments"; url: string }
+    | { kind: "replies"; url: string; comment: string }
+    | { kind: "tasks" }, cursor?: string) {
+    if (cursor && (cursor.startsWith("-") || /[\x00-\x1f]/.test(cursor) || cursor.length>4096) ||
+        ("url" in query && !documentUrl.test(query.url)) || ("comment" in query && !commentId.test(query.comment)) ||
+        (query.kind==="message" && !/^om_\w+$/.test(query.id)) ||
+        (query.kind==="thread" && !/^omt_\w+$/.test(query.thread)) ||
+        (query.kind==="chat" && !/^oc_\w+$/.test(query.chat)) ||
+        ("start" in query && (!/^\d{4}-/.test(query.start) || !Number.isFinite(Date.parse(query.start)))) ||
+        ("end" in query && (!/^\d{4}-/.test(query.end) || !Number.isFinite(Date.parse(query.end))))) throw new Error("无效的个人查询范围");
+    const next = cursor ? ["--page-token", cursor] : [];
+    const im = ["--page-size", "50", "--no-reactions", ...next];
+    const messages=async(q:PersonalIMQuery,args:string[])=>{
+      if(!this.plainMessages) {
+        try {return await this.personalData(["im", ...args]);}
+        catch(e) {
+          if(!(e instanceof ReactionScopeMissing))throw e;
+          this.plainMessages=true;
+        }
+      }
+      return readPersonalIM(q,cursor,this.options.domain,args=>this.personalData(args));
+    };
+    switch (query.kind) {
+      case "search": return messages(query,["+messages-search", "--start", query.start, "--end", query.end,
+        ...(query.atMe ? ["--is-at-me"] : []),
+        ...(query.audience==="people"?["--sender-type","user"]:query.audience==="direct-apps"?["--chat-type","p2p","--sender-type","bot"]:[]), ...im]);
+      case "message": return messages(query,["+messages-mget", "--message-ids", query.id, "--no-reactions"]);
+      case "chat": return messages(query,["+chat-messages-list", "--chat-id", query.chat,
+        "--start", query.start, "--order", "desc", ...im]);
+      case "thread": return messages(query,["+threads-messages-list", "--thread", query.thread, "--order", "desc", ...im]);
+      case "comments": return this.personalData(["drive", "+list-comments", "--url", query.url,
+        "--solved-status", "false", "--page-size", "50", ...next]);
+      case "replies": return this.personalData(["drive", "+list-replies", "--url", query.url,
+        "--comment-id", query.comment, ...next]);
+      case "tasks": {
+        const page=await this.personalData(["task", "+get-my-tasks", "--complete=false", ...next]);
+        if (page.items===null && page.has_more===false && !page.page_token)page.items=[];
+        return page;
+      }
+    }
+  }
+
+  /** Destination is a frozen source from the assistant ledger, never free-form command arguments. */
+  async personalReply(target: { message: string; thread: boolean } | { url: string; comment: string },
+    text: string, key: string) {
+    if (!text.trim() || text.length>240 || !/^\w[\w-]{0,49}$/.test(key) ||
+        ("message" in target ? !/^om_\w+$/.test(target.message) :
+          !documentUrl.test(target.url) || !commentId.test(target.comment))) throw new Error("无效的个人回复目标");
+    if ("message" in target) return this.personalData([
+      "im", "+messages-reply", "--message-id", target.message, "--text", "-", "--idempotency-key", key,
+      ...(target.thread ? ["--reply-in-thread"] : []),
+    ], text);
+    return this.personalData(["drive", "+add-reply", "--url", target.url, "--comment-id", target.comment,
+      "--content", "-"], JSON.stringify([{ type: "text", text }]));
   }
 }

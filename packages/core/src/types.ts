@@ -443,6 +443,8 @@ export interface BackendConfigOptionValue {
 export interface BackendConfigOption {
   id: string;
   name: string;
+  /** Host policy pins the effective option. The stored session preference is not overwritten. */
+  fixed?: boolean;
   type?: "select" | "boolean";
   category?: string;
   /** 适配器当前默认选中的值 */

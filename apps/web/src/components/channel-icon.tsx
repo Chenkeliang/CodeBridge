@@ -1,4 +1,4 @@
-import { Globe } from "lucide-react";
+import { Globe } from "@/components/icons";
 
 export function ChannelIcon({ channel: id, size = 20 }: { channel: "feishu" | "telegram" | "web"; size?: number }) {
   if (id === "web") return <Globe size={size} color="var(--agnet-muted)" />;

@@ -234,6 +234,12 @@ for (const width of [1440, 375]) {
     await button("检查并预览").click();
     await expect(page.getByText("运行前检查通过")).toBeVisible();
     await button("取消").click();
+    const discard = page.getByRole("dialog", { name: "放弃本次任务修改？" });
+    await expect(discard).toBeVisible();
+    await discard.getByRole("button", {name:"继续编辑"}).click();
+    await expect(page.getByLabel("执行指令")).toHaveValue("汇总提交变更");
+    await button("返回").click();
+    await discard.getByRole("button", {name:"放弃修改"}).click();
     await openSettings("Agent 与模型");
     await button("运行环境").click();
     await page.getByLabel("诊断 CLI").fill("git");
@@ -374,4 +380,165 @@ test("organizes selected mock plans without restarting them",async({page})=>{
     if(cmd==="删除到回收站")await page.getByRole("button",{name:"回收站",exact:true}).click();
   }
   expect(actions).toEqual(["trash","restore"]);
+});
+
+test("project navigation separates drafts, files and directory-scoped creation", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const second = { ...session, session_id: "second", title: "设计走查", cwd: "/workspace/mobile" };
+  const library = {
+    revision: 2,
+    spaces: [{ id: "home", name: "研发" }, { id: "design", name: "设计" }],
+    projects: [
+      { id: "core", spaceId: "home", name: "Core", cwd: session.cwd },
+      { id: "mobile", spaceId: "design", name: "Mobile", cwd: second.cwd },
+    ],
+    assignment: { example_session: "core", second: "mobile" }, favorites: [],
+  };
+  const creates: unknown[] = [];
+  await page.route("**/v1/sessions?**", r => r.fulfill({json:{
+    sessions:[session, second], workbench:{library,states:{second:"paused"}},
+  }}));
+  await page.route("**/v1/sessions/second", r => r.fulfill({json:{
+    session:second, runtime:{active_run:null,queue_state:"paused",queue:{turns:[],total:0,next_cursor:null}, version:1, last_event_sequence:0},
+    timeline:{turns:[],previous_cursor:null,truncated_block_ids:[]},
+  }}));
+  await page.route("**/v1/sessions",async r=>{
+    if (r.request().method()!=="POST") return r.fallback();
+    creates.push(r.request().postDataJSON());
+    return r.fulfill({json:{...second,session_id:"third",folder_id:"mobile",title:"下一轮检查"}});
+  });
+  const button=(name:string)=>page.getByRole("button",{name,exact:true});
+  const input=page.getByRole("textbox",{name:"消息",exact:true});
+  await page.goto("/workbench/?session=example_session");
+  await expect(input).toHaveAttribute("contenteditable", "true");
+  await input.fill("来自研发的草稿");
+  await page.locator('input[type=file]').setInputFiles({
+    name:"fixture.txt",mimeType:"text/plain",buffer:Buffer.from("synthetic"),
+  });
+  await expect(button("移除 fixture.txt")).toBeVisible();
+  await button("折叠全部目录").click();
+  await expect(button("打开会话 示例会话")).toHaveCount(0);
+  await button("展开全部目录").click();
+  await button("切换工作空间 · 研发").click();
+  await page.getByRole("button",{name:/^设计 1 个目录/}).click();
+  await expect(page.locator("#cb-thread-title")).toHaveText("设计走查");
+  await expect(input).toHaveAttribute("contenteditable", "true");
+  await expect(input).not.toContainText("来自研发的草稿");
+  await expect(button("移除 fixture.txt")).toHaveCount(0);
+  await input.fill("另一份草稿");
+  await button("Mobile · 新建会话").click();
+  await page.getByPlaceholder("未命名会话").fill("下一轮检查");
+  await button("仅创建").click();
+  await expect(button("打开会话 下一轮检查")).toBeVisible();
+  expect(creates).toEqual([{ agent_id:"codex", cwd:"/workspace/mobile", title:"下一轮检查", folder_id:"mobile", workbench_project:"mobile" }]);
+  await expect(page.locator("#cb-thread-title")).toHaveText("设计走查");
+  await button("切换工作空间 · 设计").click();
+  await page.getByRole("button",{name:/^研发 1 个目录/}).click();
+  await expect(input).toContainText("来自研发的草稿");
+  await expect(button("移除 fixture.txt")).toBeVisible();
+  await page.setViewportSize({width:390,height:844});
+  await button("打开工作空间").click();
+  const drawer=page.getByRole("dialog",{name:"会话工作空间"});
+  await expect(drawer).toBeVisible();
+  await drawer.getByRole("button",{name:"打开会话 示例会话"}).click();
+  await expect(drawer).not.toBeVisible();
+  await expect(input).toContainText("来自研发的草稿");
+});
+
+test("unchanged unknown submissions reuse their receipt key, edited messages and files do not",async ({page})=>{
+  const keys:string[]=[];
+  await page.route("**/v1/sessions/example_session/messages",r=>{
+    keys.push(r.request().headers()["idempotency-key"]!);
+    return r.abort("failed");
+  });
+  await page.goto("/workbench/?session=example_session");
+  const input=page.getByRole("textbox",{name:"消息",exact:true});
+  await expect(input).toHaveAttribute("contenteditable", "true");
+  await expect(page.locator("#cb-thread-title")).toHaveText(session.title);
+  await input.fill("检查目录");
+  async function send(expected: number) {
+    await page.getByRole("button",{name:"发送",exact:true}).click();
+    await expect.poll(()=>keys.length).toBe(expected);
+    await expect(page.getByRole("alert")).toContainText("发送结果待核实");
+    await expect(input).toHaveAttribute("contenteditable", "true");
+    await expect(input).toHaveText(expected <= 4 ? "检查目录" : "另一条消息");
+    expect(keys.at(-1)).toBeTruthy();
+    expect(keys.at(-1)).toBe(keys.at(-2));
+  }
+  await send(2);
+  await send(4);
+  expect(keys[0]).toBe(keys[2]);
+  await input.fill("另一条消息");
+  await send(6);
+  expect(keys[4]).not.toBe(keys[2]);
+  await page.locator('input[type=file]').setInputFiles({name:"input.txt",mimeType:"text/plain",buffer:Buffer.from("test")});
+  await expect(page.getByRole("button",{ name:"移除 input.txt" })).toBeVisible();
+  await send(8);
+  expect(keys[6]).not.toBe(keys[4]);
+});
+
+test("folding and expanding the project rail preserves the reading column and logo axes",async({page})=>{
+  await page.emulateMedia({reducedMotion:"reduce"});
+  await page.setViewportSize({width:1440,height:900});
+  await page.goto("/workbench/?session=example_session");
+  await expect(page.getByRole("region",{name:"Session conversation"})).toBeVisible();
+  await expect(page.getByRole("textbox",{name:"消息",exact:true})).toHaveAttribute("contenteditable", "true");
+  for(const action of ["收起侧栏","展开侧栏","收起侧栏"]){
+    const positions = await page.evaluate(()=>{
+      const box=(selector:string)=>document.querySelector(selector)!.getBoundingClientRect();
+      const logo=box(".cb-logo");
+      const stack=box(".cb-stack, .cb-rail button[aria-label='切换工作空间']");
+      const header=box(".cb-thread-head"), column=box("[aria-label='Session conversation'] > div"), editor=box("[data-composer]");
+      return [logo.left+logo.width/2-stack.left-stack.width/2,header.left-editor.left,header.right-editor.right,
+        column.left-editor.left,column.right-editor.right];
+    });
+    for(const value of positions) expect(Math.abs(value)).toBeLessThan(1);
+    await page.getByRole("button",{name:action,exact:true}).click();
+  }
+});
+
+test("a missing link leaves single-agent history reachable without adopting a different session", async ({ page }) => {
+  await page.goto("/workbench/?session=missing");
+  await expect(page.getByRole("alert")).toContainText("链接中的会话不存在或不可访问");
+  await expect(page.locator("#cb-thread-title")).toHaveText("新建会话");
+  await page.getByRole("button", { name: "会话列表", exact: true }).click();
+  const list = page.getByRole("dialog", { name: "会话列表" });
+  await list.getByTitle(session.title, {exact:true}).click();
+  await expect(page.locator("#cb-thread-title")).toHaveText(session.title);
+});
+
+test("a directory pick is just a draft until the user saves the project", async ({ page }) => {
+  const edits: string[] = [];
+  const picks = [{cancelled:true},{path:"/workspace/studio"}];
+  await page.route("**/v1/sessions?**", r=>r.fulfill({json:{sessions:[session],workbench:{
+    states:{},library:{spaces:[{id:"home",name:"工作台"}],projects:[],favorites:[],assignment:{}, revision:0},
+  }}}));
+  await page.route("**/v1/workbench/directories/pick", r=>r.fulfill({json:picks.shift()}));
+  page.on("request", r=>{ if(r.method()==="PATCH") edits.push(r.url()); });
+  await page.goto("/workbench/?session=example_session");
+  const button = (name:string) => page.getByRole("button",{name,exact:true});
+  await button("添加项目目录").click();
+  const field=page.getByLabel("项目路径",{exact:true});
+  await field.fill("/workspace/keep");
+  await button("选择目录").click();
+  await expect(button("选择目录")).toBeEnabled();
+  await expect(field).toHaveValue("/workspace/keep");
+  await button("选择目录").click();
+  await expect(field).toHaveValue("/workspace/studio");
+  await expect(page.getByPlaceholder("输入名称")).toHaveValue("studio");
+  await button("取消").click();
+  expect(edits).toEqual([]);
+  await expect(page.locator("#cb-thread-title")).toHaveText(session.title);
+});
+
+test("an unreadable project index keeps original sessions usable and disables library edits", async ({ page }) => {
+  await page.route("**/v1/sessions?**", r=>r.fulfill({json:{
+    sessions:[session], workbench:{states:{},problem:"工作空间索引读取失败，仍可按原目录浏览会话"},
+  }}));
+  await page.goto("/workbench/?session=example_session");
+  await expect(page.getByRole("alert")).toContainText("工作空间索引读取失败");
+  await expect(page.getByRole("button",{name:"打开会话 示例会话"})).toBeVisible();
+  await expect(page.getByRole("button",{name:"添加项目目录"})).toHaveCount(0);
+  await expect(page.getByRole("button",{name:"收藏会话"})).toHaveCount(0);
+  await expect(page.getByRole("textbox",{name:"消息",exact:true})).toHaveAttribute("contenteditable","true");
 });

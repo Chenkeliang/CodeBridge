@@ -13,7 +13,7 @@ export interface CliSessionSummary {
 }
 
 export type ProviderSessionHistoryEvent =
-  | { kind: "message"; text: string }
+  | { kind: "message"; text: string; recordedAt?: number }
   | { kind: "agent_event"; event: AgentEvent };
 
 /** Claude Code: ~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl */

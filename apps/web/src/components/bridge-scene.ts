@@ -1,3 +1,5 @@
+import { markPaths } from "./brand-mark";
+
 // Coordinates are in bridge units. The shell and the engraved mark share one camera.
 type Point = [number, number];
 type Paint = string | CanvasGradient;
@@ -10,35 +12,6 @@ export type BridgeSceneState = {
 const turn = Math.PI * 2;
 const clamp = (n: number, limit = 1) => Math.max(-limit, Math.min(limit, n));
 const ink = (rgb: string, a: number) => "rgba(" + rgb + "," + a + ")";
-const mark = [
-  [
-    [16, 1],
-    [22, 4.5],
-    [8, 12.5],
-    [8, 20.5],
-    [16, 25],
-    [16, 30],
-    [3, 22.5],
-    [3, 8.5],
-  ],
-  [
-    [25, 6],
-    [30, 9],
-    [16, 17],
-    [16, 22],
-    [11, 19],
-    [11, 14],
-  ],
-  [
-    [29, 13],
-    [29, 22],
-    [19, 28],
-    [19, 22],
-    [24, 19],
-    [24, 16],
-  ],
-];
-
 function rim(half: number, radius: number): Point[] {
   const points: Point[] = [];
   for (let i = 0; i < 4; i++) {
@@ -63,32 +36,41 @@ const stars = Array.from({ length: 96 }, (_, i) => ({
 }));
 const colors = {
   dark: [
-    "107,220,177",
-    "122,221,210",
-    "173,221,178",
-    "121,197,229",
-    "121,177,208",
-    "143,172,224",
-    "170,164,215",
-    "123,216,242",
+    "255,109,69", "255,169,118", "255,125,98", "138,194,254",
+    "180,197,255", "255,231,223", "220,160,202", "123,216,242",
   ],
   light: [
-    "27,131,102",
-    "10,158,146",
-    "48,131,86",
-    "42,129,219",
-    "61,119,204",
-    "116,104,215",
-    "127,75,189",
-    "40,129,203",
+    "219,62,31", "220,110,49", "208,89,63", "42,112,194",
+    "65,103,181", "110,104,139", "167,73,121", "37,123,161",
   ],
 };
+
+// Sample each curve once. Project the silhouette into the same perspective
+// as the top plate, including both eye cutouts, on every animation frame.
+function emblem(): Point[][] {
+  const outline = markPaths.map(d => {
+    const curve = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    curve.setAttribute("d",d);
+    const length = curve.getTotalLength();
+    return Array.from({ length: 144 }, (_, n):Point => {
+      const { x, y } = curve.getPointAtLength(length*n/144);
+      return [x,y];
+    });
+  });
+  for (const x of [36.45,59.7]) {
+    outline.push(Array.from({length:32}, (_, n): Point => [
+      x + 5.5*Math.cos(n*turn/32), 39.2 + 7.9*Math.sin(n*turn/32),
+    ]));
+  }
+  return outline;
+}
 
 export function mountScene(canvas: HTMLCanvasElement, state: () => BridgeSceneState) {
   const ctx = canvas.getContext("2d");
   if (!ctx || !canvas.parentElement || typeof ResizeObserver === "undefined") return;
   const parent = canvas.parentElement;
   const c = ctx;
+  const mark = emblem();
   let width = 0,
     height = 0,
     left = 0,
@@ -153,7 +135,7 @@ export function mountScene(canvas: HTMLCanvasElement, state: () => BridgeSceneSt
       cy = height * 0.489,
       narrow = width < 680;
     const u = Math.min(height * 0.368, (right - left) * 0.236, width * 0.166, 252);
-    const hue = paper ? "43,144,111" : "109,226,182";
+    const hue = paper ? "231,81,40" : "255,94,48";
     const palette = paper ? colors.light : colors.dark;
     const rise = still ? 0 : 0.66 * Math.exp(-elapsed * 4.7);
     const yaw = 0.72 + 0.17 * Math.sin(time * 0.64) + 0.54 * x + roll - 0.76 * rise;
@@ -311,11 +293,11 @@ export function mountScene(canvas: HTMLCanvasElement, state: () => BridgeSceneSt
     );
     const base = gradient(
       [cx - u, cy - u, cx + u, cy + u],
-      paper ? ["#dfe4e8", "#fff", "#c8d1d9"] : ["#42505b", "#212833", "#0c111a"],
+      paper ? ["#dfe4e8", "#fff", "#c8d1d9"] : ["#48484c", "#232326", "#0c0c10"],
     );
     const band = gradient(
       [cx - u, cy, cx + u, cy],
-      paper ? ["#319c80", "#76c0a1", "#279d8c"] : ["#54bfa3", "#d5ffed", "#87e7bc", "#67d5c1"],
+      paper ? ["#d32d12", "#ff9d63", "#ed421d"] : ["#ff471f", "#ffe1bf", "#ff9366", "#ff4a27"],
     );
     function plate(shape: Point[], h: number, thickness: number, side: Paint, surface: Paint, stroke: string) {
       const top = shape.map(([x, z]) => project(x, z, h));
@@ -340,7 +322,7 @@ export function mountScene(canvas: HTMLCanvasElement, state: () => BridgeSceneSt
           c.shadowColor = ink(hue, 0.78);
           c.shadowBlur = Math.min(17, u * 0.15) * scale;
         }
-        plate(inner, h0 + 0.065, 0.067, band, band, paper ? "#94d7ba" : "#dcffec");
+        plate(inner, h0 + 0.065, 0.067, band, band, paper ? "#ffad85" : "#ffd1ac");
         c.restore();
       }
       plate(body, h, 0.152, edge, base, paper ? "#b5c2cc" : "#515e68");
@@ -363,14 +345,16 @@ export function mountScene(canvas: HTMLCanvasElement, state: () => BridgeSceneSt
         c.fillStyle = sheen;
         c.fillRect(cx - u * 1.6, cy - u * 2, u * 3.2, u * 4);
         c.restore();
-        for (const part of mark) {
-          const face = part.map(([a, b]) => project((a - 16) * 0.028, (b - 16) * 0.028, h + 0.044));
-          c.save();
-          c.shadowColor = ink(hue, 0.55);
-          c.shadowBlur = paper ? 0 : 9 * scale;
-          path(face, paper ? "#175e4a" : "#aaf0ce", paper ? "#428e72" : "#e9fff4", 0.7);
-          c.restore();
+        c.save();
+        for (const [index, part] of mark.entries()) {
+          const face = part.map(([a, b]) => {
+            const horizontal = (a - 48) * 0.0072;
+            const vertical = (b - 41) * 0.0081;
+            return project(vertical + horizontal, vertical - horizontal, h + 0.044);
+          });
+          path(face, index < 2 ? (paper ? "#161618" : "#f8f8f7") : (paper ? "#f8f8f7" : "#19191b"));
         }
+        c.restore();
       }
     }
     orbit(true);

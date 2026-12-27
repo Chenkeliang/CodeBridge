@@ -25,4 +25,4 @@ export function BrandAgentIcon({ agentId, className = "size-4" }: { agentId: str
   if (!path) return <Bot aria-hidden="true" className={className} strokeWidth={1.5} />;
   return <svg aria-hidden="true" className={className} fill="currentColor" viewBox="0 0 24 24"><path d={path} /></svg>;
 }
-import { Bot } from "lucide-react";
+import { Bot } from "@/components/icons";

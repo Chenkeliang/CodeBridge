@@ -1,4 +1,4 @@
-import { Paperclip, X } from "lucide-react";
+import { Paperclip, X } from "@/components/icons";
 import type { MessageAttachmentInput } from "@/lib/types";
 import { attachmentPreviewUrl } from "@/lib/workbench-logic";
 import { cn } from "@/lib/utils";

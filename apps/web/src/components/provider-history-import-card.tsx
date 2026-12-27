@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, Download, History, LoaderCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Download, History, LoaderCircle } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import type { ProviderHistoryImportResult, ProviderHistoryPreview } from "@/lib/types";
 
@@ -46,6 +46,8 @@ export function providerHistoryErrorPresentation(
       return { code, message: "Provider 历史前缀已变化，无法安全自动合并。", retry: null };
     case "provider_history_cursor_conflict":
       return { code, message: "Provider 历史已发生变化，请重新检查后再次确认导入。", retry: "preview" };
+    case "provider_history_busy":
+      return { code, message: "当前会话还在处理或队列已暂停。请先处理队列，再检查历史。", retry: "preview" };
     case "provider_history_unavailable":
       return { code, message: "暂时无法读取 Provider 历史。", retry: phase };
     case "runner_unavailable":

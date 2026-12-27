@@ -4,9 +4,10 @@ import type { AgentSession, ConfigOption } from "@/lib/types";
 
 export type Theme = "paper" | "carbon";
 export type Density = "compact" | "comfortable";
-export type PanelArea = "overview" | "agents" | "skills" | "settings" | "channels" | "collaboration" | "tasks" | "inbox" | "system";
+export type PanelArea = "overview" | "agents" | "skills" | "settings" | "channels" | "collaboration" | "tasks" | "inbox" | "system" | "personal";
 export const areaLabels: Record<PanelArea, string> = {
   overview: "运行总览", agents: "会话", tasks: "自动化任务", inbox: "待处理",
+  personal: "个人工作助手",
   collaboration: "协作管理", settings: "Agent 与模型", channels: "消息渠道", skills: "Skills", system: "配置中心",
 };
 export type WorkbenchTarget = {
@@ -16,6 +17,7 @@ export type WorkbenchTarget = {
   section?: "connect" | "members" | "replies" | "grants";
   taskTab?: "agent" | "local" | "publisher" | "alert";
   archived?: boolean;
+  trash?: boolean;
 };
 export type MenuView = "actions" | "rename" | "delete";
 

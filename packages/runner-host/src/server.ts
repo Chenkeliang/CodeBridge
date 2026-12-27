@@ -820,7 +820,19 @@ export class RunnerHost {
     cwd = resolvedCwd.cwd;
     try {
       if (profile.type === "pi-sdk") {
-        return { options: await listPiConfigOptions(undefined, model) };
+        const options = await listPiConfigOptions(undefined, profile.model ?? model);
+        if (profile.model) {
+          const configured = profile.model.replace(/^([^/:]+):/, "$1/");
+          const existing = options.find(option => option.category === "model");
+          const value = existing?.values.find(candidate => candidate.value === configured) ??
+            { value: configured, name: configured };
+          return { options: [
+            { id: "model", name: "Model", type: "select", category: "model", fixed: true,
+              currentValue: configured, values: [value] },
+            ...options.filter(option => option.category !== "model"),
+          ] };
+        }
+        return { options };
       }
       return { options: await listAcpConfigOptions(profile, cwd) };
     } catch (err) {
@@ -914,7 +926,8 @@ export class RunnerHost {
 
   async *executeRun(request: RunRequest): AsyncGenerator<AgentEvent> {
     const investigation = request.sessionKey.backendId === "owner-investigation";
-    if (investigation || request.sessionKey.backendId === "feishu-collaboration") {
+    const personal = request.sessionKey.backendId === "personal-assistant";
+    if (personal || investigation || request.sessionKey.backendId === "feishu-collaboration") {
       // A reserved backend also fails closed on older Runners without this profile.
       try {
         // No ACP process, shell, session resources, browser or host tools, regardless of ACP permissions.
@@ -925,7 +938,17 @@ export class RunnerHost {
             throw Error("Invalid investigation request");
           }
         }
-        const answer = await answerCollaborationQuestion(request.prompt, request.model);
+        if (personal) {
+          const input = JSON.parse(request.prompt);
+          if (input?.personalProtocol !== 1 || !["match","progress","inspect","draft","check"].includes(input.stage) ||
+              !request.runId.startsWith("personal_") || request.sessionKey.chatId !== "personal-assistant" ||
+              request.sessionKey.cwd !== "" || !request.model || request.delegated || request.resumeSessionId ||
+              !Array.isArray(input.context) || typeof input.question !== "string") {
+            throw new Error("Invalid personal request");
+          }
+        }
+        const answer = personal ? await answerCollaborationQuestion(request.prompt, request.model, true)
+          : await answerCollaborationQuestion(request.prompt, request.model);
         yield { type: "text_delta", phase: "final_answer", text: answer };
         yield { type: "done", exitCode: 0 };
       } catch {

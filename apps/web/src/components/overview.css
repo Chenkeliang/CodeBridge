@@ -1,0 +1,868 @@
+.cb-home {
+  --ink: var(--agnet-ink);
+  --muted: var(--agnet-muted);
+  --dim: var(--agnet-faint);
+  --mono: var(--cb-font-mono);
+  --dial-quiet: #a9a9ae;
+  --dial-track: #333337;
+  --dial-blue: #69BEFC;
+  --dial-green: #8BE36C;
+  --dial-pink: #FF7585;
+  --dial-pad: clamp(16px,1.5vw,22px);
+  --gap: clamp(13px,1.28vw,20px);
+  min-height: 0;
+  overflow: auto;
+  overflow-x: clip;
+  scrollbar-width: none;
+  color: var(--ink);
+  padding-bottom: 64px;
+  font-size: 14px;
+}
+.cb-home::-webkit-scrollbar {
+  display: none;
+}
+.cb-home .cb-page {
+  width: var(--page);
+  margin: auto;
+  display: grid;
+  gap: var(--gap);
+  min-width: 0;
+}
+.cb-hero {
+  position: relative;
+  isolation: isolate;
+  height: clamp(312px,27vw,378px);
+  display: grid;
+  place-items: center;
+}
+.cb-hero canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: -1;
+}
+.cb-hero-copy {
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  justify-content: center;
+  text-align: center;
+  padding-bottom: 10px;
+}
+.cb-home .health,
+.cb-hero-facts,
+.cb-hero-action,
+.cb-home .headline,
+.cb-overview-controls,
+.cb-home .period,
+.cb-home .icon,
+.cb-home .textbtn,
+.cb-home .cb-dial-label,
+.cb-dial-value,
+.cb-dial-bottom,
+.cb-dial-unavailable,
+.cb-home .ptitle,
+.cb-home .feedrow,
+.cb-home .feedname,
+.cb-home .issue,
+.cb-home .foot-link,
+.cb-home .notice,
+.cb-home .flowbar,
+.cb-home .flowbar h3,
+.cb-home .rail button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cb-home .health {
+  color: var(--muted);
+  font-size: 13px;
+  gap: 10px;
+}
+.cb-home .health i,
+.cb-dial-bottom i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  background: var(--cb-signal);
+  border-radius: 50%;
+}
+.cb-home .health[data-alert=true] {
+  color: var(--agnet-warning);
+}
+.cb-home .health[data-alert=true] i {
+  background: currentColor;
+}
+.cb-hero-title {
+  font-weight: 740;
+  letter-spacing: -.055em;
+  font-size: clamp(46px,4.48vw,68px);
+  line-height: 1.08;
+  margin: 19px 0 14px;
+}
+.cb-hero-title em {
+  font-style: normal;
+  color: var(--cb-signal);
+  margin-left: .08em;
+  font-family: Helvetica,Arial,sans-serif;
+}
+.cb-hero-facts {
+  color: var(--muted);
+  font-size: 14px;
+  gap: 10px;
+}
+.cb-hero-facts button {
+  padding-block: 3px;
+}
+.cb-hero-facts b {
+  color: var(--ink);
+  font: 14px var(--mono);
+}
+.cb-hero-facts button:hover {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.cb-hero-action {
+  padding: 0 24px;
+  position: relative;
+  isolation: isolate;
+  justify-content: center;
+  border-radius: 99px;
+  margin-top: 26px;
+  font-size: 15px;
+  min-width: 148px;
+  height: 54px;
+  color: var(--agnet-accent-ink);
+  font-weight: 620;
+  background: var(--agnet-accent);
+  letter-spacing: .01em;
+  transition: transform .22s var(--ease);
+}
+.cb-hero-action:before,
+.cb-hero-action:after {
+  content: "";
+  position: absolute;
+  border-radius: inherit;
+  z-index: -1;
+}
+.cb-hero-action:before {
+  inset: 57% 12% -5px;
+  background: linear-gradient(110deg,#ff8847,#ff4d21,#f88eb1,#8e70f5);
+  filter: blur(9px);
+  opacity: .55;
+  transition: opacity .32s,transform .35s;
+}
+.cb-hero-action:after {
+  inset: 0;
+  background: var(--agnet-accent);
+  box-shadow: inset 0 0 0 1px #ffffff28;
+}
+.cb-hero-action:hover:before {
+  opacity: .86;
+  transform: scale(1.17);
+}
+.cb-hero-action:hover {
+  transform: translateY(-2px);
+}
+.cb-hero-action:active {
+  transform: scale(.97);
+}
+.cb-hero-action svg {
+  transition: transform .3s var(--cb-spring);
+}
+.cb-hero-action:hover svg {
+  transform: rotate(90deg);
+}
+.cb-home .headline {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding-top: 6px;
+}
+.cb-home .headline h1 {
+  font-size: 22px;
+  line-height: 1.2;
+}
+.cb-overview-controls {
+  gap: 3px;
+}
+.cb-home .period {
+  gap: 1px;
+  margin-inline-end: 11px;
+}
+.cb-home .period button,
+.cb-home .icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 31px;
+  font-size: 12px;
+  color: var(--muted);
+  border-radius: 20px;
+}
+.cb-home .period button {
+  padding: 0 12px;
+  min-width: 48px;
+  border: 1px solid transparent;
+}
+.cb-home .period button[aria-pressed=true] {
+  background: var(--agnet-surface);
+  border-color: var(--agnet-line);
+  color: var(--ink);
+  font-weight: 580;
+}
+.cb-home .icon {
+  width: 32px;
+}
+.cb-home .icon:where(:hover,:focus-visible),
+.cb-home .period button:hover {
+  background: var(--cb-selected);
+  color: var(--ink);
+}
+.cb-home .notice {
+  color: var(--agnet-warning);
+  font-size: 13px;
+}
+.cb-metrics {
+  display: grid;
+  grid-template-columns: repeat(4,minmax(0,1fr));
+  gap: var(--gap);
+}
+.cb-dial,
+.cb-home .panel {
+  background: var(--agnet-surface);
+  border: 1px solid var(--agnet-line);
+  border-radius: 22px;
+  box-shadow: 0 2px 6px #00000003;
+  overflow: hidden;
+  min-width: 0;
+}
+.cb-dial {
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  height: clamp(188px,15.4vw,214px);
+  min-width: 0;
+  padding: var(--dial-pad);
+  transition: transform .35s var(--ease),box-shadow .36s,border-color .3s;
+}
+.cb-dark-dial {
+  color: #fbfbfc;
+  background: #151517;
+  border-color: #27272b;
+}
+[data-theme=carbon] .cb-dark-dial {
+  background: #080809;
+}
+.cb-home .cb-dial-label {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 630;
+  justify-content: space-between;
+  width: 100%;
+}
+.cb-dial-label svg {
+  color: currentColor;
+  opacity: .66;
+  transition: transform .32s var(--cb-spring);
+}
+.cb-dial:hover .cb-dial-label svg {
+  transform: translate(2px,-2px);
+}
+.cb-dial-bottom {
+  width: 100%;
+  margin-top: auto;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.cb-dark-dial .cb-dial-bottom {
+  color: inherit;
+}
+.cb-dial-bottom b,
+.cb-dial-value b {
+  margin-left: auto;
+  font: 12px var(--mono);
+  color: inherit;
+}
+.cb-dial-value {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 15px;
+  height: 36px;
+}
+.cb-dial-value b {
+  font-size: 18px;
+  margin: 0;
+  white-space: nowrap;
+}
+.cb-dial-unavailable {
+  margin-top: auto;
+  color: var(--muted);
+  font-size: 13px;
+}
+.cb-pulse {
+  width: 100%;
+  height: calc(100% - 47px);
+  margin: auto 0;
+}
+.cb-pulse g {
+  transform-origin: 120px 55px;
+  animation: cb-chirp 3s ease-in-out infinite alternate;
+}
+.cb-pulse .cb-eyes {
+  animation: cb-blink 6.1s infinite;
+  transform-origin: 120px 47px;
+}
+.cb-digits {
+  display: inline-flex;
+  position: relative;
+  color: var(--ink);
+  height: 35px;
+  max-width: 52%;
+}
+.cb-digits svg {
+  height: 100%;
+  width: auto;
+  max-width: 100%;
+}
+.cb-dark-dial .cb-digits {
+  margin-top: 14px;
+  color: inherit;
+  max-width: 70%;
+}
+.cb-home .metric {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  text-align: left;
+  align-items: stretch;
+}
+.cb-trend-dial:has(button[aria-pressed=true]) {
+  border-color: var(--agnet-muted);
+}
+.cb-dial-secondary {
+  position: absolute;
+  inset: calc(var(--dial-pad) + 40px) var(--dial-pad) auto auto;
+  font-size: 11px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  color: var(--muted);
+}
+.cb-dial-secondary:hover {
+  color: var(--ink);
+  background: var(--agnet-surface-soft);
+}
+.cb-trend-dial .cb-dial-value {
+  padding-right: 51px;
+}
+.cb-trend-dial .cb-dial-value span + span {
+  white-space: nowrap;
+}
+.cb-plot {
+  width: 100%;
+  height: calc(100% - 83px);
+  margin-top: auto;
+}
+.cb-plot g {
+  transform-origin: bottom;
+  animation: cb-grow .46s var(--ease) backwards;
+}
+.cb-task-bars {
+  margin: auto 0;
+  display: flex;
+  width: 100%;
+  gap: 4px;
+  height: clamp(27px,2.8vw,40px);
+}
+.cb-task-bars i {
+  flex: 1;
+  background: linear-gradient(90deg,var(--cb-signal) var(--level),var(--agnet-surface-soft) var(--level));
+  border-radius: 6px;
+}
+.cb-plans .cb-dial-bottom {
+  margin-top: 0;
+}
+.cb-plans .cb-dial-bottom b {
+  color: var(--ink);
+  white-space: nowrap;
+  font: 12px var(--mono);
+}
+.cb-rings {
+  position: absolute;
+  right: 0;
+  bottom: 3%;
+  width: 56%;
+  height: auto;
+  overflow: visible;
+  max-height: 79%;
+  font-family: var(--mono);
+}
+.cb-rings text {
+  fill: #17171a;
+}
+.cb-rings circle[pathLength] {
+  animation: cb-arcs .68s var(--ease) both;
+}
+.cb-share-legend,
+.cb-source-list {
+  width: 43%;
+  margin-top: auto;
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.cb-source-list {
+  width: 100%;
+}
+.cb-share-legend > span,
+.cb-source-list > span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.cb-share-legend b,
+.cb-source-list b {
+  font: 12px var(--mono);
+  margin-left: auto;
+}
+.cb-share-legend i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.cb-home .lower {
+  display: grid;
+  gap: var(--gap);
+  grid-template-columns: minmax(0,1.75fr) minmax(314px,1fr);
+}
+.cb-home .panel {
+  display: flex;
+  flex-direction: column;
+  padding: 20px 22px 10px;
+}
+.cb-home .ptitle {
+  justify-content: space-between;
+  margin-bottom: 5px;
+}
+.cb-home .ptitle h2 {
+  font-size: 17px;
+  font-weight: 630;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.cb-home .ptitle .n {
+  color: var(--cb-signal-text);
+  background: var(--cb-signal-wash);
+  font-weight: 500;
+  line-height: 20px;
+  height: 20px;
+  border-radius: 7px;
+  text-align: center;
+}
+.cb-home .textbtn,
+.cb-home .foot-link {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 6px 0;
+  gap: 5px;
+}
+.cb-home .textbtn:hover,
+.cb-home .foot-link:hover {
+  color: var(--ink);
+}
+.cb-home .feedrow,
+.cb-home .issue {
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+  min-width: 0;
+  width: 100%;
+  height: 73px;
+}
+.cb-home .feedrow + .feedrow,
+.cb-home .issue + .issue {
+  border-top: 1px solid var(--agnet-line);
+}
+.cb-home .feedname,
+.cb-home .issue .grow,
+.cb-home .min {
+  min-width: 0;
+}
+.cb-home .feedname {
+  gap: 12px;
+}
+.cb-home .min,
+.cb-home .issue strong,
+.cb-home .small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cb-home .min,
+.cb-home .issue strong {
+  display: block;
+  font-weight: 560;
+}
+.cb-home .tile {
+  display: grid;
+  place-items: center;
+  background: var(--agnet-surface-soft);
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 13px;
+  transition: transform .25s var(--cb-spring);
+}
+.cb-home .tile.error {
+  background: var(--agnet-danger-soft);
+  color: var(--agnet-danger);
+}
+.cb-home .small,
+.cb-home time {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.cb-home .small {
+  margin-top: 3px;
+}
+.cb-home .small i {
+  font-style: normal;
+}
+.cb-home .endchev,
+.cb-home time,
+.cb-home .issue > svg {
+  flex: none;
+  color: var(--muted);
+}
+.cb-home .endchev {
+  display: none;
+}
+.cb-home .foot-link {
+  margin-inline: auto;
+  min-height: 36px;
+}
+.cb-home .empty {
+  flex: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 13px;
+  min-height: 120px;
+}
+.cb-home dialog {
+  margin: auto;
+  padding: 0;
+  inset: 0;
+  border: none;
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  background: var(--agnet-canvas);
+  color: var(--ink);
+}
+.cb-home .flowbar h3 {
+  font-size: 16px;
+  font-weight: 640;
+  gap: 9px;
+}
+@media (hover:hover) and (prefers-reduced-motion:no-preference) {
+  .cb-dial:hover {
+    box-shadow: 0 12px 30px -9px #10111623;
+    transform: perspective(900px) translateY(-4px) rotateX(2deg);
+  }
+  .cb-dial:active {
+    transform: scale(.985);
+  }
+  .cb-home :is(.feedrow,.issue):hover .tile {
+    transform: perspective(100px) rotate(-5deg) scale(1.06);
+  }
+}
+@keyframes cb-chirp {
+  0%,
+  100% {
+    transform: scaleY(.15);
+  }
+  30% {
+    transform: scaleY(1.34);
+  }
+  55% {
+    transform: scaleY(.5);
+  }
+  75% {
+    transform: scaleY(.94);
+  }
+}
+@keyframes cb-blink {
+  0%,
+  24%,
+  27%,
+  78%,
+  80%,
+  100% {
+    transform: scaleY(1);
+  }
+  25%,
+  79% {
+    transform: scaleY(.06);
+  }
+}
+@keyframes cb-grow {
+  from {
+    opacity: .18;
+    transform: scaleY(.1);
+  }
+}
+@keyframes cb-arcs {
+  from {
+    stroke-dasharray: 0 100;
+  }
+}
+.cb-home[data-frozen=true] * {
+  animation-play-state: paused!important;
+}
+.cb-home[data-frozen=true] :is(.cb-plot g,.cb-rings circle) {
+  animation: none;
+}
+@media (max-width:1100px) {
+  .cb-home {
+    --dial-pad: 15px;
+    --gap: 12px;
+  }
+  .cb-dial {
+    height: 183px;
+  }
+  .cb-share-legend b,
+  .cb-share-legend > span {
+    font-size: 10px;
+  }
+  .cb-dial-secondary {
+    font-size: 10px;
+    padding: 2px;
+  }
+  .cb-trend-dial .cb-dial-value span + span {
+    display: none;
+  }
+}
+@media (max-width:970px) {
+  .cb-metrics {
+    grid-template-columns: repeat(2,minmax(0,1fr));
+  }
+  .cb-home .lower {
+    grid-template-columns: 1.3fr 1fr;
+  }
+  .cb-hero {
+    height: 290px;
+  }
+  .cb-rings {
+    right: 0;
+    width: 54%;
+  }
+  .cb-dial {
+    height: 191px;
+  }
+  .cb-home .panel {
+    padding: 16px 16px 8px;
+  }
+}
+@media (max-width:760px) {
+  .cb-home {
+    --gap: 10px;
+    --dial-pad: 14px;
+    padding-bottom: 30px;
+    --page: calc(100% - 32px);
+  }
+  .cb-hero {
+    height: 250px;
+  }
+  .cb-hero-copy {
+    padding-bottom: 44px;
+  }
+  .cb-hero-title {
+    font-size: 39px;
+    margin: 13px 0 9px;
+  }
+  .cb-home .health {
+    font-size: 12px;
+  }
+  .cb-hero-facts,
+  .cb-hero-facts b {
+    font-size: 12px;
+  }
+  .cb-hero-action {
+    height: 43px;
+    min-width: 118px;
+    font-size: 13px;
+    padding-inline: 17px;
+    margin-top: 15px;
+  }
+  .cb-home .headline h1 {
+    font-size: 19px;
+  }
+  .cb-home .headline {
+    gap: 4px;
+  }
+  .cb-home .cb-overview-controls {
+    gap: 0;
+  }
+  .cb-home .period {
+    margin-right: 3px;
+  }
+  .cb-home .period button {
+    font-size: 11px;
+    min-width: 38px;
+    padding: 0 6px;
+  }
+  .cb-home .icon {
+    width: 28px;
+  }
+  .cb-home .lower {
+    grid-template-columns: minmax(0,1fr);
+  }
+  .cb-home .lower[data-prioritize=true] .panel:last-child {
+    order: -1;
+  }
+  .cb-home .feedrow,
+  .cb-home .issue {
+    height: 62px;
+  }
+  .cb-dial,
+  .cb-home .panel {
+    border-radius: 17px;
+  }
+  .cb-dial {
+    height: 168px;
+  }
+  .cb-home .cb-dial-label {
+    font-size: 13px;
+    line-height: 17px;
+  }
+  .cb-dial-label svg {
+    width: 14px;
+  }
+  .cb-digits {
+    height: 28px;
+  }
+  .cb-dial-value {
+    gap: 4px;
+    margin-top: 11px;
+    font-size: 10px;
+  }
+  .cb-dial-value b {
+    font-size: 13px;
+  }
+  .cb-dial-bottom,
+  .cb-dial-bottom b,
+  .cb-plans .cb-dial-bottom b,
+  .cb-dial-secondary {
+    font-size: 10px;
+  }
+  .cb-dial-bottom {
+    gap: 4px;
+    flex-wrap: wrap;
+    line-height: 1.3;
+  }
+  .cb-task-bars {
+    height: 26px;
+    gap: 2px;
+  }
+  .cb-task-bars i {
+    border-radius: 4px;
+  }
+  .cb-share-legend {
+    gap: 4px;
+  }
+  .cb-share-legend > span {
+    gap: 4px;
+  }
+  .cb-rings {
+    width: 55%;
+    right: 0;
+  }
+}
+@media (max-width:520px) {
+  .cb-home .cb-page:has(.lower[data-prioritize=true]) {
+    display: flex;
+    flex-direction: column;
+  }
+  .cb-home .cb-page:has(.lower[data-prioritize=true]) .lower {
+    display: contents;
+  }
+  .cb-home .cb-page:has(.lower[data-prioritize=true]) .panel:last-child {
+    order: -1;
+  }
+  .cb-home .cb-page:has(.lower[data-prioritize=true]) .panel:first-child {
+    order: 2;
+  }
+  .cb-share-legend {
+    width: 55%;
+    gap: 4px;
+  }
+  .cb-share-legend > span {
+    position: relative;
+    display: flex;
+    line-height: 13px;
+    gap: 3px;
+  }
+  .cb-share-legend i {
+    display: inline-block;
+    width: 4px;
+    height: 4px;
+  }
+  .cb-share-legend b {
+    font-size: 10px;
+  }
+  .cb-share-legend {
+    align-self: flex-start;
+  }
+  .cb-source-dial .cb-rings {
+    width: 44%;
+    right: -1%;
+    bottom: 2%;
+  }
+  .cb-share-legend i,
+  .cb-rings {
+    flex: none;
+  }
+  .cb-home .panel {
+    padding: 13px 14px 5px;
+  }
+  .cb-home .ptitle h2 {
+    font-size: 16px;
+  }
+}
+@media (max-width:367px) {
+  .cb-home {
+    --dial-pad: 10px;
+  }
+  .cb-home .headline h1 {
+    font-size: 16px;
+  }
+  .cb-home .period button {
+    padding: 0 4px;
+    min-width: 30px;
+  }
+  .cb-dial {
+    height: 156px;
+  }
+  .cb-home .icon {
+    width: 26px;
+  }
+  .cb-share-legend {
+    width: 62%;
+  }
+  .cb-source-dial .cb-rings {
+    width: 39%;
+  }
+}

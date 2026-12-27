@@ -36,6 +36,16 @@ function paste(editor: Element, text: string, files: File[] = []) {
 }
 
 describe("MarkdownComposer", () => {
+  it("restores a failed submission without emitting a stale empty edit when re-enabled", () => {
+    const view = renderEditor({ disabled: true });
+    expect(view.props.onChange, "initial mount").not.toHaveBeenCalled();
+    act(() => view.root.render(<MarkdownComposer {...view.props} disabled={false} value="保留这条草稿" />));
+    expect(view.host.querySelector("[contenteditable=true]")?.textContent).toBe("保留这条草稿");
+    expect(view.props.onChange).not.toHaveBeenCalled();
+    act(() => view.root.unmount());
+    view.host.remove();
+  });
+
   it("renders supported Markdown as rich editable content", () => {
     const view = renderEditor({ value: "# 标题\n\n- [x] 完成" });
 

@@ -3,7 +3,7 @@ import "./resource-pages.css";
 import "./agent-distribution.css";
 import { BrandAgentIcon } from "@/components/brand-agent-icon";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { BookOpen, Boxes, Check, ChevronDown, CircleAlert, RefreshCw, LoaderCircle, Pencil, Plug, Plus, Stethoscope, Trash2, X, Zap } from "lucide-react";
+import { BookOpen, Boxes, Check, ChevronDown, CircleAlert, RefreshCw, LoaderCircle, Pencil, Plug, Plus, Stethoscope, Trash2, X, Zap } from "@/components/icons";
 import { api, request } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { TaskError, TaskField, TaskSelect, taskDate, taskInputClass, useTaskResource } from "@/components/task-ui";
@@ -170,7 +170,11 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    let live = true;
+    queueMicrotask(() => { if (live) void load(); });
+    return () => { live = false; };
+  }, [load]);
 
   const agentCards = agents.filter((agent) => agent.setup_manifest);
   const effectiveDefaultAgent = agents.find((agent) => agent.agent_id === effectiveDefaultAgentId) ?? null;
@@ -375,7 +379,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
     {decision}
     <header className="resource-heading">
       <div><h1 className="font-brand text-xl font-normal tracking-tight text-ink">Agent 与模型</h1>
-        <p className="mt-1 text-sm leading-6 text-muted">选择新会话默认使用的 Agent，管理 Pi 模型和阅读偏好。</p></div>
+        <p className="mt-1 text-sm leading-6 text-muted">管理本机可用的 Agent、默认模型与阅读偏好。</p></div>
       {section === "agents" && <button className="inline-flex min-h-9 items-center gap-2 rounded-lg border border-line-strong px-3 text-sm text-ink hover:bg-surface-soft" disabled={agentAction !== null} onClick={() => void detectAllAgents()} type="button">
         <RefreshCw className={cn("size-3.5", agentAction?.id === "*" && "motion-safe:animate-spin")} />
         {agentAction?.id === "*" ? "检测中…" : "检测全部"}
@@ -407,13 +411,13 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
               默认 Agent 当前不可用{effectiveDefaultAgent ? ` · 正在使用 ${effectiveDefaultAgent.display_name}` : ""}
             </span>
           )}
-          <span>{agentCards.filter(agent => agent.setup?.runtime === "healthy").length} / {agentCards.length} 运行正常</span>
+          <span>{agentCards.filter(agent => agent.status === "healthy").length} / {agentCards.length} 可用</span>
           <span className="agent-readiness" aria-hidden="true">
-            {agentCards.map(agent=><i key={agent.agent_id} data-ready={agent.setup?.runtime === "healthy"}/>)}
+            {agentCards.map(agent=><i key={agent.agent_id} data-ready={agent.status === "healthy"}/>)}
           </span>
         </div>
       </div>
-      <div className="resource-list divide-y divide-line">
+      <div className="cb-agent-cards">
         {!agentCards.length && <p className="p-8 text-center text-sm text-muted">还没有可管理的 Agent。请检查 Runner 连接并重新检测。</p>}
         {agentCards.map((agent) => {
           const setup = agent.setup;
@@ -440,7 +444,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
               <div className="agent-readout" aria-label={manifest.display_name+" 状态"}>
                 <span data-state={setup?.installation} title={setupInstallationLabel(setup)}>{setup?.installation==="installed"?"已安装":setupInstallationLabel(setup)}</span>
                 <span data-state={setup?.configuration}>{setupConfigurationLabel(setup)}</span>
-                <span data-state={setup?.runtime}>{setupRuntimeLabel(setup)}</span>
+                <span data-state={agent.status}>{agent.status === "needs_setup" ? "尚未就绪" : setupRuntimeLabel(setup)}</span>
               </div>
               <div className="resource-agent-actions">
                 <button className="agent-detect" disabled={agentAction !== null} onClick={() => void detectAgent(agent)}

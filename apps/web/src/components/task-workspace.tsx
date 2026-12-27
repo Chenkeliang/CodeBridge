@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { BellRing, CalendarClock, Laptop, Send } from "lucide-react";
+import { BellRing, CalendarClock, Laptop, Send } from "@/components/icons";
 import { AgentTasksPage, type TaskLocation } from "@/components/agent-tasks-page";
 import { ManagementPage, moveResourceFocus } from "@/components/management-page";
 
@@ -11,15 +11,15 @@ const tabs = [
 ] as const;
 export type TaskTab = (typeof tabs)[number]["id"];
 
-export function TaskWorkspace({ initial, initialTab, onNotify, onOpenSession }: {
+export function TaskWorkspace({ initial, initialTab, onNotify, onOpenSession, onScheduleSettings, onDirtyChange }: {
+  onScheduleSettings?: () => void; onDirtyChange?: (dirty: boolean) => void;
   initialTab?: TaskTab; initial?: TaskLocation | null;
   onNotify: (message: string, kind?: "info" | "error") => void; onOpenSession: (id: string) => Promise<void>;
 }) {
   const [tab, setTab] = useState<TaskTab>(initial ? "agent" : initialTab ?? "agent");
   const [agentCount, setAgentCount] = useState<number>();
   const [counts, setCounts] = useState<Record<Exclude<TaskTab, "agent">, number>>();
-  return <section aria-label="任务工作区" className="resource-tasks flex min-h-0 flex-1 flex-col">
-    <nav aria-label="任务类型">
+  const navigation = <nav aria-label="任务类型">
       <div className="resource-task-tabs" onKeyDown={moveResourceFocus}>
         {tabs.map(({ id, label, icon: Icon }) => {
           const count = id === "agent" ? agentCount : counts?.[id];
@@ -28,9 +28,10 @@ export function TaskWorkspace({ initial, initialTab, onNotify, onOpenSession }: 
           </button>;
         })}
       </div>
-    </nav>
+    </nav>;
+  return <section aria-label="任务工作区" className="resource-tasks flex min-h-0 flex-1 flex-col">
     {tab === "agent"
-      ? <AgentTasksPage initial={initial} onCount={setAgentCount} onNotify={onNotify} onOpenSession={onOpenSession} />
-      : <ManagementPage area="tasks" taskTab={tab} key={tab} onCounts={setCounts} onNotify={onNotify} onOpenSession={onOpenSession} />}
+      ? <AgentTasksPage navigation={navigation} onScheduleSettings={onScheduleSettings} onDirtyChange={onDirtyChange} initial={initial} onCount={setAgentCount} onNotify={onNotify} onOpenSession={onOpenSession} />
+      : <ManagementPage navigation={navigation} area="tasks" taskTab={tab} key={tab} onCounts={setCounts} onNotify={onNotify} onOpenSession={onOpenSession} />}
   </section>;
 }

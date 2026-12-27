@@ -1,7 +1,7 @@
 import "./resource-pages.css";
 import "./collaboration-page.css";
 import { useCallback, useState } from "react";
-import { ArrowLeft, ArrowUpRight, BookOpen, ChevronRight, Clock, History, RefreshCw, ShieldCheck, Users } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, BookOpen, ChevronRight, Clock, History, RefreshCw, ShieldCheck, Users } from "@/components/icons";
 import { api, request } from "@/lib/api";
 import { Button } from "./ui/button";
 import { useDecision } from "./decision-dialog";

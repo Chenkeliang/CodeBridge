@@ -4,7 +4,8 @@ import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
-import { Check, ChevronDown, Circle, FileText, LoaderCircle, ShieldAlert, Terminal, Wrench, X } from "lucide-react";
+import { Check, ChevronDown, Circle, FileText, LoaderCircle, ShieldAlert, Terminal, Wrench, X } from "@/components/icons";
+import { Mascot } from "./pixel-mark";
 import { MermaidDiagram } from "@/components/mermaid-diagram";
 import { Button } from "@/components/ui/button";
 import { describeTool, type ApprovalProjection, type ConversationProjection, type ToolProjection, type WorkProjection } from "@/lib/events";
@@ -177,5 +178,9 @@ function highlightCode(source: string): ReactNode[] {
 }
 
 export function LoadingConversation() {
-  return <div className="grid gap-5" aria-label="正在加载 Session"><div className={cn("skeleton-pixel h-3 w-24 animate-pulse rounded", "bg-surface-soft")} /><div className={cn("skeleton-pixel h-16 w-2/3 animate-pulse rounded-lg", "bg-surface-soft")} /><div className={cn("skeleton-pixel ml-auto h-12 w-1/2 animate-pulse rounded-lg", "bg-surface-soft")} /></div>;
+  return <div className="cb-loading-thread" role="status" aria-label="正在加载 Session">
+    <Mascot pose="work"/>
+    <span>正在读取会话</span>
+    <i aria-hidden="true"/>
+  </div>;
 }
