@@ -21,6 +21,7 @@ import subprocess
 import tarfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import urllib.parse
 import uuid
@@ -43,6 +44,28 @@ class DeployError(Exception):
 
 ACP_INSTANCE = "acp-instance-v1"
 SLACK_DM = "slack-dm-v1"
+
+
+def launch_directory(plist, component):
+    """Managed releases set a cwd. Initial launchd installs use an absolute CLI."""
+    if not isinstance(plist, dict):
+        return None
+    if "WorkingDirectory" in plist:
+        value = plist["WorkingDirectory"]
+        return value if isinstance(value, str) and Path(value).is_absolute() else None
+    args = plist.get("ProgramArguments")
+    if not isinstance(args, list) or len(args) < 2 or not isinstance(args[1], str):
+        return None
+    if component == "bridge" and args[2:3] != ["start"]:
+        return None
+    tail = {"bridge": "apps/bridge/dist/cli.js", "runner": "packages/runner-host/dist/cli.js"}[component]
+    entry = Path(args[1])
+    if not entry.is_absolute() or entry.parts[-4:] != Path(tail).parts or not entry.is_file():
+        return None
+    root = entry.parents[3]
+    if entry.resolve() != root.resolve() / tail or not (root / "package.json").is_file():
+        return None
+    return str(root)
 
 
 def runtime_readers(app):
@@ -124,6 +147,8 @@ class Adapter:
                 raw = response.read()
                 return json.loads(raw) if raw else {}
         except Exception as error:
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
             endpoint = urllib.parse.urlsplit(url)
             target = (endpoint.hostname or "") + (":" + str(endpoint.port) if endpoint.port else "") + endpoint.path
             reason = "HTTP " + str(error.code) if getattr(error, "code", None) else type(error).__name__
@@ -497,26 +522,38 @@ class Deployer:
         base = "http://127.0.0.1:" + str(self.c.get("apiPort", 19790))
         token = self.secret(self.c["runnerToken"])
         result = self.a.http(base + "/deploy/readiness", token)
+        initial_slack = None
         if self.c.get("localEnabled") is True:
             if result.get("ok") is not True:
                 raise DeployError("Bridge not ready")
             # Verify the release currently selected by launchd, including when the
             # old two-channel build is checked before a switch or after rollback.
             try:
-                app = plistlib.loads(Path(self.c["bridgePlist"]).read_bytes())["WorkingDirectory"]
+                plist = plistlib.loads(Path(self.c["bridgePlist"]).read_bytes())
+                app = launch_directory(plist, "bridge")
             except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException):
                 raise DeployError("cannot identify active Bridge for channel readiness") from None
-            if not isinstance(app, str) or not Path(app).is_absolute():
+            if not app:
                 raise DeployError("cannot identify active Bridge for channel readiness")
-            expected = {"feishu", "telegram"}
-            if SLACK_DM in runtime_readers(app):
-                expected.add("slack")
             response = self.a.http(base + "/v1/management/connections", token)
             channels = response.get("channels") if isinstance(response, dict) else None
-            if (not isinstance(channels, list) or len(channels) != len(expected)
-                    or not all(isinstance(item, dict) and isinstance(item.get("channel"), str)
-                               and isinstance(item.get("configured"), bool) for item in channels)
-                    or {item["channel"] for item in channels} != expected):
+            if not isinstance(channels, list) or not all(
+                    isinstance(item, dict) and isinstance(item.get("channel"), str)
+                    and isinstance(item.get("configured"), bool) for item in channels):
+                raise DeployError("invalid channel readiness response")
+            reported = {item["channel"] for item in channels}
+            expected = {"feishu", "telegram"}
+            # A bootstrap checkout can advance while its old process is running.
+            # Observe the live protocol first. Check disk agreement before draining.
+            if ("WorkingDirectory" not in plist and not release_id
+                    and result.get("releaseId") == result.get("commit") == "bootstrap"):
+                initial_slack = "slack" in reported
+                has_slack = initial_slack
+            else:
+                has_slack = SLACK_DM in runtime_readers(app)
+            if has_slack:
+                expected.add("slack")
+            if len(channels) != len(expected) or reported != expected:
                 raise DeployError("invalid channel readiness response")
             for channel in channels:
                 if channel["channel"] == "slack":
@@ -549,6 +586,7 @@ class Deployer:
         runner = self.a.http(self.c.get("runnerUrl", "http://127.0.0.1:19789").rstrip("/") + "/health", token)
         if runner.get("ok") is not True:
             raise DeployError("Runner not ready")
+        return initial_slack
 
     def verify(self, release_id=None, commit=None):
         deadline = time.monotonic() + self.c.get("readinessTimeoutSec", 90)
@@ -556,16 +594,16 @@ class Deployer:
         last_error = "no successful health sample"
         while time.monotonic() < deadline:
             try:
-                self.health(release_id, commit)
+                initial_slack = self.health(release_id, commit)
                 bridge_pid = self.pid()
                 runner_pid = self.pid("runner")
-                pid = (bridge_pid, runner_pid)
+                pid = (bridge_pid, runner_pid, initial_slack)
                 if not bridge_pid or not runner_pid:
                     raise DeployError("Bridge PID missing")
                 if pid != previous_pid:
                     stable_since, previous_pid = time.monotonic(), pid
                 if time.monotonic() - stable_since >= self.c.get("stabilitySec", 10):
-                    return
+                    return initial_slack
                 last_error = "processes did not remain stable for " + str(self.c.get("stabilitySec", 10)) + " seconds"
             except DeployError as error:
                 last_error = str(error)
@@ -613,7 +651,10 @@ class Deployer:
         if file.is_symlink() or not file.is_file():
             raise DeployError("runtime configuration is not a regular file")
         current = plistlib.loads(Path(self.c["bridgePlist"]).read_bytes())
-        parser = Path(current["WorkingDirectory"]) / "packages/core/node_modules/yaml"
+        directory = launch_directory(current, "bridge")
+        if not directory:
+            raise DeployError("cannot identify active Bridge for runtime configuration")
+        parser = Path(directory) / "packages/core/node_modules/yaml"
         script = """
           const doc = require(process.argv[1]).parse(require('node:fs').readFileSync(process.argv[2], 'utf8')) ?? {};
           if (typeof doc !== 'object' || Array.isArray(doc) ||
@@ -697,6 +738,9 @@ class Deployer:
         journal = self.data / "slack.sqlite"
         if journal.exists() or journal.is_symlink():
             with read_state(journal) as db:
+                if columns(db, "pairing") and db.execute("SELECT 1 FROM pairing LIMIT 1").fetchone():
+                    required.add(SLACK_DM)
+                    agent(config.get("slackAgent"))
                 if db.execute("SELECT 1 FROM inbox WHERE state NOT IN ('complete','rejected','revoked','cancelled') LIMIT 1").fetchone():
                     required.add(SLACK_DM)
                 if columns(db,"parts") and db.execute("SELECT 1 FROM parts WHERE state IN ('unknown','sending') LIMIT 1").fetchone():
@@ -716,22 +760,67 @@ class Deployer:
             if missing:
                 raise DeployError(name + " cannot restore pending runtime scope: " + ", ".join(sorted(missing)))
 
+    def initial_program(self, plist, directory):
+        # The first install is a mutable checkout. Git excludes the compiled CLI,
+        # so the commit alone cannot prove that the original entry is still there.
+        git = [self.c.get("gitPath", "/usr/bin/git"), "-C", directory]
+        if self.a.command([*git, "status", "--porcelain"]).strip():
+            raise DeployError("running source baseline unknown: initial checkout has uncommitted files")
+        commit = self.a.command([*git, "rev-parse", "--verify", "HEAD^{commit}"]).decode().strip()
+        if not commit:
+            raise DeployError("running source baseline unknown")
+        entry = Path(plist["ProgramArguments"][1])
+        return {"root": str(Path(directory).resolve()), "commit": commit,
+                "entry": hashlib.sha256(entry.read_bytes()).hexdigest()}
+
     def require_rollback_readers(self, job):
-        previous = plistlib.loads(Path(job["previousPlist"]).read_bytes())
-        app = previous.get("WorkingDirectory")
+        def previous_directory(name, component):
+            plist = plistlib.loads(Path(name).read_bytes())
+            directory = launch_directory(plist, component)
+            if not directory:
+                raise DeployError("rollback target unavailable: " + component)
+            pinned = job.get("initialPrograms", {}).get(component)
+            if "WorkingDirectory" not in plist or pinned:
+                if not pinned or "WorkingDirectory" in plist or self.initial_program(plist, directory) != pinned:
+                    raise DeployError("rollback target changed: " + component)
+            return directory
+
+        app = previous_directory(job["previousPlist"], "bridge")
         self.require_task_features(app)
-        runner = job.get("previousRunnerPlist") or self.c.get("runnerPlist")
-        directory = plistlib.loads(Path(runner).read_bytes()).get("WorkingDirectory", "") if runner else None
+        runner = job.get("previousRunnerPlist")
+        if runner:
+            directory = previous_directory(runner, "runner")
+        elif self.c.get("runnerPlist"):
+            # An unknown current Runner is an old reader, never permission to skip its check.
+            directory = launch_directory(plistlib.loads(Path(self.c["runnerPlist"]).read_bytes()), "runner") or ""
+        else:
+            directory = None
         self.require_runtime_readers(app, directory)
 
+    def check_initial_channels(self, job, plist):
+        if "initialSlack" not in job:
+            return
+        directory = launch_directory(plist, "bridge")
+        if (not directory or "WorkingDirectory" in plist or
+                (SLACK_DM in runtime_readers(directory)) != job["initialSlack"]):
+            raise DeployError("initial checkout no longer matches the running Bridge; restore it and use a separate release source")
+
     def compatible(self, job, old):
+        self.check_initial_channels(job, old)
         env = old.get("EnvironmentVariables", {})
         baseline = env.get("CODEBRIDGE_RELEASE_COMMIT")
-        if not baseline:
-            directory = old.get("WorkingDirectory")
+        if not baseline or ("WorkingDirectory" not in old and "ProgramArguments" in old):
+            directory = launch_directory(old, "bridge")
             if not directory:
                 raise DeployError("running source baseline unknown")
-            baseline = self.a.command([self.c.get("gitPath", "/usr/bin/git"), "-C", directory, "rev-parse", "HEAD"]).decode().strip()
+            if "WorkingDirectory" not in old:
+                program = self.initial_program(old, directory)
+                if baseline and baseline != program["commit"]:
+                    raise DeployError("running source baseline unknown: initial checkout has changed")
+                job.setdefault("initialPrograms", {})["bridge"] = program
+                baseline = program["commit"]
+            else:
+                baseline = self.a.command([self.c.get("gitPath", "/usr/bin/git"), "-C", directory, "rev-parse", "HEAD"]).decode().strip()
         source_baseline = self.c.get("sourceBaseline")
         if source_baseline is not None:
             if (not isinstance(source_baseline, dict) or set(source_baseline) != {"deployedCommit", "sourceCommit"}
@@ -807,6 +896,11 @@ class Deployer:
         if self.c.get("runnerPlist"):
             runner = plistlib.loads(Path(self.c["runnerPlist"]).read_bytes())
             args = runner.get("ProgramArguments", [])
+            if "WorkingDirectory" not in runner:
+                original = launch_directory(runner, "runner")
+                if not original:
+                    raise DeployError("running Runner baseline unknown")
+                job.setdefault("initialPrograms", {})["runner"] = self.initial_program(runner, original)
             directory = Path(runner.get("WorkingDirectory", "/")).resolve()
             releases = self.root / "releases"
             frozen = (directory.name == "app" and directory.parent.parent == releases
@@ -844,7 +938,10 @@ class Deployer:
                             raise DeployError("candidate loses a verified ACP compaction profile")
             if not job.get("manualRollback"):
                 current = self.state["jobs"].get(self.state["current"], {})
-                self.verify(current.get("id"), current.get("commit"))
+                initial_slack = self.verify(current.get("id"), current.get("commit"))
+                if isinstance(initial_slack, bool):
+                    job["initialSlack"] = initial_slack
+                    self.check_initial_channels(job, plistlib.loads(Path(self.c["bridgePlist"]).read_bytes()))
             self.drain(job)
             with self.mutex:
                 self.abort(job)

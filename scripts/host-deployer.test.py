@@ -265,6 +265,24 @@ class Tests(unittest.TestCase):
         self.assertTrue((self.d.root / "maintenance.json").exists())
         self.assertFalse(any("bootout" in command for command in self.fake.calls))
 
+    def test_paused_slack_pairing_and_its_agent_survive_until_explicit_revocation(self):
+        self.slack_journal("complete")
+        config = {"slack": False, "slackAgent": "acp-work", "legacy": []}
+        with contextlib.closing(sqlite3.connect(self.data / "slack.sqlite")) as db, \
+                patch.object(self.d, "runtime_config", return_value=config):
+            db.executescript("CREATE TABLE pairing (slot INTEGER PRIMARY KEY); INSERT INTO pairing VALUES(1);")
+            self.assertEqual(self.d.required_runtime_features(), {m.SLACK_DM, m.ACP_INSTANCE})
+            with self.assertRaisesRegex(m.DeployError, m.ACP_INSTANCE):
+                self.d.require_runtime_readers(self.runtime_release(m.SLACK_DM))
+            config["slackAgent"] = "codex"
+            self.assertEqual(self.d.required_runtime_features(), {m.SLACK_DM})
+            with self.assertRaisesRegex(m.DeployError, m.SLACK_DM):
+                self.d.require_runtime_readers(self.runtime_release())
+            self.assertEqual(db.execute("SELECT count(*) FROM pairing").fetchone()[0], 1)
+            db.execute("DELETE FROM pairing")
+            db.commit()
+            self.assertEqual(self.d.required_runtime_features(), set())
+
     def test_followup_payload_requires_a_declared_reader_without_changing_data(self):
         database = self.data / "agent-tasks.sqlite"
         with contextlib.closing(sqlite3.connect(database)) as db:
@@ -472,9 +490,11 @@ class Tests(unittest.TestCase):
 
     def test_http_error_identifies_endpoint_without_token_or_query(self):
         url = "http://127.0.0.1:19790/deploy/readiness?secret=hidden-query"
-        with patch.object(urllib.request, "urlopen", side_effect=urllib.error.HTTPError(url, 401, "unauthorized", {}, None)):
+        failure = urllib.error.HTTPError(url, 401, "unauthorized", {}, io.BytesIO(b"hidden"))
+        with patch.object(urllib.request, "urlopen", side_effect=failure):
             with self.assertRaises(m.DeployError) as caught:
                 m.Adapter().http(url, "hidden-token")
+        self.assertTrue(failure.closed)
         self.assertIn("127.0.0.1:19790/deploy/readiness", str(caught.exception))
         self.assertIn("401", str(caught.exception))
         self.assertNotIn("hidden", str(caught.exception))
@@ -567,7 +587,11 @@ class Tests(unittest.TestCase):
     def test_shared_runtime_switch_restores_both_plists(self):
         self.d.prepare(self.job)
         runner_path = self.root / "runner.plist"
-        runner_path.write_bytes(plistlib.dumps({"ProgramArguments": ["/bin/sh", "old-runner.js", "--port", "19789"]}))
+        old_runner = self.source / "packages/runner-host/dist/cli.js"
+        old_runner.parent.mkdir(parents=True)
+        old_runner.write_text("original runner")
+        (self.source / "package.json").write_text("{}")
+        runner_path.write_bytes(plistlib.dumps({"ProgramArguments": ["/bin/sh", str(old_runner), "--port", "19789"]}))
         self.config["runnerPlist"] = str(runner_path)
         output = Path(self.job["app"]) / "packages/runner-host/dist/cli.js"
         output.parent.mkdir(parents=True)
@@ -734,6 +758,36 @@ class Tests(unittest.TestCase):
         self.runtime_release()
         self.check_channels(feishu, telegram)
 
+    def test_mutable_bootstrap_separates_live_health_from_a_changed_disk_baseline(self):
+        self.config["localEnabled"] = True
+        self.runtime_release(m.SLACK_DM)
+        entry = self.source / "apps/bridge/dist/cli.js"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("fixture")
+        old = {"ProgramArguments": ["/usr/bin/node", str(entry), "start"]}
+        self.plist.write_bytes(plistlib.dumps(old))
+        live = [{"channel": name, "configured": False, "connected": False} for name in ("feishu", "telegram")]
+        def http(url, token, data=None):
+            if url.endswith("/deploy/readiness"):
+                return {"ok": True, "releaseId": "bootstrap", "commit": "bootstrap"}
+            return {"channels": live} if url.endswith("/connections") else {"ok": True}
+        with patch.object(self.fake, "http", side_effect=http), patch.object(self.d, "drain") as drain:
+            # The process still speaks the old contract even though HEAD was updated.
+            self.d.health()
+            self.d.publish(self.job)
+            drain.assert_not_called()
+            self.assertEqual(self.job["state"], "failed")
+            self.assertIn("initial checkout", self.job["error"])
+            self.assertFalse((self.d.root / "maintenance.json").exists())
+            self.assertFalse(any("bootout" in command for command in self.fake.calls))
+            # The current launch contract is checked again before replacing plists.
+            live.append({"channel":"slack", "configured":False, "enabled":False, "connected":False})
+            observed = self.d.verify()
+            self.assertIs(observed, True)
+            self.runtime_release()
+            with self.assertRaisesRegex(m.DeployError, "initial checkout"):
+                self.d.compatible(dict(self.job, initialSlack=observed, commit="candidate"), old)
+
     def test_health_accepts_the_compiled_bridge_directory_with_slack_off(self):
         # The producer and consumer used to pass separate tests with incompatible
         # channel counts. Exercise the actual registry and release feature list.
@@ -763,6 +817,94 @@ class Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.check_channels(*json.loads(result.stdout)["channels"])
         self.assertFalse((self.data / "slack.sqlite").exists())
+
+    def test_first_install_uses_the_launchd_entrypoint_when_no_working_directory_is_set(self):
+        # scripts/start.sh writes absolute CLI arguments for both components.
+        repo = Path(__file__).resolve().parents[1]
+        self.config["nodePath"] = node = shutil.which("node")
+        bridge = {"ProgramArguments": [node, str(repo / "apps/bridge/dist/cli.js"), "start"]}
+        runner = {"ProgramArguments": [node, str(repo / "packages/runner-host/dist/cli.js")]}
+        self.plist.write_bytes(plistlib.dumps(bridge))
+        runner_path = self.root / "runner.plist"
+        runner_path.write_bytes(plistlib.dumps(runner))
+        self.config["runnerPlist"] = str(runner_path)
+        (self.data / "config.yaml").write_text("slack: { enabled: true, agentId: codex }\n")
+        self.check_channels(
+            {"channel": "feishu", "configured": False, "connected": False},
+            {"channel": "telegram", "configured": False, "connected": False},
+            {"channel": "slack", "configured": True, "connected": True, "enabled": True,
+             "bindingStored": False, "installationVerified": True},
+        )
+        self.assertEqual(self.d.required_runtime_features(), {m.SLACK_DM})
+        self.job.update(app=str(repo), commit="abc123", previousPlist=str(self.plist))
+        self.d.compatible(self.job, bridge)
+        self.assertTrue(self.job["restartRunner"])
+        self.d.require_rollback_readers(self.job)
+        self.assertEqual(plistlib.loads(self.plist.read_bytes()), bridge)
+        with patch.object(self.fake, "command", return_value=b" M local.ts\n"):
+            with self.assertRaisesRegex(m.DeployError, "initial checkout has uncommitted files"):
+                self.d.compatible(self.job, bridge)
+
+    def test_unidentified_program_is_not_treated_as_the_release_source(self):
+        real = Path(__file__).resolve().parents[1] / "apps/bridge/dist/cli.js"
+        self.runtime_release()
+        substituted = self.source / "apps/bridge/dist/cli.js"
+        substituted.parent.mkdir(parents=True)
+        substituted.symlink_to(real)
+        for args in ([], ["node", "apps/bridge/dist/cli.js", "start"],
+                     ["node", str(self.source / "other/cli.js"), "start"],
+                     ["node", str(self.root / "missing/apps/bridge/dist/cli.js"), "start"],
+                     ["node", str(substituted), "start"], ["node", str(real), "init"],
+                     ["node", str(Path(__file__).resolve().parents[1] / "packages/runner-host/dist/cli.js")]):
+            with self.subTest(args=args):
+                bridge = {"ProgramArguments": args}
+                self.plist.write_bytes(plistlib.dumps(bridge))
+                with self.assertRaisesRegex(m.DeployError, "cannot identify"):
+                    self.check_channels()
+                with self.assertRaisesRegex(m.DeployError, "baseline unknown"):
+                    self.d.compatible(self.job, bridge)
+
+    def test_initial_rollback_rechecks_both_original_programs_before_any_switch(self):
+        (self.source / "package.json").write_text("{}")
+        bridge = self.source / "apps/bridge/dist/cli.js"
+        runner = self.source / "packages/runner-host/dist/cli.js"
+        for file in (bridge, runner):
+            file.parent.mkdir(parents=True)
+            file.write_text("original")
+        old = {"ProgramArguments": ["/usr/bin/node", str(bridge), "start"]}
+        previous = self.root / "previous.plist"
+        previous.write_bytes(plistlib.dumps(old))
+        previous_runner = self.root / "previous-runner.plist"
+        previous_runner.write_bytes(plistlib.dumps({"ProgramArguments": ["/Applications/Runner Helper", str(runner)]}))
+        self.config["runnerPlist"] = str(previous_runner)
+        self.job.update(commit="candidate", app=str(self.source), previousPlist=str(previous),
+                        previousRunnerPlist=str(previous_runner))
+        self.d.compatible(self.job, old)
+        self.d.require_rollback_readers(self.job)
+        self.job["state"] = "published"
+        self.d.state["current"] = self.job["id"]
+        saved = self.plist.read_bytes()
+        for file in (bridge, runner):
+            for reason in ("missing", "replaced"):
+                with self.subTest(program=file.name, reason=reason):
+                    if reason == "missing":
+                        file.unlink()
+                    else:
+                        file.write_text("different")
+                    with patch.object(threading.Thread, "start"), self.assertRaisesRegex(m.DeployError, "rollback"):
+                        self.d.command({"action":"rollback", "actorId":"owner", "chatId":"chat", "messageId":"restore"})
+                    file.write_text("original")
+                    self.assertEqual(self.plist.read_bytes(), saved)
+                    self.assertFalse((self.d.root / "maintenance.json").exists())
+        original = self.fake.command
+        def moved(args, **kwargs):
+            return b"othercommit" if "rev-parse" in args else original(args, **kwargs)
+        with patch.object(self.fake, "command", side_effect=moved):
+            self.d.rollback(self.job)
+        self.assertEqual(self.job["state"], "recovery_failed")
+        self.assertEqual(self.plist.read_bytes(), saved)
+        self.assertTrue((self.d.root / "maintenance.json").exists())
+        self.assertFalse(any("bootout" in args for args in self.fake.calls))
 
     def test_channel_readiness_rejects_missing_duplicate_and_unhealthy_connections(self):
         self.runtime_release(m.SLACK_DM)
