@@ -500,13 +500,45 @@ class Deployer:
         if self.c.get("localEnabled") is True:
             if result.get("ok") is not True:
                 raise DeployError("Bridge not ready")
-            channels = self.a.http(base + "/v1/management/connections", token).get("channels")
-            if (not isinstance(channels, list) or not all(isinstance(item, dict)
-                    and item.get("channel") in ("feishu", "telegram") for item in channels)
-                    or {item.get("channel") for item in channels} != {"feishu", "telegram"} or len(channels) != 2
-                    or not all(isinstance(item.get("configured"), bool) for item in channels)):
+            # Verify the release currently selected by launchd, including when the
+            # old two-channel build is checked before a switch or after rollback.
+            try:
+                app = plistlib.loads(Path(self.c["bridgePlist"]).read_bytes())["WorkingDirectory"]
+            except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException):
+                raise DeployError("cannot identify active Bridge for channel readiness") from None
+            if not isinstance(app, str) or not Path(app).is_absolute():
+                raise DeployError("cannot identify active Bridge for channel readiness")
+            expected = {"feishu", "telegram"}
+            if SLACK_DM in runtime_readers(app):
+                expected.add("slack")
+            response = self.a.http(base + "/v1/management/connections", token)
+            channels = response.get("channels") if isinstance(response, dict) else None
+            if (not isinstance(channels, list) or len(channels) != len(expected)
+                    or not all(isinstance(item, dict) and isinstance(item.get("channel"), str)
+                               and isinstance(item.get("configured"), bool) for item in channels)
+                    or {item["channel"] for item in channels} != expected):
                 raise DeployError("invalid channel readiness response")
             for channel in channels:
+                if channel["channel"] == "slack":
+                    # Saving credentials and enabling a Socket are distinct actions.
+                    if not isinstance(channel.get("enabled"), bool) or not isinstance(channel.get("connected"), bool):
+                        raise DeployError("invalid slack readiness response")
+                    if not channel["enabled"]:
+                        if channel["connected"]:
+                            raise DeployError("paused slack is still connected")
+                        continue
+                    if not channel["configured"] or not channel["connected"]:
+                        raise DeployError("slack disconnected")
+                    # An unpaired installation may be waiting for its first DM.
+                    # An existing pairing must survive with the same verified scope.
+                    bound, peer = channel.get("bindingStored"), channel.get("paired")
+                    if (not isinstance(bound, bool) or not isinstance(channel.get("installationVerified"), bool)
+                            or (not bound and peer is not None)):
+                        raise DeployError("invalid slack binding response")
+                    if bound and (not channel["installationVerified"] or not isinstance(peer, dict)
+                                  or not all(isinstance(peer.get(k), str) and peer[k] for k in ("user", "dm"))):
+                        raise DeployError("slack binding not ready")
+                    continue
                 if channel["configured"] and channel.get("connected") is not True:
                     raise DeployError(channel["channel"] + " disconnected")
         elif result.get("ok") is not True or result.get("feishuConnected") is not True:

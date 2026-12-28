@@ -8,6 +8,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import sqlite3
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -699,6 +700,91 @@ class Tests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             worker.join()
+
+    def check_channels(self, *channels):
+        self.config["localEnabled"] = True
+        original = self.fake.http
+
+        def http(url, token, data=None):
+            if url.endswith("/v1/management/connections"):
+                return {"channels": list(channels)}
+            return original(url, token, data)
+
+        with patch.object(self.fake, "http", side_effect=http):
+            self.d.health("release", "abc123")
+
+    def test_channel_readiness_tracks_the_running_version_even_on_rollback(self):
+        feishu = {"channel": "feishu", "configured": True, "connected": True}
+        telegram = {"channel": "telegram", "configured": False, "connected": False}
+        slack = {"channel": "slack", "configured": False, "enabled": False, "connected": False,
+                 "bindingStored": False, "installationVerified": False}
+        self.runtime_release()
+        self.check_channels(feishu, telegram)
+        with self.assertRaises(m.DeployError):
+            self.check_channels(feishu, telegram, slack)
+        self.runtime_release(m.SLACK_DM)
+        self.check_channels(feishu, telegram, slack)
+        self.check_channels(dict(slack, configured=True), telegram, feishu)
+        self.check_channels(feishu, telegram, dict(slack, configured=True, enabled=True,
+                                                   connected=True, installationVerified=True))
+        self.check_channels(feishu, telegram, dict(slack, configured=True, enabled=True, connected=True))
+        self.check_channels(feishu, telegram, dict(slack, configured=True, enabled=True,
+                                                   connected=True, installationVerified=True,
+                                                   bindingStored=True, paired={"user": "fixture", "dm": "example"}))
+        self.runtime_release()
+        self.check_channels(feishu, telegram)
+
+    def test_health_accepts_the_compiled_bridge_directory_with_slack_off(self):
+        # The producer and consumer used to pass separate tests with incompatible
+        # channel counts. Exercise the actual registry and release feature list.
+        repo = Path(__file__).resolve().parents[1]
+        self.plist.write_bytes(plistlib.dumps({"WorkingDirectory": str(repo)}))
+        script = """
+          import {defaultConfig} from '@codebridge/core';
+          import {Hono} from 'hono';
+          import {ChannelConnections} from './dist/channel-connections.js';
+          import {ConnectionDirectory, SlackControl} from './dist/connection-directory.js';
+          import {SlackService} from './dist/slack.js';
+          const dataDir = process.argv[1], config = defaultConfig();
+          const store = {get: () => config, secretSources: () => ({})};
+          const channels = new ConnectionDirectory(new ChannelConnections({store}));
+          const service = new SlackService({dataDir, config: () => undefined, ingress: {},
+            isMaintenance: () => false, fetch: () => { throw Error('unexpected network access'); }});
+          channels.register('slack', new SlackControl({dataDir, store, service, agents: () => []}));
+          const app = new Hono();
+          channels.mount(app, () => 'fixture', () => ({}));
+          const response = await app.request('/v1/management/connections');
+          if (!response.ok) throw Error('cannot read channel registry');
+          process.stdout.write(await response.text());
+          await service.close();
+        """
+        result = subprocess.run([shutil.which("node"), "--input-type=module", "-e", script, str(self.data)],
+                                cwd=repo / "apps/bridge", capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.check_channels(*json.loads(result.stdout)["channels"])
+        self.assertFalse((self.data / "slack.sqlite").exists())
+
+    def test_channel_readiness_rejects_missing_duplicate_and_unhealthy_connections(self):
+        self.runtime_release(m.SLACK_DM)
+        feishu = {"channel": "feishu", "configured": True, "connected": True}
+        telegram = {"channel": "telegram", "configured": True, "connected": True}
+        slack = {"channel": "slack", "configured": True, "enabled": True, "connected": True,
+                 "bindingStored": False, "installationVerified": True}
+        invalid = [
+            [feishu, telegram], [feishu, slack], [feishu, slack, slack],
+            [feishu, telegram, slack, slack], [feishu, telegram, slack, {"channel": "unknown"}],
+            [feishu, telegram, None], [feishu, telegram, dict(slack, channel=[])],
+            [dict(feishu, connected=False), telegram, slack],
+            [feishu, dict(telegram, connected=False), slack],
+        ]
+        for patch in ({"enabled": 0}, {"configured": False}, {"connected": False},
+                      {"connected": 1}, {"enabled": False}, {"bindingStored": True},
+                      {"paired": {}}, {"bindingStored": True, "paired": {}},
+                      {"bindingStored": True, "paired": {"user": "fixture", "dm": "example"}, "installationVerified": False}):
+            invalid.append([feishu, telegram, dict(slack, **patch)])
+        for i, sample in enumerate(invalid):
+            with self.subTest(index=i), self.assertRaises(m.DeployError):
+                self.check_channels(*sample)
 
     def test_runner_health_false_is_not_ready(self):
         original = self.fake.http
