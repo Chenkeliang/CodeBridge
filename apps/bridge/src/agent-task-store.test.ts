@@ -18,6 +18,38 @@ function fixture() {
   return { root, file, store, task };
 }
 describe("durable Agent task ledger", () => {
+  it("does not label a successful legacy run interrupted or remove its review gate when displaying the pause", () => {
+    const f=fixture();
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    const run=f.store.claim(f.task.id,{key:"manual:a",trigger:"manual",scheduledAt:now.toISOString(),now})!;
+    f.store.updateAttempt(run.id,{status:"succeeded",finishedAt:now.toISOString(),outcomeUncertain:true});
+    const db=new DatabaseSync(f.file);
+    try {
+      const reason="执行结果不明：本次已中断，请核对实际结果后再恢复或重新执行";
+      db.prepare("UPDATE agent_tasks SET data=json_set(data,'$.pausedReason',?) WHERE id=?").run(reason,f.task.id);
+      const raw=()=>db.prepare("SELECT data FROM agent_tasks WHERE id=?").get(f.task.id)!.data;
+      const before=raw();
+      const task=f.store.get(f.task.id)!;
+      expect(task.pausedReason).toContain("请核对");
+      expect(task.pausedReason).not.toContain("已中断");
+      expect(f.store.list()[0]?.pausedReason).toBe(task.pausedReason);
+      expect(task).toMatchObject({enabled:false,nextRunAt:null,pendingReviewAttemptId:run.id});
+      expect(f.store.getAttempt(run.id)).toMatchObject({status:"succeeded",outcomeUncertain:true});
+      expect(()=>f.store.setEnabled(f.task.id,task.version,true,now)).toThrow("核对");
+      expect(()=>f.store.claim(task.id,{key:"manual:b",trigger:"manual",scheduledAt:now.toISOString(),now})).toThrow("核对");
+      expect(raw()).toEqual(before);
+    } finally {db.close();}
+  });
+  it("reports an actual interruption independently of an unconfirmed effect", () => {
+    for (const status of ["succeeded","failed","interrupted"] as const) {
+      const f=fixture();
+      const run=f.store.claim(f.task.id,{key:"manual:a",trigger:"manual",scheduledAt:now.toISOString(),now})!;
+      f.store.updateAttempt(run.id,{status,finishedAt:now.toISOString(),outcomeUncertain:true});
+      const reason=f.store.get(f.task.id)!.pausedReason!;
+      expect(reason.includes("已中断")).toBe(status==="interrupted");
+      expect(reason).toContain("请核对");
+    }
+  });
   it("keeps watches disabled for legacy readers and preserves pause, review and edit semantics after restart", () => {
     const f = fixture(), schedule = f.task.parsedSchedule;
     const watch = f.store.create({ ...draft, watch: { source: "git_head" } }, schedule, now);

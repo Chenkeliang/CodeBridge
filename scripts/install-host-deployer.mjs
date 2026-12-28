@@ -20,6 +20,24 @@ const dataDir = fs.realpathSync(option("--data-dir", path.join(os.homedir(), ".c
 const rootDir = path.join(dataDir, "deployer");
 const configPath = path.join(rootDir, "config.json");
 const previous = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : {};
+// The per-host verification program stays on the host across upgrades. It
+// must be checked before even reading credentials or stopping the old daemon.
+const hasCodexUpgrade = previous.codexUpgradeProbeHash !== undefined;
+function verifyCodexInstallation() {
+  if (!hasCodexUpgrade) return;
+  const probe = path.join(rootDir, "probe-codex-upgrade.mjs");
+  const meta = fs.lstatSync(probe, { throwIfNoEntry: false });
+  if (!meta?.isFile() || meta.uid !== process.getuid() || meta.nlink !== 1 || (meta.mode & 0o022) ||
+      createHash("sha256").update(fs.readFileSync(probe)).digest("hex") !== previous.codexUpgradeProbeHash) {
+    throw new Error("Check the existing pinned Codex upgrade probe before replacing the controller");
+  }
+  if (typeof previous.misePath !== "string" || !path.isAbsolute(previous.misePath) ||
+      !fs.statSync(previous.misePath, {throwIfNoEntry:false})?.isFile()) {
+    throw new Error("The configured Codex upgrade manager is unavailable");
+  }
+  fs.accessSync(previous.misePath, fs.constants.X_OK);
+}
+verifyCodexInstallation();
 const previousPort = DeployerPortSchema.parse(previous.port);
 const port = DeployerPortSchema.parse(Number(option("--port", previousPort)));
 const ownerOpenId = option("--owner", previous.ownerOpenId ?? undefined);
@@ -70,6 +88,7 @@ const settings = {
 };
 if (!args.includes("--install")) {
   console.log(JSON.stringify({mode: "preview", port, sourceRepo, dataDir, rootDir, ownerOpenId, localSocket, nodePath, pythonPath, pnpmPath, gitPath,
+    preservesCodexUpgrade: hasCodexUpgrade,
     message: "Use --install to install the independent host service; no files changed."}, null, 2));
   process.exit(0);
 }
@@ -107,13 +126,15 @@ async function stopController() {
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
 }
-async function waitForController(port, requireLocalSocket) {
+async function waitForController(port, requireLocalSocket, requireCodexUpgrade = false) {
   for (let i = 0; i < 30; i++) {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/health`, {
         headers: {authorization: `Bearer ${controllerToken}`}, redirect: "error", signal: AbortSignal.timeout(1000),
       });
-      if (response.ok && (await response.json()).ok && (!requireLocalSocket || fs.lstatSync(localSocket, { throwIfNoEntry: false })?.isSocket())) return;
+      const health = response.ok && await response.json();
+      if (health.ok && (!requireCodexUpgrade || health.codexUpgrade === true)
+          && (!requireLocalSocket || fs.lstatSync(localSocket, { throwIfNoEntry: false })?.isSocket())) return;
     } catch { /* The listener may still be starting. */ }
     await new Promise(resolve => setTimeout(resolve, 500));
   }
@@ -121,6 +142,7 @@ async function waitForController(port, requireLocalSocket) {
 }
 const restore = [installedScript, `${installedScript}.previous`, configPath, plistPath].map(file =>
   fs.existsSync(file) ? {file, data: fs.readFileSync(file), mode: fs.statSync(file).mode & 0o777} : {file});
+verifyCodexInstallation();
 if (wasRunning) await stopController();
 try {
   fs.mkdirSync(rootDir, {recursive: true, mode: 0o700});
@@ -147,7 +169,7 @@ try {
   fs.writeFileSync(plistPath, plist, {mode: 0o600});
   execFileSync("/usr/bin/plutil", ["-lint", plistPath], {stdio: "pipe"});
   execFileSync("/bin/launchctl", ["bootstrap", domain, plistPath]);
-  await waitForController(settings.port, settings.localEnabled);
+  await waitForController(settings.port, settings.localEnabled, hasCodexUpgrade);
 } catch (failure) {
   if (exists()) await stopController();
   for (const {file, data, mode} of restore) {

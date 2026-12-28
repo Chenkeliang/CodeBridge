@@ -75,7 +75,7 @@ Bridge 处理通道和 API，Runner 启动本机 Agent。推荐两者运行在�
 
 ## 快速开始
 
-源码版支持 [13 种 ACP 启动预设和多机器人](docs/zh-CN/agent-and-channel-extensions.md)。进入 **管理 → 消息渠道 → 多机器人**，可以给不同账号分别指定 Agent 和项目。飞书、Telegram、Slack、微信、企业微信、钉钉和 Discord 的附加账号只接受本人文字私聊。默认关闭，请逐个核对、启用并配对。
+源码版支持 [14 种 ACP 启动预设和多机器人](docs/zh-CN/agent-and-channel-extensions.md)。在 **Agent 与模型** 中可以选择 Google Antigravity（AGY）。进入 **管理 → 消息渠道 → 多机器人**，可以给不同账号分别指定 Agent 和项目。飞书、Telegram、Slack、微信、企业微信、钉钉和 Discord 的附加账号只接受本人文字私聊。默认关闭，请逐个核对、启用并配对。
 
 ### 环境要求（源码安装）
 

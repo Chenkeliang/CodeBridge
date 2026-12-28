@@ -73,7 +73,7 @@ You can also run `npx @graychennpm/codebridge@0.1.0 init`. For local distributio
 
 ## Quick start
 
-In this source build, [register a local ACP agent or add a personal bot](docs/zh-CN/agent-and-channel-extensions.md). Pick from 13 launch presets or enter a custom command. **Channels → Multiple bots** can run several accounts per platform, each paired to your own direct messages, one agent and one project. Connections start disabled. Test your specific agent version and platform before relying on them.
+In this source build, [register a local ACP agent or add a personal bot](docs/zh-CN/agent-and-channel-extensions.md). Pick from 14 launch presets including Google Antigravity (AGY) or enter a custom command. **Channels → Multiple bots** can run several accounts per platform, each paired to your own direct messages, one agent and one project. Connections start disabled. Test your specific agent version and platform before relying on them.
 
 ### Requirements for source installation
 

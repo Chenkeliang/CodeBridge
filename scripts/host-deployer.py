@@ -14,6 +14,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import signal
 import socketserver
 import sqlite3
 import stat
@@ -45,6 +46,11 @@ class DeployError(Exception):
 ACP_INSTANCE = "acp-instance-v1"
 SLACK_DM = "slack-dm-v1"
 PAIRED_BOTS = "paired-bots-v1"
+PAIRED_REVIEW_FILES = {
+    "apps/bridge/src/slack-journal.ts", "apps/bridge/src/slack.ts", "apps/bridge/src/bot-accounts.ts",
+    "apps/bridge/src/paired-session.ts", "apps/bridge/src/cli.ts", "apps/bridge/src/catalog.ts",
+    "packages/core/src/bot-accounts.ts", "packages/core/src/config-schema.ts",
+}
 BOT_CHANNEL = re.compile(r"bot-(?:feishu|telegram|slack|wecom|dingtalk|discord|weixin)-[a-z][a-z0-9-]{0,30}")
 
 
@@ -135,14 +141,34 @@ class Adapter:
             raise DeployError("keychain secret unavailable: " + service)
         return value
 
-    def command(self, args, cwd=None, timeout=1200):
+    def command(self, args, cwd=None, timeout=1200, *, owned_group=False, pass_fds=(), install_log=None):
         try:
-            result = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    timeout=timeout, check=False)
+            if owned_group:
+                # Only stop the subprocess group created for this upgrade. Never
+                # touch an unrelated Codex, Bridge or Runner on the same host.
+                with subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      start_new_session=True, pass_fds=pass_fds) as child:
+                    try:
+                        stdout, stderr = child.communicate(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(child.pid, signal.SIGTERM)
+                        try:
+                            child.communicate(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            with contextlib.suppress(ProcessLookupError):
+                                os.killpg(child.pid, signal.SIGKILL)
+                            child.wait()
+                        raise
+                    result = subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+            else:
+                result = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        timeout=timeout, check=False)
         except (OSError, subprocess.TimeoutExpired):
             raise DeployError("command unavailable or timed out: " + Path(args[0]).name)
-        if getattr(self, "log_path", None):
-            atomic(self.log_path, result.stdout + b"\n" + result.stderr, True)
+        log_path = install_log or getattr(self, "log_path", None)
+        if log_path:
+            atomic(log_path, result.stdout + b"\n" + result.stderr, True)
         if result.returncode:
             raise DeployError("command failed: " + Path(args[0]).name)
         return result.stdout
@@ -209,6 +235,8 @@ class Deployer:
             self.save()
 
     def command(self, request):
+        if request.get("action") == "upgrade-codex":
+            raise PermissionError("Codex CLI upgrades require a local administrator")
         owner = self.c.get("ownerOpenId")
         if not owner or request.get("actorId") != owner:
             raise DeployError("only the configured owner may deploy")
@@ -232,13 +260,16 @@ class Deployer:
                 job = self.state["jobs"].get(release_id) if release_id else latest or current
                 if release_id and job is None:
                     raise DeployError("release not found")
-                return {"state": job["state"] if job else "none",
+                result = {"state": job["state"] if job else "none",
                         "releaseId": job["id"] if job else None, "commit": job.get("commit") if job else None,
                         "stage": job.get("stage") if job else None, "error": job.get("error") if job else None,
                         "currentReleaseId": self.state["current"], "currentCommit": current.get("commit") if current else None}
+                if job and job.get("kind") == "codex-cli":
+                    result.update(kind="codex-cli", targetVersion=job["targetVersion"], previousVersion=job.get("previousVersion"))
+                return result
         if peer_uid != 0:
             raise PermissionError("local release changes require macOS administrator authorization")
-        if action not in ("prepare", "cancel", "rollback"):
+        if action not in ("prepare", "cancel", "rollback", "upgrade-codex"):
             raise DeployError("unknown local deployment action")
         request_id = request.get("requestId")
         if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
@@ -248,6 +279,11 @@ class Deployer:
             if not isinstance(ref, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", ref):
                 raise DeployError("local publish requires an exact commit hash")
             request = {"action": "prepare", "ref": ref, "publishAfterPrepare": True}
+        if action == "upgrade-codex":
+            version = request.get("version")
+            if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+                raise DeployError("Codex CLI upgrade requires an exact stable version")
+            request = {"action": action, "version": version}
         if action == "rollback" and request.get("releaseId"):
             raise DeployError("local rollback targets the current release")
         return self.dispatch_command(request, {"actorId": "local:root", "requestId": request_id, "peerUid": peer_uid})
@@ -256,14 +292,19 @@ class Deployer:
         with self.mutex:
             local = "peerUid" in identity
             action = request.get("action")
-            if action not in ("prepare", "publish", "status", "cancel", "rollback"):
+            if action == "upgrade-codex" and (not local or identity.get("peerUid") != 0):
+                raise PermissionError("Codex CLI upgrades require a local administrator")
+            if action not in ("prepare", "publish", "status", "cancel", "rollback", "upgrade-codex"):
                 raise DeployError("unknown deployment action")
             release_id = request.get("releaseId")
             if release_id is not None and not isinstance(release_id, str):
                 raise DeployError("invalid release id")
             key = ":".join((identity["actorId"], identity["requestId" if local else "messageId"], action, release_id or ""))
             if action != "status" and key in self.state["messages"]:
-                return self.state["messages"][key]
+                previous = self.state["messages"][key]
+                if action == "upgrade-codex" and self.state["jobs"][previous["releaseId"]]["targetVersion"] != request["version"]:
+                    raise DeployError("request already used for a different Codex version")
+                return previous
 
             def belongs(job):
                 if local:
@@ -279,9 +320,26 @@ class Deployer:
             candidates = [j for j in self.state["jobs"].values() if belongs(j)]
             active = any(j["state"] in self.ACTIVE for j in self.state["jobs"].values())
             launch = None
-            if action in ("prepare", "publish") and any(j["state"] == "recovery_failed" for j in self.state["jobs"].values()):
+            if action in ("prepare", "publish", "rollback", "upgrade-codex") and any(
+                    j.get("kind") == "codex-cli" and j["state"] == "recovery_failed" for j in self.state["jobs"].values()):
+                raise DeployError("repair the Codex CLI upgrade before changing the application release")
+            if action in ("prepare", "publish", "upgrade-codex") and any(j["state"] == "recovery_failed" for j in self.state["jobs"].values()):
                 raise DeployError("recovery failed; repair the previous release before preparing or publishing")
-            if action == "prepare":
+            if action == "upgrade-codex":
+                if active or os.path.lexists(self.root / "maintenance.json"):
+                    raise DeployError("another release or maintenance is active")
+                current = self.state["jobs"].get(self.state["current"], {})
+                if not current.get("app") or not current.get("commit") or current.get("state") != "published":
+                    raise DeployError("a known published application release is required")
+                self.codex_tools()
+                release_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-codex-") + uuid.uuid4().hex[:8]
+                job = {"id": release_id, **identity, "kind": "codex-cli", "targetVersion": request["version"],
+                       "requestedAt": time.time(), "state": "preparing", "commit": current["commit"],
+                       "applicationReleaseId": self.state["current"], "applicationCommit": current["commit"],
+                       "applicationApp": current["app"]}
+                self.state["jobs"][release_id] = job
+                launch = self.upgrade_codex
+            elif action == "prepare":
                 if active:
                     raise DeployError("another release is active")
                 release_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
@@ -301,8 +359,11 @@ class Deployer:
             else:
                 if active:
                     raise DeployError("another release is active")
+                if job and job.get("kind") == "codex-cli":
+                    raise DeployError("a CLI upgrade is not an application release")
                 if action == "publish":
-                    job = job or (max(candidates, key=lambda j: j["requestedAt"]) if candidates else None)
+                    applications = [j for j in candidates if j.get("kind") != "codex-cli"]
+                    job = job or (max(applications, key=lambda j: j["requestedAt"]) if applications else None)
                     if not job:
                         raise DeployError("请先准备一个发布版本。")
                     if job["state"] != "prepared":
@@ -326,13 +387,16 @@ class Deployer:
                     "at": time.time(), "peerUid": identity["peerUid"], "serviceUid": os.getuid(),
                     "requestId": identity["requestId"],
                     "action": "publish" if action == "prepare" else action,
+                    **({"targetVersion": job["targetVersion"]} if job.get("kind") == "codex-cli" else {}),
                     "releaseId": job["id"], "commit": job.get("commit") or job.get("ref"),
                 })
             result = {"message": MESSAGES.get(job["state"] if job else "none"),
                       "state": job["state"] if job else "none"}
             if job:
                 result["releaseId"] = job["id"]
-                if local and action == "prepare":
+                if action == "upgrade-codex":
+                    result.update(kind="codex-cli", targetVersion=job["targetVersion"], message="已受理本机 Codex 升级，可用 status 查询进度。")
+                elif local and action == "prepare":
                     result["message"] = "已受理本机发布，可用 status 查询进度。"
                 elif action == "cancel" and job.get("cancelRequested") and job["state"] != "cancelled":
                     result["message"] = "已收到取消请求，将在安全检查点停止，不会切换服务。"
@@ -454,13 +518,24 @@ class Deployer:
                 for p in sorted(app.rglob("*")) if p.is_file() and "node_modules" not in p.relative_to(app).parts}
 
     def drain(self, job):
-        atomic(self.root / "maintenance.json", {"releaseId": job["id"], "since": job["requestedAt"]})
+        marker = {"releaseId": job["id"], "since": job["requestedAt"]}
+        if job.get("kind") == "codex-cli":
+            staged = self.root / ("maintenance." + job["id"] + ".json")
+            atomic(staged, marker)
+            try:
+                os.link(staged, self.root / "maintenance.json")
+            finally:
+                staged.unlink(missing_ok=True)
+        else:
+            atomic(self.root / "maintenance.json", marker)
         db_path = self.data / "orchestration.sqlite"
         if not db_path.is_file():
             raise DeployError("orchestration database missing")
         # A queued turn cannot drain in maintenance. Verify the next reader can recover
         # it, including paused queues with no run_id. Recheck after draining at switch.
-        if job.get("manualRollback"):
+        if job.get("kind") == "codex-cli":
+            self.check_codex_readers(job)
+        elif job.get("manualRollback"):
             self.require_rollback_readers(job)
         else:
             self.require_runtime_readers(job.get("app"))
@@ -496,7 +571,7 @@ class Deployer:
                 with read_state(journal) as db:
                     pending += bool(db.execute("SELECT 1 FROM inbox WHERE state='sending' LIMIT 1").fetchone())
             if running == 0 and pending == 0:
-                if not job.get("commandEvidence"):
+                if not job.get("commandEvidence") and job.get("kind") != "codex-cli":
                     return
                 token = self.secret(self.c["runnerToken"])
                 runner = self.a.http(self.c.get("runnerUrl", "http://127.0.0.1:19789").rstrip("/") + "/health", token)
@@ -868,6 +943,8 @@ class Deployer:
                 "entry": hashlib.sha256(entry.read_bytes()).hexdigest()}
 
     def require_rollback_readers(self, job):
+        self.check_journal_rollback(job)
+
         def previous_directory(name, component):
             plist = plistlib.loads(Path(name).read_bytes())
             directory = launch_directory(plist, component)
@@ -900,6 +977,168 @@ class Deployer:
                 (SLACK_DM in readers) != job["initialSlack"] or
                 (PAIRED_BOTS in readers) != job.get("initialBots", False)):
             raise DeployError("initial checkout no longer matches the running Bridge; restore it and use a separate release source")
+
+
+    def review_document(self, commit):
+        path = self.root / "reviews" / (commit + ".json")
+        parent = path.parent
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", commit) or parent.is_symlink():
+            raise DeployError("invalid database review path")
+        try:
+            meta = path.lstat()
+            folder = parent.stat()
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != os.getuid()
+                    or meta.st_mode & 0o077 or folder.st_uid != os.getuid() or folder.st_mode & 0o022
+                    or meta.st_size > 1024 * 1024):
+                raise ValueError("unsafe review")
+            data = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            raise DeployError("database schema change requires a separately reviewed migration") from None
+        if (not isinstance(data, dict) or data.get("commit") != commit
+                or not all(isinstance(data.get(k), str) and data[k].strip() for k in
+                           ("baseline", "scope", "reviewedAt", "reviewer"))):
+            raise DeployError("database schema change requires a separately reviewed migration")
+        return path, data
+
+    def check_historic_schema(self, job, review, path, sources, ddl):
+        # Only re-attest these two previously published, separately applied
+        # schemas. Prior release manifests own the exact private revision pins.
+        module = "apps/bridge/src/group-grants.ts"
+        temporary = review["scope"] == "applied-temporary-agents-v1"
+        field = "appliedTemporaryGrantReview" if temporary else "appliedJournalReview"
+        expected = {module, "apps/bridge/src/group-policy-runtime.ts", "apps/bridge/src/cli.ts"}
+        if temporary:
+            expected.update({"apps/bridge/src/deployment.ts", "apps/bridge/src/session-api.ts",
+                             "apps/bridge/src/session-runtime-api.ts", "packages/channel-feishu/src/bridge.ts",
+                             "packages/core/src/types.ts", "packages/runner-host/src/server.ts"})
+        approved = any(
+            old.get("state") in ("published", "rolled_back") and old.get(field) == str(path)
+            and old.get("previousCommit") == review["baseline"] and old.get("commit") == job["commit"]
+            and all(old.get("hashes", {}).get(k) == v for k, v in review["sourceHashes"].items())
+            for old in self.state["jobs"].values())
+        if (not approved or set(sources) != expected or review.get("database") != "group-grants.sqlite"
+                or self.git("rev-parse", job["commit"] + "^").decode().strip() != review["baseline"]):
+            raise DeployError("unrecognized historical database approval")
+        table = "temporary_agents" if temporary else "proposal_journal"
+        statement = re.search(r"CREATE TABLE IF NOT EXISTS " + table + r"\([^`\";]+\)", sources[module])
+        if not statement:
+            raise DeployError("historical table definition missing")
+        sql = statement.group()
+        line = ("+    this.db.exec(`" + sql.splitlines()[0] if temporary else '+    this.db.exec("' + sql + '");')
+        if ddl != [(module, line)]:
+            raise DeployError("historical table change does not match the receipt")
+        database = self.data / "group-grants.sqlite"
+        self.check_approval_file(database, 0o077)
+        if not temporary:
+            self.original_proposals(review)
+        with read_state(database) as db:
+            objects = db.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+            if (hashlib.sha256(json.dumps(objects).encode()).hexdigest() != review.get("schemaHash")
+                    or ("table", table, sql.replace(" IF NOT EXISTS", "")) not in objects
+                    or db.execute("SELECT 1 FROM " + table + " LIMIT 1").fetchone()
+                    or db.execute("PRAGMA quick_check").fetchone() != ("ok",)):
+                raise DeployError("previously applied schema is different or no longer empty")
+        job[field] = str(path)
+
+    @staticmethod
+    def check_approval_file(file, mask):
+        meta = file.lstat()
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != os.getuid()
+                or meta.st_mode & mask):
+            raise DeployError("unsafe approval file")
+
+    def original_proposals(self, review):
+        original = self.data / "group-proposals.json"
+        self.check_approval_file(original, 0o022)
+        content = original.read_bytes()
+        if hashlib.sha256(content).hexdigest() != review.get("legacyHash"):
+            raise DeployError("legacy approval state changed")
+        return json.loads(content)
+
+    def check_journal_rollback(self, job):
+        if not job.get("appliedJournalReview"):
+            return
+        path, review = self.review_document(job["commit"])
+        if (str(path) != job["appliedJournalReview"] or review["scope"] != "applied-proposal-journal-v1"
+                or review.get("database") != "group-grants.sqlite"):
+            raise DeployError("invalid approval journal review")
+        original = self.original_proposals(review)
+        database = self.data / "group-grants.sqlite"
+        self.check_approval_file(database, 0o077)
+        with read_state(database) as db:
+            rows = db.execute("SELECT body FROM proposal_journal LIMIT 2").fetchall()
+            if len(rows) > 1 or (rows and json.loads(rows[0][0]) != original):
+                raise DeployError("approval state changed since migration; reconcile proposals before rollback")
+
+    def review_schema_change(self, job, baseline, changes, ddl):
+        failure = "database schema change requires a separately reviewed migration"
+        path, review = self.review_document(job["commit"])
+        hashes = review.get("sourceHashes")
+        ddl_files = {name for name, _ in ddl}
+        if (review["baseline"] != baseline or not isinstance(hashes, dict)
+                or None in ddl_files or not ddl_files < set(hashes)):
+            raise DeployError(failure)
+        scope = review["scope"]
+        historic = scope in ("applied-proposal-journal-v1", "applied-temporary-agents-v1")
+        journal = "apps/bridge/src/slack-journal.ts"
+        if scope == "new-paired-journals-v1":
+            if (ddl_files != {journal} or set(hashes) != PAIRED_REVIEW_FILES or
+                    "database" in review or "databases" in review):
+                raise DeployError(failure)
+        elif not historic and (scope != "new-database-only" or journal in ddl_files or not set(hashes).issubset(changes)):
+            raise DeployError(failure)
+        sources = {}
+        for name, digest in hashes.items():
+            if (not re.fullmatch(r"[A-Za-z0-9_./-]+", name) or name.startswith(("/", "-"))
+                    or ".." in Path(name).parts or not isinstance(digest, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                raise DeployError(failure)
+            content = self.git("show", job["commit"] + ":" + name)
+            if hashlib.sha256(content).hexdigest() != digest:
+                raise DeployError(failure)
+            sources[name] = content.decode()
+        if historic:
+            return self.check_historic_schema(job, review, path, sources, ddl)
+        # Fresh files only. A removed table or even one non-idempotent operation
+        # in a mixed DDL line needs a separate migration.
+        added = self.git("diff", "--name-only", "--diff-filter=A", baseline, job["commit"],
+                         "--", *sorted(ddl_files)).decode().splitlines()
+        if set(added) != ddl_files or not all(
+                line.startswith("+") and len(re.findall(r"\bCREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\b", line, re.I))
+                == len(re.findall(r"\b(CREATE|ALTER|DROP)\s+TABLE\b", line, re.I)) for _, line in ddl):
+            raise DeployError(failure)
+        if scope == "new-paired-journals-v1":
+            # No path patterns from the receipt. The namespace is defined by
+            # trusted controller code and only applies to the five fixed tables.
+            created = [table for _, line in ddl for table in re.findall(
+                r"\bCREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(\w+)", line, re.I)]
+            if (sorted(created) != ["inbox", "pairing", "parts", "private_reply", "sync_position"]
+                    or 'privateDatabase(root,channel+".sqlite")' not in sources[journal]
+                    or any(re.fullmatch(r"(?:slack|bot-.*)\.sqlite(?:-wal|-shm|-journal)?", file.name, re.I)
+                           for file in self.data.iterdir())):
+                raise DeployError(failure)
+            job["reviewedDatabaseInitialization"] = {"scope": scope, "receipt": str(path)}
+            return
+
+        multiple = "databases" in review
+        databases = review.get("databases") if multiple else [review.get("database")]
+        if (not isinstance(databases, list) or not databases or (multiple and "database" in review)
+                or any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.sqlite", name)
+                       or any(os.path.lexists(self.data / (name + suffix))
+                              for suffix in ("", "-wal", "-shm", "-journal")) for name in databases)
+                or len(set(databases)) != len(databases) or len(ddl_files) != len(databases)):
+            raise DeployError(failure)
+        declared = []
+        for name in sorted(ddl_files):
+            files = re.findall(r"""\bprivateDatabase\s*\(\s*\w+(?:\.\w+)*\s*,\s*["']([^"']+)["']\s*\)""", sources[name])
+            calls = re.findall(r"\bprivateDatabase\s*\(", sources[name])
+            if len(files) != len(calls) or (multiple and len(files) != 1):
+                raise DeployError(failure)
+            declared.extend(files)
+        if declared and sorted(declared) != sorted(databases):
+            raise DeployError(failure)
+        approved = {"databases": databases} if multiple else {"database": databases[0]}
+        job["reviewedDatabaseInitialization"] = {**approved, "receipt": str(path)}
 
     def compatible(self, job, old):
         self.check_initial_channels(job, old)
@@ -951,39 +1190,7 @@ class Deployer:
             elif line.startswith(("+", "-")) and not line.startswith(("+++", "---")) and re.search(r"\b(CREATE|ALTER|DROP)\s+TABLE\b", line, re.I):
                 ddl.append((current_file, line))
         if ddl:
-            # Reviews live outside release source. They permit only a new private database,
-            # never a migration of an existing store or a removed/altered table definition.
-            review_path = self.root / "reviews" / (job["commit"] + ".json")
-            try:
-                if review_path.is_symlink() or not review_path.is_file():
-                    raise ValueError("review must be a regular file")
-                review = json.loads(review_path.read_text())
-                private_review = (not review_path.is_symlink() and self.root in review_path.resolve().parents
-                                  and review_path.stat().st_uid == os.getuid() and review_path.stat().st_mode & 0o077 == 0)
-            except (OSError, ValueError):
-                review, private_review = {}, False
-            if not isinstance(review, dict):
-                review = {}
-            database = review.get("database")
-            hashes = review.get("sourceHashes")
-            ddl_files = {name for name, _ in ddl}
-            valid = (private_review and review.get("scope") == "new-database-only"
-                     and review.get("baseline") == baseline and review.get("commit") == job["commit"]
-                     and bool(review.get("reviewer")) and bool(review.get("reviewedAt"))
-                     and isinstance(database, str) and Path(database).name == database and database.endswith(".sqlite")
-                     and not (self.data / database).exists() and not (self.data / database).is_symlink()
-                     and isinstance(hashes, dict) and None not in ddl_files and ddl_files < set(hashes)
-                     and set(hashes).issubset(changes)
-                     and all(line.startswith("+") and len(re.findall(r"\bCREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\b", line, re.I))
-                             == len(re.findall(r"\b(CREATE|ALTER|DROP)\s+TABLE\b", line, re.I)) for _, line in ddl))
-            if valid:
-                added = self.git("diff", "--name-only", "--diff-filter=A", baseline, job["commit"], "--", *sorted(ddl_files)).decode().splitlines()
-                valid = set(added) == ddl_files and all(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
-                    and hashlib.sha256(self.git("show", job["commit"] + ":" + name)).hexdigest() == digest
-                    for name, digest in hashes.items())
-            if not valid:
-                raise DeployError("database schema change requires a separately reviewed migration")
-            job["reviewedDatabaseInitialization"] = {"database": database, "receipt": str(review_path)}
+            self.review_schema_change(job, baseline, changes, ddl)
         self.require_task_features(job.get("app"))
         bridge_only = ("apps/bridge/", "apps/web/", "packages/channel-feishu/", "packages/run-executor/",
                        "packages/session-coordinator/", "packages/work-items/", "docs/", "scripts/")
@@ -1112,12 +1319,267 @@ class Deployer:
                 self.notify(job)
 
     def health_status(self):
+        probe_ready = False
+        if self.c.get("codexUpgradeProbeHash"):
+            try:
+                self.codex_tools()
+                probe_ready = True
+            except (OSError, DeployError):
+                # Do not advertise an unavailable optional tool. An installation
+                # that previously offered it requires this health flag to pass.
+                probe_ready = False
         with self.mutex:
             return {"ok": True, "active": any(j["state"] in self.ACTIVE for j in self.state["jobs"].values()),
-                    "pid": os.getpid(), "currentReleaseId": self.state["current"]}
+                    "pid": os.getpid(), "currentReleaseId": self.state["current"], "codexUpgrade": probe_ready}
 
-    def clear_maintenance(self):
-        (self.root / "maintenance.json").unlink(missing_ok=True)
+    def clear_maintenance(self, job=None):
+        marker = self.root / "maintenance.json"
+        if job and marker.exists() and json.loads(marker.read_text()).get("releaseId") != job["id"]:
+            raise DeployError("maintenance belongs to another operation")
+        marker.unlink(missing_ok=True)
+
+    # The operator's login-specific probe is provisioned separately, never
+    # loaded from the release being deployed or supplied by a chat request.
+    def codex_tools(self):
+        probe = self.root / "probe-codex-upgrade.mjs"
+        mise = self.c.get("misePath")
+        if (not mise or not Path(mise).is_absolute() or not Path(mise).is_file() or not os.access(mise, os.X_OK)
+                or not self.c.get("runnerPlist")):
+            raise DeployError("this host has no configured mise-managed Codex Runner")
+        if (probe.is_symlink() or not probe.is_file() or probe.stat().st_uid != os.getuid()
+                or probe.stat().st_mode & 0o022 or probe.stat().st_nlink != 1
+                or hashlib.sha256(probe.read_bytes()).hexdigest() != self.c.get("codexUpgradeProbeHash")):
+            raise DeployError("install the matching Codex upgrade probe with the controller")
+        return mise, probe
+
+    def check_codex_readers(self, job):
+        if self.state.get("current") != job["applicationReleaseId"]:
+            raise DeployError("application changed during the Codex upgrade")
+        runner = plistlib.loads(Path(self.c["runnerPlist"]).read_bytes())
+        directory = launch_directory(runner, "runner")
+        if not directory:
+            raise DeployError("cannot identify the running Runner")
+        self.require_task_features(job["applicationApp"])
+        self.require_runtime_readers(job["applicationApp"], directory)
+
+    def codex_probe(self, job, cli, version, phase, expected=None):
+        _, probe = self.codex_tools()
+        job["stage"] = "codex-" + phase
+        self.save()
+        # Reject malformed output before retaining anything. A probe error
+        # can contain local paths and diagnostic output from the provider.
+        self.a.log_path = None
+        raw = self.a.command(["/usr/bin/env", "MLINK_MEMORY=off", self.c["nodePath"], str(probe), phase,
+                              str(self.root / "config.json"), job["applicationApp"], job["probeCwd"],
+                              str(cli), version, json.dumps(expected)], timeout=600, owned_group=True)
+        result = json.loads(raw)
+        if (not isinstance(result, dict) or result.get("ok") is not True or result.get("phase") != phase
+                or result.get("version") != version or result.get("text") != "OK" or result.get("tools") != 0
+                or result.get("actualRunner") is not (phase == "postflight") or result.get("memory") != "off"
+                or not result.get("model") or not result.get("effort") or not isinstance(result.get("files"), dict)
+                or not all(re.fullmatch("[0-9a-f]{64}", str(result.get(k))) for k in ("accountHash", "nativeSha256"))):
+            raise DeployError("Codex " + phase + " verification failed")
+        evidence = {k: result[k] for k in ("ok", "phase", "version", "text", "tools", "actualRunner", "memory",
+                                            "model", "effort", "files", "nativeSha256", "accountHash")}
+        if phase == "preflight":
+            previous = result.get("previous")
+            if (not isinstance(previous, dict) or previous.get("version") != job["previousVersion"]
+                    or not re.fullmatch("[0-9a-f]{64}", str(previous.get("nativeSha256")))):
+                raise DeployError("original CLI missing from Codex verification")
+            evidence["previous"] = {k: previous[k] for k in ("version", "nativeSha256")}
+        elif not expected or any(evidence[k] != expected.get(k) for k in
+                                 ("version", "model", "effort", "files", "accountHash", "nativeSha256")):
+            raise DeployError("Codex installation did not match the verified candidate")
+        job[phase + "Evidence"] = evidence
+        job.setdefault("probeEvidence", []).append(evidence)
+        self.save()
+        return evidence
+
+    def verify_codex(self, job, cli, version, expected):
+        for file, digest in job["invariants"].items():
+            if hashlib.sha256(Path(file).read_bytes()).hexdigest() != digest:
+                raise DeployError("production configuration or mise selection changed: " + Path(file).name)
+        self.verify(job["applicationReleaseId"], job["applicationCommit"])
+        if self.pid("bridge") != job["bridgePid"]:
+            raise DeployError("Bridge changed during the independent CLI upgrade")
+        return self.codex_probe(job, cli, version, "postflight", expected)
+
+    def upgrade_codex(self, job):
+        switched = False
+        try:
+            mise, _ = self.codex_tools()
+            self.check_codex_readers(job)
+            plist = Path(self.c["runnerPlist"])
+            runner_bytes = plist.read_bytes()
+            runner = plistlib.loads(runner_bytes)
+            cli = Path(runner["EnvironmentVariables"]["CODEX_PATH"])
+            installed = json.loads(self.a.command(["/usr/bin/env", "MLINK_MEMORY=off", mise, "ls", "--json", "npm:@openai/codex"]))
+            root = cli.parent.parent.resolve()
+            roots = {Path(item["install_path"]).resolve() for item in installed if item.get("installed")}
+            if not cli.is_absolute() or cli.name != "codex" or cli.parent.name != "bin" or root not in roots or root.parent.name != "npm-openai-codex":
+                raise DeployError("actual Runner CODEX_PATH is not a supported mise Codex wrapper")
+            latest = root.parent / "latest"
+            if not latest.is_symlink() or latest.resolve() not in roots:
+                raise DeployError("mise latest link has an unknown target")
+            version = self.a.command(["/usr/bin/env", "MLINK_MEMORY=off", str(cli), "--version"]).decode().strip()
+            match = re.fullmatch(r"codex-cli (\d+\.\d+\.\d+)", version)
+            if not match:
+                raise DeployError("could not read the original Codex CLI version")
+            if tuple(map(int, job["targetVersion"].split("."))) <= tuple(map(int, match[1].split("."))):
+                raise DeployError("target version must be newer than the actual Runner CLI")
+            backup = self.root / "backups" / job["id"]
+            backup.mkdir(parents=True, mode=0o700)
+            work = self.root / "validation" / job["id"]
+            candidate = work / "candidate"
+            candidate.mkdir(parents=True, mode=0o700)
+            (work / "empty").mkdir()
+            original_plist = backup / "runner.plist"
+            atomic(original_plist, runner_bytes, True)
+            selections = [{key: item[key] for key in ("version", "requested_version", "source", "active") if key in item}
+                          for item in installed if item.get("active")]
+            atomic(backup / "mise-selection.json", selections)
+            invariant_files = {str(self.data / "config.yaml"), *(item["source"]["path"] for item in installed if item.get("source", {}).get("type") == "mise.toml")}
+            job.update(backupDir=str(backup), probeCwd=str(work / "empty"), workDir=str(work),
+                       previousVersion=match[1], previousCodexPath=str(cli), latestPath=str(latest),
+                       previousLatestTarget=os.readlink(latest), previousRunnerPlist=str(original_plist),
+                       originalRunnerHash=hashlib.sha256(runner_bytes).hexdigest(),
+                       invariants={file: hashlib.sha256(Path(file).read_bytes()).hexdigest() for file in invariant_files},
+                       bridgePid=self.pid("bridge"), previousRunnerPid=self.pid("runner"))
+            self.save()
+            self.verify(job["applicationReleaseId"], job["applicationCommit"])
+            self.abort(job)
+            npm = str(Path(self.c["nodePath"]).with_name("npm"))
+            atomic(candidate / "package.json", {"private": True, "dependencies": {
+                "@openai/codex": job["targetVersion"],
+                "@openai/codex-darwin-" + ("arm64" if os.uname().machine == "arm64" else "x64"):
+                    "npm:@openai/codex@" + job["targetVersion"] + "-darwin-" + ("arm64" if os.uname().machine == "arm64" else "x64")}})
+            job["stage"] = "codex-candidate-install"
+            self.save()
+            self.a.command(["/usr/bin/env", "MLINK_MEMORY=off", npm, "install", "--ignore-scripts", "--omit=optional",
+                            "--no-audit", "--no-fund", "--prefer-offline", "--registry=https://registry.npmjs.org"],
+                           cwd=candidate, timeout=900, owned_group=True, install_log=backup / "candidate-install.log")
+            atomic(backup / "candidate-package-lock.json", (candidate / "package-lock.json").read_bytes(), True)
+            evidence = self.codex_probe(job, candidate / "node_modules/.bin/codex", job["targetVersion"], "preflight")
+            job["restoreEvidence"] = dict(evidence, version=job["previousVersion"], nativeSha256=evidence["previous"]["nativeSha256"])
+            self.save()
+            self.abort(job)
+            self.verify(job["applicationReleaseId"], job["applicationCommit"])
+            if (self.root / "maintenance.json").exists():
+                raise DeployError("another maintenance is active")
+            self.change(job, "draining")
+            self.drain(job)
+            self.abort(job)
+            if plist.read_bytes() != runner_bytes or os.readlink(latest) != job["previousLatestTarget"]:
+                raise DeployError("Runner wrapper or mise selection changed before switching")
+            if json.loads((self.root / "maintenance.json").read_text()).get("releaseId") != job["id"]:
+                raise DeployError("maintenance belongs to another operation")
+            self.check_codex_readers(job)
+            if self.pid("bridge") != job["bridgePid"] or self.pid("runner") != job["previousRunnerPid"]:
+                raise DeployError("application process changed before switching")
+            for file, digest in job["invariants"].items():
+                if hashlib.sha256(Path(file).read_bytes()).hexdigest() != digest:
+                    raise DeployError("configuration changed before switching")
+            with self.mutex:
+                self.abort(job)
+                self.change(job, "switching")
+                switched = True
+            job["stage"] = "codex-mise-install"
+            self.save()
+            # Keep the controller lock held by mise if the controller exits during
+            # installation. A recovered daemon must wait before restoring latest.
+            self.a.command(["/usr/bin/env", "MLINK_MEMORY=off", "MISE_NPM_PACKAGE_MANAGER=npm",
+                            "npm_config_ignore_scripts=true", "npm_config_prefer_offline=true",
+                            "npm_config_registry=https://registry.npmjs.org", mise,
+                            "install", "npm:@openai/codex@" + job["targetVersion"]], timeout=900,
+                           owned_group=True, pass_fds=(self.lock_file.fileno(),), install_log=backup / "mise-install.log")
+            new_cli = root.parent / job["targetVersion"] / "bin/codex"
+            if not new_cli.is_file() or not os.access(new_cli, os.X_OK):
+                raise DeployError("mise did not install the exact candidate wrapper")
+            if (plist.read_bytes() != runner_bytes or not latest.is_symlink()
+                    or new_cli.parent.parent.is_symlink() or latest.resolve() not in roots | {new_cli.parent.parent.resolve()}):
+                raise DeployError("Runner or mise changed during installation")
+            runner["EnvironmentVariables"]["CODEX_PATH"] = str(new_cli)
+            new_bytes = plistlib.dumps(runner)
+            job.update(newCodexPath=str(new_cli), newRunnerHash=hashlib.sha256(new_bytes).hexdigest())
+            self.save()
+            atomic(plist, new_bytes, True)
+            self.restart("runner")
+            if self.pid("runner") == job["previousRunnerPid"]:
+                raise DeployError("Runner PID did not change")
+            self.change(job, "verifying")
+            self.verify_codex(job, new_cli, job["targetVersion"], evidence)
+            with self.mutex:
+                self.change(job, "published")
+                self.clear_maintenance(job)
+        except Exception as error:
+            job["error"] = str(error) if isinstance(error, DeployError) else "Codex CLI upgrade failed: " + type(error).__name__
+            if switched:
+                self.rollback_codex(job)
+            else:
+                marker = self.root / "maintenance.json"
+                try:
+                    owned = marker.exists() and json.loads(marker.read_text()).get("releaseId") == job["id"]
+                    if owned:
+                        self.verify_codex(job, job["previousCodexPath"], job["previousVersion"], job["restoreEvidence"])
+                    with self.mutex:
+                        self.change(job, "cancelled" if job.get("cancelRequested") else "failed")
+                        if owned:
+                            self.clear_maintenance(job)
+                except Exception as recovery:
+                    job["error"] += "; old service verification failed: " + str(recovery)
+                    self.change(job, "recovery_failed")
+        finally:
+            self.a.log_path = None
+            if (job["state"] in ("published", "rolled_back", "failed", "cancelled")
+                    and job.get("workDir") == str(self.root / "validation" / job["id"])):
+                try:
+                    check = subprocess.run(["/usr/sbin/lsof", "-t", "+D", job["workDir"]],
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False)
+                    if check.returncode == 1 and not check.stdout and not check.stderr:
+                        shutil.rmtree(job["workDir"])
+                        job["temporaryFilesRemoved"] = True
+                    else:
+                        job["cleanupPending"] = "temporary probe directory still referenced or could not be checked"
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    job["cleanupPending"] = type(error).__name__
+                self.save()
+            self.notify(job)
+
+    def rollback_codex(self, job):
+        try:
+            self.change(job, "rolling_back")
+            self.check_codex_readers(job)
+            marker = self.root / "maintenance.json"
+            if not marker.is_file() or json.loads(marker.read_text()).get("releaseId") != job["id"]:
+                raise DeployError("maintenance ownership cannot be verified")
+            backup = Path(job["previousRunnerPlist"])
+            if (backup.is_symlink() or not backup.is_file()
+                    or hashlib.sha256(backup.read_bytes()).hexdigest() != job["originalRunnerHash"]):
+                raise DeployError("Runner backup unavailable or changed")
+            latest = Path(job["latestPath"])
+            target = latest.parent / job["targetVersion"]
+            allowed = {(latest.parent / job["previousLatestTarget"]).resolve(), target.resolve()}
+            if target.is_symlink() or not latest.is_symlink() or latest.resolve() not in allowed:
+                raise DeployError("mise latest changed outside this upgrade; restore it from the recorded backup")
+            plist = Path(self.c["runnerPlist"])
+            digest = hashlib.sha256(plist.read_bytes()).hexdigest()
+            if digest not in (job["originalRunnerHash"], job.get("newRunnerHash")):
+                raise DeployError("Runner launch configuration changed outside this upgrade")
+            temporary = latest.with_name("latest." + job["id"] + ".tmp")
+            if temporary.is_symlink() and os.readlink(temporary) == job["previousLatestTarget"]:
+                temporary.unlink()
+            os.symlink(job["previousLatestTarget"], temporary)
+            os.replace(temporary, latest)
+            atomic(plist, backup.read_bytes(), True)
+            self.restart("runner")
+            self.verify_codex(job, job["previousCodexPath"], job["previousVersion"], job["restoreEvidence"])
+            with self.mutex:
+                self.change(job, "rolled_back")
+                self.clear_maintenance(job)
+        except Exception as error:
+            job["error"] = job.get("error", "") + "; CLI recovery failed: " + str(error)
+            self.change(job, "recovery_failed")
+        self.notify(job)
 
     def rollback(self, job):
         try:
@@ -1149,6 +1611,21 @@ class Deployer:
 
     def recover(self):
         for job in self.state["jobs"].values():
+            if job.get("kind") == "codex-cli":
+                if job["state"] in ("switching", "verifying", "rolling_back"):
+                    self.rollback_codex(job)
+                elif job["state"] in ("preparing", "draining"):
+                    marker = self.root / "maintenance.json"
+                    try:
+                        if marker.exists() and json.loads(marker.read_text()).get("releaseId") == job["id"]:
+                            self.verify_codex(job, job["previousCodexPath"], job["previousVersion"], job["restoreEvidence"])
+                            self.clear_maintenance(job)
+                        job["error"] = "controller interrupted before CLI switching"
+                        self.change(job, "failed")
+                    except Exception as error:
+                        job["error"] = "CLI recovery failed: " + type(error).__name__
+                        self.change(job, "recovery_failed")
+                continue
             if job["state"] in ("switching", "verifying", "rolling_back"):
                 self.rollback(job)
             elif job["state"] in ("preparing", "draining"):
@@ -1163,14 +1640,20 @@ class Deployer:
                 release_id = json.loads(marker.read_text()).get("releaseId")
                 job = self.state["jobs"].get(release_id)
                 if job and job["state"] in ("published", "rolled_back", "failed", "cancelled"):
-                    if job["state"] in ("failed", "cancelled"):
+                    if job.get("kind") == "codex-cli":
+                        restored = job["state"] != "published"
+                        self.verify_codex(job, job["previousCodexPath"] if restored else job["newCodexPath"],
+                                          job["previousVersion"] if restored else job["targetVersion"],
+                                          job["restoreEvidence"] if restored else job["preflightEvidence"])
+                    elif job["state"] in ("failed", "cancelled"):
                         current = self.state["jobs"].get(self.state["current"], {})
                         expected_id, expected_commit = current.get("id"), current.get("commit")
                     else:
                         expected_id = job["id"] if job["state"] == "published" else job.get("previousReleaseId")
                         expected_commit = job.get("commit") if job["state"] == "published" else job.get("previousCommit")
-                    self.verify(expected_id, expected_commit)
-                    self.clear_maintenance()
+                    if job.get("kind") != "codex-cli":
+                        self.verify(expected_id, expected_commit)
+                    self.clear_maintenance(job)
             except Exception:
                 # Keep maintenance if reconciliation cannot prove the live version healthy.
                 pass

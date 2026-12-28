@@ -410,6 +410,170 @@ class Tests(unittest.TestCase):
         self.d.lock_file.close()
         self.tmp.cleanup()
 
+
+    def codex_fixture(self):
+        self.config["localEnabled"] = True
+        self.config["drainTimeoutSec"] = 0
+        self.config["runnerPlist"] = str(self.root / "runner.plist")
+        self.job.update(state="published", app=str(self.source), commit="a"*40)
+        self.d.state["current"] = self.job["id"]
+        tool = self.root / "mise"
+        tool.write_text("#!/bin/sh\nexit 1\n")
+        tool.chmod(0o700)
+        self.config["misePath"] = str(tool)
+        probe = self.d.root / "probe-codex-upgrade.mjs"
+        probe.write_text("throw Error('do not run a real probe')")
+        probe.chmod(0o600)
+        self.config["codexUpgradeProbeHash"] = m.hashlib.sha256(probe.read_bytes()).hexdigest()
+        folder = self.root / "npm-openai-codex"
+        old_cli = folder / "1.0.0" / "bin" / "codex"
+        old_cli.parent.mkdir(parents=True)
+        old_cli.write_text("old")
+        old_cli.chmod(0o700)
+        latest = folder / "latest"
+        latest.symlink_to("1.0.0")
+        runner = {"WorkingDirectory":str(self.source),"EnvironmentVariables":{"CODEX_PATH":str(old_cli)}}
+        Path(self.config["runnerPlist"]).write_bytes(plistlib.dumps(runner))
+        (self.data/"config.yaml").write_text("{}")
+        request = {"action":"upgrade-codex","version":"1.1.0","requestId":"c"*32}
+        return request, probe, latest, old_cli
+
+    def test_installer_refuses_missing_or_wrong_privately_pinned_probe_before_any_writes(self):
+        _, probe, _, _ = self.codex_fixture()
+        root=self.data/"deployer"
+        root.mkdir(mode=0o700)
+        config=root/"config.json"
+        value={"codexUpgradeProbeHash":self.config["codexUpgradeProbeHash"],"misePath":self.config["misePath"]}
+        config.write_text(json.dumps(value))
+        original=config.read_bytes()
+        installer=Path(__file__).with_name("install-host-deployer.mjs")
+        for mode in ("missing","changed","symlink"):
+            target=root/probe.name
+            if mode=="changed":
+                target.write_text("not the pinned program")
+            if mode=="symlink":
+                target.unlink()
+                target.symlink_to(probe)
+            result=subprocess.run([shutil.which("node"), str(installer),"--data-dir",str(self.data)],
+                                  env={"PATH":"/usr/bin:/bin","HOME":str(self.root)},text=True,capture_output=True,timeout=15)
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn("pinned Codex upgrade probe",result.stderr)
+            self.assertNotIn(value["codexUpgradeProbeHash"],result.stderr)
+            self.assertEqual(config.read_bytes(),original)
+            self.assertFalse((root/"host-deployer.py").exists())
+
+    def test_codex_only_local_root_versioned_and_no_control_plane_confusion(self):
+        request, probe, _, _ = self.codex_fixture()
+        self.assertTrue(self.d.health_status()["codexUpgrade"])
+        with self.assertRaises(PermissionError):
+            self.d.command(dict(request,actorId="owner",chatId="chat",messageId="native"))
+        with self.assertRaises(PermissionError):
+            self.d.local_command(request, 501)
+        for value in ("latest","1.1","1.0.1-beta","1.2.3 extra","1.2.3\n",None):
+            with self.assertRaises(m.DeployError):
+                self.d.local_command(dict(request,version=value),0)
+        with patch.object(m.threading,"Thread") as thread:
+            accepted=self.d.local_command(request,0)
+            self.assertEqual(accepted,self.d.local_command(request,0))
+            thread.assert_called_once()
+            self.assertEqual(thread.call_args.kwargs["target"], self.d.upgrade_codex)
+            status=self.d.local_command({"action":"status","releaseId":accepted["releaseId"]},0)
+            self.assertEqual((status["kind"],status["targetVersion"],status["currentReleaseId"]),
+                             ("codex-cli","1.1.0","release"))
+            self.assertNotIn("probeCwd", status)
+            with self.assertRaisesRegex(m.DeployError,"active"):
+                self.d.local_command(dict(request,requestId="b"*32),0)
+            job=self.d.state["jobs"][accepted["releaseId"]]
+            job.update(state="recovery_failed")
+            with self.assertRaisesRegex(m.DeployError,"Codex"):
+                self.d.local_command({"action":"rollback","requestId":"d"*32},0)
+            job.update(state="failed")
+            probe.write_text("drift")
+            self.assertFalse(self.d.health_status()["codexUpgrade"])
+            with self.assertRaisesRegex(m.DeployError, "probe"):
+                self.d.local_command(dict(request,requestId="e"*32),0)
+            thread.assert_called_once()
+        self.assertEqual(self.d.state["notifications"], [])
+
+    def test_codex_upgrade_does_not_change_bridge_release_and_rolls_back_only_its_runner(self):
+        request, _, latest, old_cli = self.codex_fixture()
+        installed = old_cli.parent.parent
+        runner_path = Path(self.config["runnerPlist"])
+        initial = runner_path.read_bytes()
+        states = {"pid":123,"restart":[],"fail":False,"calls":[]}
+        def command(args, **kwargs):
+            if "--version" in args: return b"codex-cli 1.0.0\n"
+            if "ls" in args:
+                return json.dumps([{"install_path":str(installed),"installed":True,"active":True}]).encode()
+            if "install" in args:
+                self.assertTrue(kwargs.get("owned_group"))
+                self.assertIn(kwargs["install_log"].name, {"candidate-install.log","mise-install.log"})
+                if any(arg.startswith("npm:@openai/codex@") for arg in args):
+                    self.assertIn(self.d.lock_file.fileno(),kwargs["pass_fds"])
+                    self.assertIn("npm_config_ignore_scripts=true",args)
+                    new_cli=latest.parent/"1.1.0"/"bin"/"codex"
+                    new_cli.parent.mkdir(parents=True,exist_ok=True)
+                    new_cli.write_text("new")
+                    new_cli.chmod(0o700)
+                    latest.unlink()
+                    latest.symlink_to("1.1.0")
+                else:
+                    self.assertIn("--ignore-scripts",args)
+                    (kwargs["cwd"]/"package-lock.json").write_text("{}")
+                return b""
+            if any("probe-codex-upgrade.mjs" in part for part in args):
+                phase="preflight" if "preflight" in args else "postflight"
+                version=args[args.index(phase)+5]
+                states["calls"].append((phase,version))
+                success=not (phase=="postflight" and version=="1.1.0" and states["fail"])
+                return json.dumps({"ok":success,"phase":phase,"version":version,"text":"OK","tools":0,
+                     "actualRunner":phase=="postflight","nativeSha256":("a" if version=="1.0.0" else "b")*64,
+                     "previous":{"version":"1.0.0","nativeSha256":"a"*64},
+                     "model":"model","effort":"medium","accountHash":"c"*64,"files":{},"memory":"off"}).encode()
+            raise AssertionError("unexpected process invocation")
+        def restart(component):
+            self.assertIsNone(getattr(self.fake,"log_path",None), "service inspection must not overwrite an installation log")
+            states["restart"].append(component)
+            states["pid"]+=1
+        with patch.object(m.threading,"Thread"), patch.object(self.fake,"command",side_effect=command), \
+                patch.object(self.d,"verify"), patch.object(self.d,"restart",side_effect=restart), \
+                patch.object(self.d,"pid",side_effect=lambda kind="bridge":123 if kind=="bridge" else states["pid"]), \
+                patch.object(self.d,"runtime_config",return_value={}), patch.object(m.Path,"home",return_value=self.root):
+            for fail in (True, False):
+                states["fail"]=fail
+                states["calls"].clear()
+                states["restart"].clear()
+                result=self.d.local_command(dict(request,requestId=("d" if fail else "f")*32),0)
+                job=self.d.state["jobs"][result["releaseId"]]
+                self.d.upgrade_codex(job)
+                self.assertEqual(job["state"],"rolled_back" if fail else "published",job.get("error"))
+                self.assertEqual(states["restart"],["runner","runner"] if fail else ["runner"])
+                self.assertEqual(states["calls"][:2],[("preflight","1.1.0"),("postflight","1.1.0")])
+                if fail:
+                    self.assertEqual(states["calls"][-1],("postflight","1.0.0"))
+                    self.assertEqual(runner_path.read_bytes(),initial)
+                self.assertEqual(os.readlink(latest),"1.0.0" if fail else "1.1.0")
+                self.assertEqual(self.d.state["current"],"release")
+                self.assertFalse((self.d.root/"maintenance.json").exists())
+                self.assertEqual(self.d.state["notifications"], [])
+
+    def test_crash_recovery_never_uses_application_rollback_for_codex(self):
+        request, _, _, _ = self.codex_fixture()
+        with patch.object(m.threading,"Thread"):
+            result=self.d.local_command(request,0)
+        job=self.d.state["jobs"][result["releaseId"]]
+        job["state"]="switching"
+        with patch.object(self.d,"rollback") as rollback, patch.object(self.d,"rollback_codex") as cli:
+            self.d.recover()
+            cli.assert_called_once_with(job)
+            rollback.assert_not_called()
+        job["state"]="preparing"
+        marker=self.d.root/"maintenance.json"
+        m.atomic(marker,{"releaseId":"unrelated"})
+        self.d.recover()
+        self.assertEqual(job["state"],"failed")
+        self.assertEqual(json.loads(marker.read_text())["releaseId"],"unrelated")
+
     def test_prepare_build_and_hashes(self):
         self.d.prepare(self.job)
         self.assertEqual(self.job["state"], "prepared")
@@ -1097,6 +1261,154 @@ class Tests(unittest.TestCase):
         with patch.object(self.d, "git", side_effect=git):
             with self.assertRaisesRegex(m.DeployError, "separately reviewed migration"):
                 self.d.compatible({"commit": "newcommit"}, {"EnvironmentVariables": {"CODEBRIDGE_RELEASE_COMMIT": "d" * 40}})
+
+
+    def reviewed_change(self, sources, review, ddl, *, history=None):
+        runner = self.root / "runner.plist"
+        runner.write_bytes(plistlib.dumps({"WorkingDirectory":str(self.source),
+                                         "ProgramArguments":["/usr/bin/node","runner.js"]}))
+        self.config["runnerPlist"] = str(runner)
+        commit, baseline = "b"*40, "a"*40
+        review_dir = self.d.root/"reviews"
+        review_dir.mkdir(mode=0o700,exist_ok=True)
+        file = review_dir / (commit+".json")
+        hashes = {name:m.hashlib.sha256(text.encode()).hexdigest() for name,text in sources.items()}
+        receipt = dict(baseline=baseline,commit=commit,sourceHashes=hashes,reviewer="maintainer",
+                       reviewedAt="2026-11-01T00:00:00Z",**review)
+        m.atomic(file,receipt)
+        if history:
+            self.d.state["jobs"]["prior"] = {"state":"published","commit":commit,
+                "previousCommit":baseline,"hashes":dict(hashes),history:str(file)}
+
+        def git(*args):
+            if args[:2]==("diff","--name-only"):
+                if "--diff-filter=D" in args: return b""
+                if "--diff-filter=A" in args:
+                    return "\n".join(sorted({name for name,_ in ddl})).encode()
+                return "\n".join(sources).encode()
+            if args[:2]==("diff","--unified=0"):
+                return "".join("+++ b/"+name+"\n"+change+"\n" for name,change in ddl).encode()
+            if args[0]=="show": return sources[args[1].split(":",1)[1]].encode()
+            if args[0]=="rev-parse" and args[1]==commit+"^": return baseline.encode()
+            raise AssertionError(args[0])
+        def check():
+            job=dict(self.job,commit=commit)
+            with patch.object(self.d,"git",side_effect=git):
+                self.d.compatible(job, {"EnvironmentVariables":{"CODEBRIDGE_RELEASE_COMMIT":baseline}})
+            return job
+        return check,file,receipt
+
+    def test_reviewed_multi_database_mapping_and_sqlite_sidecars(self):
+        sources={"apps/bridge/src/first.ts":'privateDatabase(root,"one.sqlite")',
+                 "apps/bridge/src/second.ts":'privateDatabase(this.options.dataDir,"two.sqlite")',
+                 "apps/bridge/src/cli.ts":"caller"}
+        ddl=[(module,"+ CREATE TABLE IF NOT EXISTS sample(id)") for module in list(sources)[:2]]
+        check,file,receipt=self.reviewed_change(sources,{"scope":"new-database-only","databases":["two.sqlite","one.sqlite"]},ddl)
+        self.assertEqual(check()["reviewedDatabaseInitialization"]["databases"],["two.sqlite","one.sqlite"])
+        for patch_data in ({"databases":["one.sqlite","wrong.sqlite"]},{"databases":["one.sqlite","one.sqlite"]},
+                           {"database":"one.sqlite"},{"databases":["../one.sqlite","two.sqlite"]}):
+            m.atomic(file,{**receipt,**patch_data})
+            with self.assertRaises(m.DeployError): check()
+        m.atomic(file,receipt)
+        sidecar=self.data/"two.sqlite-shm"
+        sidecar.symlink_to(self.root/"missing")
+        with self.assertRaises(m.DeployError): check()
+        self.assertTrue(sidecar.is_symlink())
+
+    def test_fresh_paired_journals_cover_all_dynamic_targets_and_cannot_use_a_single_dummy_name(self):
+        files=["apps/bridge/src/"+name+".ts" for name in
+               ("slack-journal","slack","bot-accounts","paired-session","cli","catalog")]
+        files+=["packages/core/src/bot-accounts.ts","packages/core/src/config-schema.ts"]
+        repo=Path(__file__).resolve().parents[1]
+        sources={file:(repo/file).read_text() for file in files}
+        journal=files[0]
+        ddl=[(journal,"+"+line) for line in sources[journal].splitlines() if "CREATE TABLE" in line]
+        check,file,receipt=self.reviewed_change(sources,{"scope":"new-paired-journals-v1"},ddl)
+        self.assertEqual(check()["reviewedDatabaseInitialization"]["scope"],"new-paired-journals-v1")
+        self.assertFalse((self.data/"slack.sqlite").exists())
+        for name in ["Slack.sqlite","BOT-weixin-A.sqlite-wal","slack.sqlite","bot-weixin-primary.sqlite",
+                     "bot-telegram-lab-2.sqlite-shm","slack.sqlite-wal",
+                     "bot-discord-work.sqlite-journal","bot-wecom-work.sqlite-wal"]:
+            target=self.data/name
+            target.write_bytes(b"untouched")
+            with self.assertRaisesRegex(m.DeployError,"schema change"): check()
+            self.assertEqual(target.read_bytes(),b"untouched")
+            target.unlink()
+        for change in ({"database":"demo.sqlite","scope":"new-database-only"},{"database":"slack.sqlite"},
+                       {"sourceHashes":{k:v for k,v in receipt["sourceHashes"].items() if k!=files[-1]}},
+                       {"sourceHashes":{**receipt["sourceHashes"],files[-1]:"0"*64}}):
+            m.atomic(file,{**receipt,**change})
+            with self.assertRaises(m.DeployError): check()
+        m.atomic(file,receipt)
+        ddl.append((journal,"+ CREATE TABLE IF NOT EXISTS unrelated(id)"))
+        with self.assertRaises(m.DeployError): check()
+        ddl.pop()
+        alias=file.with_suffix(".saved")
+        file.rename(alias)
+        file.symlink_to(alias)
+        with self.assertRaises(m.DeployError): check()
+
+    def historic_review(self,table):
+        grant=table=="temporary_agents"
+        module="apps/bridge/src/group-grants.ts"
+        files={module,"apps/bridge/src/group-policy-runtime.ts","apps/bridge/src/cli.ts"}
+        if grant:
+            files.update(["apps/bridge/src/deployment.ts","apps/bridge/src/session-api.ts",
+                          "apps/bridge/src/session-runtime-api.ts","packages/channel-feishu/src/bridge.ts",
+                          "packages/core/src/types.ts","packages/runner-host/src/server.ts"])
+        sql=("CREATE TABLE IF NOT EXISTS temporary_agents(\n"
+             "      appId TEXT NOT NULL, chatId TEXT NOT NULL, userId TEXT NOT NULL, grantedBy TEXT NOT NULL,\n"
+             "      expiresAt INTEGER NOT NULL, revokedAt INTEGER, grantId TEXT NOT NULL, senderName TEXT NOT NULL,\n"
+             "      PRIMARY KEY(appId,chatId,userId))") if grant else \
+             "CREATE TABLE IF NOT EXISTS proposal_journal(app TEXT PRIMARY KEY, body TEXT NOT NULL)"
+        dbfile=self.data/"group-grants.sqlite"
+        with contextlib.closing(sqlite3.connect(dbfile)) as db:
+            db.execute(sql)
+            schema=db.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+        dbfile.chmod(0o600)
+        history="appliedTemporaryGrantReview" if grant else "appliedJournalReview"
+        meta={"scope":"applied-temporary-agents-v1" if grant else "applied-proposal-journal-v1",
+              "database":dbfile.name,"schemaHash":m.hashlib.sha256(json.dumps(schema).encode()).hexdigest()}
+        if not grant:
+            original=self.data/"group-proposals.json"
+            m.atomic(original,{"case":"pending"})
+            meta.update(legacyHash=m.hashlib.sha256(original.read_bytes()).hexdigest())
+        source="    this.db.exec("+('`'+sql+'`' if grant else '"'+sql+'"')+");"
+        sources={file:source if file==module else file for file in files}
+        return self.reviewed_change(sources,meta,[(module,"+"+source.splitlines()[0])],history=history)
+
+    def test_restored_applied_temporary_review_requires_historical_commit_files_and_empty_table(self):
+        check,file,receipt=self.historic_review("temporary_agents")
+        self.assertEqual(check()["appliedTemporaryGrantReview"],str(file))
+        previous=self.d.state["jobs"].pop("prior")
+        with self.assertRaises(m.DeployError): check()
+        self.d.state["jobs"]["prior"]=previous
+        previous["hashes"]["apps/bridge/src/cli.ts"]="a"*64
+        with self.assertRaises(m.DeployError): check()
+        previous["hashes"]=receipt["sourceHashes"]
+        with contextlib.closing(sqlite3.connect(self.data/"group-grants.sqlite")) as db:
+            db.execute("INSERT INTO temporary_agents VALUES('a','c','u','owner',1,NULL,'id','test')")
+            db.commit()
+        with self.assertRaises(m.DeployError): check()
+
+    def test_journal_review_requires_empty_table_and_changed_decisions_prevent_rollback(self):
+        check,file,receipt=self.historic_review("proposal_journal")
+        job=check()
+        self.assertEqual(job["appliedJournalReview"],str(file))
+        job["previousPlist"]=str(self.plist)
+        self.d.require_rollback_readers(job)
+        with contextlib.closing(sqlite3.connect(self.data/"group-grants.sqlite")) as db:
+            db.execute("INSERT INTO proposal_journal VALUES('a',?)",(json.dumps({"case":"pending"}),))
+            db.commit()
+            with self.assertRaises(m.DeployError): check()
+            self.d.require_rollback_readers(job)
+            db.execute("UPDATE proposal_journal SET body='{}'")
+            db.commit()
+        with self.assertRaisesRegex(m.DeployError,"approval state"): self.d.require_rollback_readers(job)
+        self.d.rollback(job)
+        self.assertEqual(job["state"],"recovery_failed")
+        self.assertTrue((self.d.root/"maintenance.json").exists())
+        self.assertFalse(any("bootout" in call for call in self.fake.calls))
 
     def test_only_reviewed_fresh_database_initialization_can_pass_schema_gate(self):
         store = "apps/bridge/src/new-store.ts"

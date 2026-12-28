@@ -41,6 +41,21 @@ it("maps each reviewed recipe to one local binary and fixed argv without startin
   expect(existsSync(join(root,"trace"))).toBe(false);
 });
 
+it("uses Antigravity's native ACP entry without pre-authorizing its tools", async () => {
+  const {root,program}=fixture();
+  expect(listAcpPresets(root)).toContainEqual({
+    id:"agy", name:"Google Antigravity (AGY)", command:"agy", args:["acp","--disable-telemetry"], found:true,
+  });
+  const preset=presetRegistration(["--preset","agy","--cwd",root],root);
+  expect(preset.argv).toEqual([program,"acp","--disable-telemetry"]);
+  const registry=new AcpInstances(root,{});
+  const { revision }=await registry.register("acp-agy",preset.name,root,preset.argv,undefined,preset.presetId);
+  await registry.register("acp-agy",preset.name,root,preset.argv,revision,preset.presetId);
+  expect(existsSync(join(root,"trace"))).toBe(false);
+  expect((await registry.probe("acp-agy",revision)).status).toBe("ready");
+  expect(registry.disable("acp-agy",revision)).toMatchObject({enabled:false});
+});
+
 it("rejects argument overrides, unknown agents, absent binaries and relative paths", () => {
   const flags = ["--cwd","/project","--preset","kimi"];
   for (const extra of [["--preset","gemini"],["--program","./x"],["--","x"],["--approve"],["--env","x"]])

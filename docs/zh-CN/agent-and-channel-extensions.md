@@ -42,6 +42,7 @@ codebridge-runner acp register acp-kimi --preset kimi --cwd "$PWD" --approve "<�
 
 | 预设 ID | 程序 | 启动参数 |
 | --- | --- | --- |
+| `agy` | Google Antigravity（AGY） | `agy acp --disable-telemetry` |
 | `gemini` | Gemini CLI | `gemini --acp` |
 | `kimi` | Kimi CLI | `kimi acp` |
 | `qwen` | Qwen Code | `qwen --acp` |
@@ -55,6 +56,8 @@ codebridge-runner acp register acp-kimi --preset kimi --cwd "$PWD" --approve "<�
 | `qoder` | Qoder CLI | `qoder --acp` |
 | `auggie` | Augment Code | `auggie --acp` |
 | `junie` | JetBrains Junie | `junie --acp true` |
+
+**接入 AGY**　请先用 `agy acp --help` 确认本机提供 [Antigravity 原生 ACP](https://antigravity.google/docs/ide/extensions/acp/)。登记预览命令是 `codebridge-runner acp register acp-agy --preset agy --cwd "$PWD"`。审批时核对程序路径和修订。若需要登录，请使用该实例登记时显示的独立 HOME，按本机 AGY 的帮助完成授权。预设关闭遥测，保留工具授权询问。握手通过后再验证模型、权限和续聊。
 
 启动形式参考 [ACP Agent 列表](https://agentclientprotocol.com/get-started/agents)、[Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/developers/architecture/) 和 [Goose CLI](https://github.com/aaif-goose/goose/blob/main/documentation/docs/guides/goose-cli-commands.md)。各程序的登录、能力和恢复支持取决于本机版本。网关转接类程序还需单独核对其下游账号和会话策略。
 

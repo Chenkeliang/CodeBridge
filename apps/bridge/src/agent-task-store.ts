@@ -13,8 +13,15 @@ type StoredTask = AgentTaskDefinition & { pendingProjection?: { version: number;
 function encodeTask(task: StoredTask): string {
   return JSON.stringify(task.watch ? { ...task, enabled: false, watchEnabled: task.enabled } : task);
 }
+const reviewPause = "执行结果不明，调度已暂停。请核对上次运行记录和实际结果，再决定是否恢复或重新执行。";
 function decodeTask(data: string): StoredTask {
   const task: StoredTask & { watchEnabled?: boolean } = JSON.parse(data);
+  // Older schedulers used the same text for a completed tool call and an
+  // interruption. Preserve the recorded outcome, review lock and schedule.
+  if (task.pendingReviewAttemptId !== undefined &&
+      task.pausedReason === "执行结果不明：本次已中断，请核对实际结果后再恢复或重新执行") {
+    task.pausedReason = reviewPause;
+  }
   if (task.watch) task.enabled = task.watchEnabled === true && task.pendingReviewAttemptId === undefined &&
     (!task.followup || task.followup.status === "waiting");
   delete task.watchEnabled;
@@ -291,7 +298,10 @@ export class AgentTaskStore {
           }
           if (next.outcomeUncertain && (!task.followup || task.followup.status === "waiting")) {
             task.enabled = false; task.nextRunAt = null; task.pendingReviewAttemptId = id;
-            task.pausedReason = "执行结果不明：本次已中断，请核对实际结果后再恢复或重新执行"; task.version++;
+            task.pausedReason = next.status === "interrupted"
+              ? "执行结果不明，上次运行已中断。请核对实际结果，再决定是否恢复或重新执行。"
+              : reviewPause;
+            task.version++;
             if (task.followup) task.pendingProjection = { version: task.version };
           }
           this.write(task);

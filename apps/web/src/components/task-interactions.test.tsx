@@ -246,6 +246,39 @@ it("resends the stored result without rerunning, downloads the file and opens it
   await click("下载"); expect(api.downloadTaskFile).toHaveBeenCalledWith("taskfile_fixture", "fixture.md");
   await click("进入会话处理"); expect(open).toHaveBeenCalledWith("sess_fixture");
 });
+it("does not suggest replaying a completed follow-up awaiting review", async () => {
+  const value=structuredClone(detail);
+  value.attempt.status="succeeded";
+  value.attempt.definition.followup=followup;
+  value.attempt.outcomeUncertain=true;
+  vi.mocked(api.agentTaskAttempt).mockResolvedValue(value);
+  vi.mocked(api.agentTask).mockResolvedValue({ task:{...task,followup,pendingReviewAttemptId:value.attempt.id},
+    revision:value.revision,runs:[value.attempt],total:1,nextOffset:null });
+  await act(async()=>root.render(<AgentTasksPage initial={{taskId:task.id,attemptId:value.attempt.id}}
+    onNotify={vi.fn()} onOpenSession={vi.fn()}/>));
+  expect(button("重新执行这次").disabled).toBe(true);
+  expect(host.textContent).toContain("跟进不能重跑");
+  expect(host.textContent).not.toContain("请确认再次执行");
+});
+it("shows a completed but unverified run without mislabelling it interrupted", async () => {
+  const value = structuredClone(detail);
+  value.attempt.status = "succeeded";
+  value.attempt.outcomeUncertain = true;
+  const held = { ...task, enabled:false, nextRunAt:null, pendingReviewAttemptId:value.attempt.id,
+    pausedReason:"执行结果不明，上次运行已中断" };
+  vi.mocked(api.agentTask).mockResolvedValue({task:held,revision:value.revision,runs:[value.attempt],total:1,nextOffset:null});
+  vi.mocked(api.agentTaskAttempt).mockResolvedValue(value);
+  await act(async()=>root.render(<AgentTasksPage initial={{taskId:task.id}} onNotify={vi.fn()} onOpenSession={vi.fn()}/>));
+  expect(host.textContent).toContain("运行已完成，实际效果仍需核对");
+  expect(host.textContent).not.toContain("已中断");
+  expect(button("运行一次").disabled).toBe(true);
+  expect(button("恢复未来调度").disabled).toBe(true);
+  await click("查看待核对的运行");
+  expect(host.querySelector('[aria-label="已核对中断执行结果"]')).toBeNull();
+  expect(host.querySelector('[aria-label="已核对实际执行结果"]')).not.toBeNull();
+  expect(button("重新执行这次").disabled).toBe(true);
+  expect(api.agentTaskAction).not.toHaveBeenCalled();
+});
 it("requires acknowledgement before retrying an interrupted run and hides an unavailable session link", async () => {
   const value = structuredClone(detail); value.attempt.status = "interrupted"; value.sessionAvailable = false; vi.mocked(api.agentTaskAttempt).mockResolvedValue(value);
   await act(async () => root.render(<AgentTasksPage initial={{ taskId: task.id, attemptId: detail.attempt.id }} onNotify={vi.fn()} onOpenSession={vi.fn()} />));

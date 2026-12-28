@@ -17,6 +17,8 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     publish = commands.add_parser("publish", help="build, verify, and deploy an exact commit")
     publish.add_argument("--ref", required=True, help="full Git commit hash")
+    upgrade = commands.add_parser("upgrade-codex", help="upgrade only the Runner's managed Codex CLI")
+    upgrade.add_argument("--version", required=True, help="exact stable Codex CLI version")
     for action in ("status", "cancel"):
         commands.add_parser(action).add_argument("release_id", nargs="?")
     commands.add_parser("rollback", help="restore the previous deployment")
@@ -27,6 +29,10 @@ def main():
         if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", args.ref):
             parser.error("--ref must be the full Git commit hash")
         request["ref"] = args.ref
+    if args.action == "upgrade-codex":
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
+            parser.error("upgrade-codex requires an exact stable version")
+        request["version"] = args.version
     if getattr(args, "release_id", None):
         request["releaseId"] = args.release_id
     mutation = args.action != "status"

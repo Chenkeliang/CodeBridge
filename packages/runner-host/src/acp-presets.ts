@@ -4,6 +4,7 @@ import path from "node:path";
 // Local launch recipes, not install commands or evidence of protocol compatibility.
 // Keep in sync with the agent providers' stdio instructions (see the setup guide).
 export const acpPresets = [
+  { id:"agy", name:"Google Antigravity (AGY)", command:"agy", args:["acp","--disable-telemetry"] },
   { id:"gemini", name:"Gemini CLI", command:"gemini", args:["--acp"] },
   { id:"kimi", name:"Kimi CLI", command:"kimi", args:["acp"] },
   { id:"qwen", name:"Qwen Code", command:"qwen", args:["--acp"] },
