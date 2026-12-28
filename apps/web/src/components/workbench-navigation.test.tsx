@@ -29,6 +29,10 @@ it("opens the real workbench's mobile session picker and returns to the workspac
     expect(host.querySelector("h1")?.textContent).toBe("运行总览");
     await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="会话"]')!.click());
     expect(host.querySelector('dialog[aria-label="会话列表"]')).toBeNull();
+    const project=host.querySelector('.cb-thread-head button[aria-label="选择项目目录"]')!;
+    expect(host.querySelector("#"+project.getAttribute("aria-describedby"))?.textContent).toBe("默认工作目录");
+    expect(host.querySelector('.cb-welcome .cb-pick-directory')).toBeNull();
+    expect(host.querySelector('.cb-thread-head')?.textContent).not.toContain("新建会话");
     const toggle = host.querySelector('[aria-controls="workbench-session-panel"]') as HTMLButtonElement;
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     await act(async () => toggle.click());

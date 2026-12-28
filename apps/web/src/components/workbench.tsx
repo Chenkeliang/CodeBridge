@@ -9,6 +9,8 @@ import { BrandAgentIcon } from "@/components/brand-agent-icon";
 import { CommandPalette } from "@/components/command-palette";
 import { Composer } from "@/components/composer";
 import { LoadingConversation } from "@/components/conversation";
+import { PersonalLoading } from "./task-ui";
+import "./personal-page.css";
 import { PixelMark } from "@/components/pixel-mark";
 import {
   providerHistoryErrorPresentation,
@@ -125,7 +127,7 @@ export function Workbench() {
   const [permissionMode, setPermissionMode] = useState("");
   const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
   const [approvalStatusOverrides, setApprovalStatusOverrides] = useState<Record<string, RuntimeApprovalStatus>>({});
-  const [panelOpen, setPanelOpen] = useState(false);
+  const [panelOpen, setPanelOpen] = useState<false | "list" | "batch">(false);
   const [query, setQuery] = useState("");
   const workspace = useWorkspace(sessions, selectedSessionId);
   const { receive: receiveWorkspace } = workspace;
@@ -135,6 +137,8 @@ export function Workbench() {
   const needsProject = workspace.space.id !== workspace.home.id && !workspace.project?.cwd;
   const [addingProject, setAddingProject] = useState(false);
   const [drawer, setDrawer] = useState(false);
+  const deletingSession = useRef(false);
+  const [deleting, setDeleting] = useState(false);
   const closeDrawer = useCallback(()=>setDrawer(false), []);
   const [pathMenu, setPathMenu] = useState(false);
   const [agentMenu, setAgentMenu] = useState(false);
@@ -675,7 +679,7 @@ export function Workbench() {
     if (nextArea !== "agents") { setPanelOpen(false); closeDrawer(); }
     if (nextArea === "agents" && (target?.archived || target?.trash)) {
       setShowArchived(true);
-      setPanelOpen(true);
+      setPanelOpen("list");
       setQuery("");
     }
     // Set the initial focus and pagination in the same render that mounts the destination.
@@ -691,7 +695,7 @@ export function Workbench() {
   async function selectAgent(agentId: string) {
     if (!await enterArea("agents")) return;
     setAttentionItem(undefined);
-    if (area !== "agents") setPanelOpen(true);
+    if (area !== "agents") setPanelOpen("list");
     deepLinkHandled.current = true;
     explicitNew.current = false;
     selectedAgentRef.current = agentId;
@@ -1150,7 +1154,7 @@ export function Workbench() {
     }
   }
 
-  async function applySessionUpdate(sessionId: string, update: Record<string, unknown>) {
+  async function applySessionUpdate(sessionId: string, update: Record<string, unknown>, inPanel = false) {
     setError(null);
     try {
       const updated = await api.updateSession(sessionId, update);
@@ -1168,19 +1172,20 @@ export function Workbench() {
           if (nextOptions && selectedSessionRef.current === sessionId) setConfigOptions(nextOptions);
         }
       }
-      if (updated.archived_at && selectedSessionRef.current === sessionId) {
+      if (update.archived === true && updated.archived_at && selectedSessionRef.current === sessionId) {
         explicitNew.current = true;
         const p = workspace.project;
         workspace.setChoice({spaceId:workspace.space.id,projectId:p?.cwd && workspace.byId.has(p.id) ? p.id : undefined});
         window.localStorage.removeItem(`codebridge:last-session:${updated.agent_id}`);
         selectedSessionRef.current = null;
         setSelectedSessionId(null);
-        setShowArchived(false);
+        if (!inPanel) setShowArchived(false);
       }
       if(update.trashed) notify("已移入回收站");
       setMenuOpen(false);
       return true;
     } catch (caught) {
+      if (inPanel) throw caught;
       setError(messageOf(caught));
       notify(messageOf(caught),"error");
       return false;
@@ -1209,11 +1214,15 @@ export function Workbench() {
     void updateSession({ config_overrides: next });
   }
 
-  async function deleteSessionById(sessionId: string) {
+  async function deleteSessionById(sessionId: string, confirmInPanel?: typeof ask) {
+    if (deletingSession.current) return false;
+    deletingSession.current=true;
     try {
       const row=sessions.find(s=>s.session_id===sessionId);
-      if(!row?.trashed){await applySessionUpdate(sessionId,{archived:true,trashed:true});return;}
-      if(await ask({title:"永久删除会话？",detail:(row.title||"未命名会话")+" 将无法恢复，可能同时删除本机 Agent 的原始历史。",danger:true,confirmLabel:"永久删除",inputLabel:"输入 删除 确认"})!=="删除")return;
+      if(!row) throw new Error("找不到这条会话，请刷新后再试。");
+      if(!row.trashed) return await applySessionUpdate(sessionId,{archived:true,trashed:true},!!confirmInPanel);
+      if(await (confirmInPanel ?? ask)({title:"永久删除会话？",detail:(row.title||"未命名会话")+" 将无法恢复，可能同时删除本机 Agent 的原始历史。",danger:true,confirmLabel:"永久删除",inputLabel:"输入 删除 确认",expectedInput:"删除"})!=="删除")return;
+      setDeleting(true);
       await api.deleteSession(sessionId,row.updated_at);
       listRequests.current++;
       forget(sessionId);
@@ -1227,7 +1236,12 @@ export function Workbench() {
       }
       notify("会话已永久删除");
     } catch (caught) {
-      setError(messageOf(caught));
+      if (confirmInPanel) throw caught;
+      notify(messageOf(caught),"error");
+      return false;
+    } finally {
+      deletingSession.current=false;
+      setDeleting(false);
     }
   }
 
@@ -1380,6 +1394,28 @@ export function Workbench() {
     && providerHistory.sessionId === selectedSessionId
     ? providerHistory
     : null;
+  const projectControl = area==="agents" && !selectedSession && !loading && !selectedAgentNeedsSetup && !selectedAgentUnavailable ?
+    (needsProject && !workspace.stale ?
+      <button type="button" className="cb-pick-directory" onClick={()=>setAddingProject(true)}>
+        <Plus size={16}/>添加项目目录
+      </button> : <Popover open={pathMenu} onOpenChange={setPathMenu}>
+      <PopoverTrigger asChild>
+        <button className="cb-pick-directory" type="button" aria-label="选择项目目录" aria-describedby="cb-blank-project" title={workspace.project?.cwd || "选择项目目录"}>
+          <Folder size={16}/><span id="cb-blank-project">{workspace.stale ? "原目录不可用，请重新选择" : workspace.project?.name ?? "默认工作目录"}</span><ChevronDown size={14}/>
+        </button>
+      </PopoverTrigger>
+      <PopoverContent className="cb-choices cb-dir-choices" align="start" sideOffset={8} collisionPadding={25}>
+        {workspace.space.id===workspace.home.id && <button type="button" aria-pressed={!workspace.project && !workspace.stale} onClick={()=>void startBlank(selectedAgentId,null)}>
+          <Folder size={16}/><span>默认工作目录</span>{!workspace.project && !workspace.stale && <Check/>}
+        </button>}
+        {[...workspace.byId.values()].filter(p=>p.cwd && p.spaceId===workspace.space.id).map(p=>
+          <button type="button" key={p.id} aria-pressed={workspace.project?.id===p.id} onClick={()=>void startBlank(selectedAgentId,p)}>
+            <Folder size={16}/><span>{p.name}<small>{p.cwd}</small></span>{workspace.project?.id===p.id && <Check/>}
+          </button>)}
+        {!workspace.editable && <p>创建会话后可添加工作目录</p>}
+      </PopoverContent>
+    </Popover>) : null;
+
   const providerHistorySurface = selectedProviderHistory ? <ProviderHistoryImportCard
     onImport={() => { void importSelectedProviderHistory(); }}
     onRetryImport={() => { void importSelectedProviderHistory(); }}
@@ -1408,6 +1444,7 @@ export function Workbench() {
       />
 
       {panelOpen && area === "agents" && <div className="contents"><SessionPanel key={editorEpoch} initialTrash={destination.trash}
+        initialBatch={panelOpen==="batch"}
         trashCount={sessions.filter(s=>s.agent_id===selectedAgentId&&s.trashed).length}
         agent={selectedAgent}
         agents={agents}
@@ -1426,8 +1463,8 @@ export function Workbench() {
           void reload(true);
         }}
         onSession={selectSession}
-        onUpdateSession={(session, update) => applySessionUpdate(session.session_id, update)}
-        onDeleteSession={(session) => deleteSessionById(session.session_id)}
+        onUpdateSession={(session, update) => applySessionUpdate(session.session_id, update, true)}
+        onDeleteSession={(session, confirmDelete) => deleteSessionById(session.session_id, confirmDelete)}
         onToggleArchived={() => setShowArchived((current) => !current)}
         showArchived={showArchived}
       /></div>}
@@ -1436,8 +1473,8 @@ export function Workbench() {
         {area === "agents" && <WorkspaceSidebar view={workspace} needsProject={needsProject} sessions={labeled}
           agents={agents} agentId={selectedAgentId} selectedId={selectedSessionId}
           state={sessionView ? runState === "idle" && sessionView.snapshot.runtime.queue.total > 0 ? "queued" : runState : undefined}
-          drawer={drawer} onClose={closeDrawer} onError={text=>notify(text,"error")}
-          onSelect={selectSession} onSpace={chooseSpace} onManage={()=>{setQuery("");setShowArchived(false);setPanelOpen(true);}}
+          drawer={drawer && !decision} deleting={deleting} onClose={closeDrawer} onError={text=>notify(text,"error")}
+          onSelect={selectSession} onSpace={chooseSpace} onManage={()=>{setQuery("");setShowArchived(false);setPanelOpen("batch");}}
           onNew={()=>void startBlank(selectedAgentId, workspace.project?.cwd && workspace.editable ? workspace.project : null)}
           onCreate={async (project,id,title,open,key)=>{await createSession(id,project,title,open,key);}}
           onChange={changeWorkspace} onUpdate={applySessionUpdate} onDelete={deleteSessionById}
@@ -1451,6 +1488,7 @@ export function Workbench() {
         </div>}
         {area==="agents"&&selectedSession?.related_task&&<button className="cb-linked-task text-left text-xs text-muted" onClick={()=>void enterArea("tasks",undefined,{task:{taskId:selectedSession.related_task!.id,attemptId:selectedSession.related_task!.attempt}})}>查看关联任务 · {selectedSession.related_task.name} →</button>}
         {area === "agents" && <SessionHeader
+          projectControl={projectControl}
           onDrawer={()=>setDrawer(true)}
           favorite={!!selectedSessionId && workspace.favorites.has(selectedSessionId)}
           onFavorite={workspace.editable && selectedSessionId && !selectedSession?.archived_at ? ()=>
@@ -1462,10 +1500,10 @@ export function Workbench() {
           waiting={needsApproval}
           menuOpen={menuOpen}
           menuView={menuView}
-          panelOpen={panelOpen}
+          panelOpen={!!panelOpen}
           renameDraft={renameDraft}
           onDelete={() => void deleteSelected()}
-          onTogglePanel={() => setPanelOpen((current) => !current)}
+          onTogglePanel={() => setPanelOpen((current) => current ? false : "list")}
           onMenu={() => { setMenuOpen((current) => !current); setMenuView("actions"); }}
           onMenuView={setMenuView}
           onRenameDraft={setRenameDraft}
@@ -1488,7 +1526,7 @@ export function Workbench() {
         ) : area === "tasks" ? (
           <TaskWorkspace onDirtyChange={setDirty} onScheduleSettings={()=>void enterArea("system",{config:"automation"})} initialTab={destination.taskTab} initial={taskLocation} key={[editorEpoch,taskLocation?.attemptId ?? taskLocation?.taskId ?? destination.taskTab ?? "tasks"].join("/")} onNotify={notify} onOpenSession={openTaskSession} />
         ) : area === "personal" ? (
-          <Suspense fallback={<LoadingConversation />}>
+          <Suspense fallback={<PersonalLoading onInbox={()=>void enterArea("inbox")}/>}>
             <PersonalPage onDirty={setDirty} onDue={updatePersonalDue} onInbox={()=>void enterArea("inbox")}/>
           </Suspense>
         ) : area === "inbox" ? (
@@ -1574,26 +1612,6 @@ export function Workbench() {
                 needsProject || pathMenu || agentMenu ? "wait" : attachments.length ? "file" :
                 draft.trim() ? "focus" : "hello"}/>
               <h1 className="font-brand">{selectedAgent ? "今天想做点什么？" : "选择一个可用的 Agent"}</h1>
-              {needsProject && !workspace.stale ?
-                <button type="button" className="cb-pick-directory" onClick={()=>setAddingProject(true)}>
-                  <Plus size={16}/>添加项目目录
-                </button> : <Popover open={pathMenu} onOpenChange={setPathMenu}>
-                <PopoverTrigger asChild>
-                  <button className="cb-pick-directory" aria-label="选择项目目录" title={workspace.project?.cwd || "选择项目目录"}>
-                    <Folder size={16}/><span>{workspace.stale ? "原目录不可用，请重新选择" : workspace.project?.name ?? "默认工作目录"}</span><ChevronDown size={14}/>
-                  </button>
-                </PopoverTrigger>
-                <PopoverContent className="cb-choices cb-dir-choices" sideOffset={8}>
-                  {workspace.space.id===workspace.home.id && <button type="button" aria-pressed={!workspace.project && !workspace.stale} onClick={()=>void startBlank(selectedAgentId,null)}>
-                    <Folder size={16}/><span>默认工作目录</span>{!workspace.project && !workspace.stale && <Check/>}
-                  </button>}
-                  {[...workspace.byId.values()].filter(p=>p.cwd && p.spaceId===workspace.space.id).map(p=>
-                    <button type="button" key={p.id} aria-pressed={workspace.project?.id===p.id} onClick={()=>void startBlank(selectedAgentId,p)}>
-                      <Folder size={16}/><span>{p.name}<small>{p.cwd}</small></span>{workspace.project?.id===p.id && <Check/>}
-                    </button>)}
-                  {!workspace.editable && <p>创建会话后可添加工作目录</p>}
-                </PopoverContent>
-              </Popover>}
               {addingProject && <WorkspaceEditor view={workspace} action={{kind:"addProject",space:workspace.space}}
                 agents={agents} agentId={selectedAgentId} onUpdate={applySessionUpdate} onChange={changeWorkspace}
                 onCreate={async(project,id,title,open,key)=>{ await createSession(id,project,title,open,key); }}
@@ -1607,7 +1625,7 @@ export function Workbench() {
                       <span>{selectedAgent?.display_name || "选择 Agent"}</span><ChevronDown size={13}/>
                     </button>
                   </PopoverTrigger>
-                  <PopoverContent className="cb-choices cb-dir-choices" side="top" align="start">
+                  <PopoverContent className="cb-choices cb-dir-choices" side="top" align="start" collisionPadding={25}>
                     {agents.map(a=><button type="button" key={a.agent_id} aria-pressed={a.agent_id===selectedAgentId}
                       onClick={()=>void startBlank(a.agent_id)}><BrandAgentIcon agentId={a.agent_id} className="size-4"/>
                       <span>{a.display_name}</span><small>{statusLabel[a.status] ?? "未就绪"}</small>
@@ -1655,7 +1673,7 @@ export function Workbench() {
               />
               <div className="cb-prompts">
                 <button onClick={()=>void enterArea("tasks")}><Activity size={15}/>查看任务状态</button>
-                <button disabled={needsProject || sending} onClick={()=>setDraft(t=>t+(t ? "\n":"")+"请只读查看当前项目最近的提交，按影响范围总结变化。")}><FileText size={15}/>总结最近变化</button>
+                {workspace.project?.cwd && !workspace.stale && <button disabled={sending} onClick={()=>setDraft(t=>t+(t ? "\n":"")+"请只读查看当前项目最近的提交，按影响范围总结变化。")}><FileText size={15}/>总结最近变化</button>}
               </div>
             </div>
           </div>

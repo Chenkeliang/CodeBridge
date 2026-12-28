@@ -5,6 +5,14 @@
 .co-bar,.co-row,.co-link,.co-mark{display:flex;align-items:center;gap:12px}
 .co-bar{justify-content:space-between;flex-wrap:wrap}
 .co-bar input{max-width:28rem}
+.co-find {flex-wrap:nowrap;gap:8px}
+.co-find input {min-width:0;flex:1}
+.co-find button {flex:none}
+.co-page .co-scope {display:flex;align-items:center;gap:4px;color:var(--agnet-ink-soft)}
+.co-technical {font-size:13px;color:var(--agnet-muted)}
+.co-technical summary {min-height:28px}
+.co-group .resource-state {white-space:nowrap}
+.co-group .co-mark {flex:none}
 .co-row{padding:18px;width:100%;text-align:left;flex-wrap:wrap;font-size:14px;overflow-wrap:anywhere}
 .co-row+.co-row{border-top:1px solid var(--agnet-line)}
 .co-page button.co-row:hover,.co-cap:hover{background:var(--agnet-surface-soft)}
@@ -19,7 +27,7 @@
 @media(max-width:580px){.co-row{padding:14px;gap:9px}.co-row .flex-1{flex-basis:55%}.co-row .flex-wrap{width:100%}.co-page .resource-tabs{flex-wrap:wrap}}
 @media(prefers-reduced-motion:reduce){.co-cap:hover{transform:none}}
 
-.co-mark,.co-cap .co-bar svg{color:var(--agnet-accent)}
+.co-mark{color:var(--agnet-accent)}
 .co-mark{background:var(--agnet-accent-soft)}
 .co-page strong{font-size:15px;font-weight:600}
 .co-row small{margin-top:4px}

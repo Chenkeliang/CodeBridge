@@ -44,6 +44,18 @@ async function show(hasStats: boolean) {
   return {host,onArea};
 }
 
+it("distinguishes pending delivery from service health without inferring a count from the first page",async()=>{
+  vi.mocked(api.channelConnections).mockResolvedValue({channels:[...older]});
+  vi.mocked(api.pendingTasks).mockResolvedValueOnce({total:45,issues:[],nextOffset:1,checkedAt:"2026-01-01T00:00:00Z",
+    items:[{id:"task-1",kind:"task_delivery",title:"示例通知",summary:"发送结果未知",sessionId:null,runId:null,agentId:null,updatedAt:"2026-01-01T00:00:00Z"}]});
+  const {host}=await show(false);
+  expect(host.querySelector(".cb-hero-title")?.textContent).not.toContain("一切就绪");
+  expect(host.querySelector(".cb-hero-facts")?.textContent).toContain("45 项待处理");
+  expect(host.querySelector(".issue")?.textContent).toContain("投递待核对");
+  expect(host.querySelector(".issue .tile.error")).not.toBeNull();
+  expect(host.querySelector(".issue")?.textContent).not.toContain("投递失败");
+});
+
 it("preserves three-source metrics and topology on an older Bridge", async () => {
   vi.mocked(api.channelConnections).mockResolvedValue({channels:[...older]});
   vi.mocked(api.workbenchActivity).mockResolvedValue({web:1,feishu:1,telegram:2,other:18});

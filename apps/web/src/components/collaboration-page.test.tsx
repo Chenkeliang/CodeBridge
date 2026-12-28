@@ -45,9 +45,28 @@ it("shows inherited, blocked and superseded grants by identity without changing 
   });
   expect(host.textContent).not.toContain("旧授权已失效");
   await click("能力目录");
+  expect(host.querySelector(".co-cap")?.textContent).toContain("1 个群已生效");
+  expect(host.textContent).toContain("授权未生效，查看原因");
   await click("修复状态");
   expect(host.textContent).toContain("预期影响 1 条");
   expect(host.textContent).toContain("当前 v2");
+  expect(api.request).not.toHaveBeenCalled();
+});
+
+it("discloses a blocked binding even when another group has an effective grant",async()=>{
+  api.management.mockResolvedValue({channels:[{channel:"feishu",configured:true,catalog:[
+    {id:"lookup",name:"查状态",status:"published",version:"v2",risk:"read_only",visibility:"group"},
+  ],groupAccess:[
+    {chat:"oc_enabled",grantVersion:1,environment:"test",writes:false,defaults:["lookup"],users:[],audit:[]},
+    {chat:"oc_stale",grantVersion:2,environment:"test",writes:false,defaults:[],users:[],audit:[],
+      bindings:{"":[{id:"lookup",version:"v1",epoch:1,reason:"需要重新审核"}]}},
+  ]}],alerts:[]});
+  api.managementChats.mockResolvedValue({chats:[]});
+  api.managementMembers.mockResolvedValue({members:[]});
+  await act(async()=>root.render(<CollaborationPage initial="catalog" navigate={vi.fn()}/>));
+  expect(host.querySelector(".co-scope")?.textContent).toContain("1 个群已生效 · 部分授权未生效");
+  await click("查状态");
+  expect(host.textContent).toContain("需要重新审核");
   expect(api.request).not.toHaveBeenCalled();
 });
 

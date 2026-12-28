@@ -475,7 +475,7 @@ export function SystemConfig({initialGroup="session",startAtIndex=false,onDirtyC
     <div className="sys-wrap">
       <header className="sys-heading">
         <div className="sys-intro"><h1>配置中心</h1>
-          {indexVisible ? <p>按使用场景调整工作台，保存前核对变化。</p> : editing && <button
+          {!indexVisible && editing && <button
             type="button" className="cb-back-index" disabled={busy} onClick={()=>{search("");setAtIndex(true);resetScroll();}}>
             <ArrowLeft size={14}/>全部配置</button>}
         </div>
@@ -536,7 +536,20 @@ export function SystemConfig({initialGroup="session",startAtIndex=false,onDirtyC
           aria-labelledby={panelId+"-"+(selecting?group:"heading")}>
           <fieldset disabled={busy} className="sys-panel" key={selected?heading:needle?"search":group}>
             <div className="sys-panel-head"><div className="sys-glyph"><Icon size={19}/></div>
-              <div><h2 ref={title} tabIndex={-1} id={panelId+"-heading"}>{heading}</h2><p>{review?"将更新 "+updated.length+" 项设置，保存前会再次核对版本。":replacement?"草稿尚未提交。请对照最新值，选择是否保留修改。":needle?matches.length+" 个匹配项":current.hint}</p></div>
+              <div><h2 ref={title} tabIndex={-1} id={panelId+"-heading"}>
+                <span>{heading}</span>
+                {selecting && <Select disabled={busy} value={group} onValueChange={value=>chooseGroup(groups.findIndex(g=>g.id===value))}>
+                  <SelectTrigger aria-label="切换配置分组" className="sys-group-picker"><SelectValue>{current.label}</SelectValue></SelectTrigger>
+                  <SelectContent align="start" className="border-line bg-surface text-ink">
+                    {groups.map(g=>{
+                      const changes=updated.filter(f=>f.group===g.id).length;
+                      return <SelectItem key={g.id} value={g.id} textValue={g.label}>
+                        {g.label}{changes>0 && <span className="ml-2 text-xs text-muted">{changes} 项未保存</span>}
+                      </SelectItem>;
+                    })}
+                  </SelectContent>
+                </Select>}
+              </h2><p>{review?"将更新 "+updated.length+" 项设置，保存前会再次核对版本。":replacement?"草稿尚未提交。请对照最新值，选择是否保留修改。":needle?matches.length+" 个匹配项":current.hint}</p></div>
               {group==="host"&&!needle&&editing&&<span className="sys-locked"><LockKeyhole size={13}/>只读</span>}
             </div>
             {selected?<div>{updated.map(f=>{

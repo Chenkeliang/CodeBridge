@@ -42,6 +42,22 @@ afterEach(async()=>{
   vi.resetAllMocks();
 });
 
+it("shows inbox placeholders on first read and exposes no sync or send action while loading",async()=>{
+  document.body.append(rootNode);
+  root=createRoot(rootNode);
+  let release!:(result:PersonalSnapshot)=>void;
+  vi.mocked(request).mockReturnValueOnce(new Promise(resolve=>{release=resolve;}));
+  await act(async()=>root.render(<PersonalPage onDirty={vi.fn()} onInbox={vi.fn()} onDue={vi.fn()}/>));
+  expect(rootNode.querySelectorAll(".pa-loading .pa-list .pa-item")).toHaveLength(3);
+  expect(rootNode.querySelector('[role="status"]')?.textContent).toContain("正在读取个人事项");
+  expect(rootNode.textContent).not.toContain("正在读取会话");
+  expect(rootNode.textContent).not.toContain("同步飞书");
+  await act(async()=>release(snapshot([question])));
+  expect(rootNode.querySelector(".pa-loading")).toBeNull();
+  expect(rootNode.textContent).toContain(question.title);
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
 it("never treats review or editing as delivery and requires an explicit confirmation of the exact draft",async()=>{
   await open([question]);
   await click(question.title);

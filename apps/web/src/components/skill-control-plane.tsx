@@ -11,7 +11,6 @@ import {
   BookOpen,
   Check,
   ChevronRight,
-  Minus,
   FolderPlus,
   Link2,
   LoaderCircle,
@@ -53,6 +52,11 @@ const STATE_LABELS: Record<SkillProjectionState, string> = {
   conflict: "目标冲突",
   broken: "软链断开",
 };
+
+const projectionIssue = (state:SkillProjectionState) =>
+  state==="conflict" || state==="broken" || !Object.hasOwn(STATE_LABELS,state);
+const projectionLabel = (state:SkillProjectionState) =>
+  Object.hasOwn(STATE_LABELS,state) ? STATE_LABELS[state] : "状态待核对";
 
 export function SkillControlPlanePage({ onNotify }: {
   onNotify: (message: string, kind?: "info" | "error") => void;
@@ -96,7 +100,7 @@ export function SkillControlPlanePage({ onNotify }: {
       const hasIssue = !skill.can_apply
         || skill.global_state === "split_brain"
         || skill.global_state === "invalid"
-        || skill.targets.some((target) => target.state === "conflict" || target.state === "broken");
+        || skill.targets.some((target) => projectionIssue(target.state));
       if (state === "healthy" && hasIssue) return false;
       if (state === "issue" && !hasIssue) return false;
       if (!normalized) return true;
@@ -107,7 +111,7 @@ export function SkillControlPlanePage({ onNotify }: {
 
   const issues = useMemo(() => (snapshot?.skills ?? []).flatMap((skill) =>
     skill.targets
-      .filter((target) => target.state === "conflict" || target.state === "broken")
+      .filter((target) => projectionIssue(target.state))
       .map((target) => ({ skill, target })),
   ), [snapshot]);
   const packageIssues = useMemo(() => (snapshot?.skills ?? []).filter((skill) => (
@@ -202,7 +206,7 @@ export function SkillControlPlanePage({ onNotify }: {
   return <section aria-label="Skill 管理" className="resource-page flex min-h-0 flex-1 flex-col overflow-hidden">
     <header className="resource-heading">
       <div className="min-w-0">
-        <h1 className={cn("truncate font-brand text-xl font-normal tracking-tight", "text-ink")}>Skills</h1><p className="mt-1 text-sm leading-6 text-muted">查看本机能力，管理 Agent 的可见范围。</p>
+        <h1 className={cn("truncate font-brand text-xl font-normal tracking-tight", "text-ink")}>Skills</h1>
       </div>
       <div className="flex shrink-0 gap-2">
         <button aria-label="重新扫描 Skill" className={actionClass(false)} disabled={loading} onClick={() => void load()} title="重新扫描 Skill" type="button">
@@ -257,7 +261,7 @@ export function SkillControlPlanePage({ onNotify }: {
       {tab === "activity" && <ActivityView activities={activities} scannedAt={snapshot?.scanned_at ?? null} />}
     </div>
 
-    {selected && <SkillDrawer
+    {selected && !preview && <SkillDrawer
       agents={snapshot?.targets ?? []}
       previewing={previewing}
       skill={selected}
@@ -312,25 +316,36 @@ function CatalogView({ agents, filtered, loading, query, source, state, total, o
 type DistributionProps = { skill: SkillCatalogEntry; agents: SkillCatalogSnapshot["targets"] };
 
 function SkillDistribution({ skill, agents, detailed = false }: DistributionProps & { detailed?: boolean }) {
-  return <div className={detailed ? "agent-projections" : "agent-chips"}>
-    {skill.targets.map(target => {
-      const name = agents.find(agent => agent.agent_id === target.agent_id)?.display_name ?? target.agent_id;
-      const linked = target.state === "linked" || (target.state === "follows_global" && skill.global_state === "enabled");
-      const issue = target.state === "conflict" || target.state === "broken";
-      const label = target.state === "follows_global" ? "跟随全局 · " + globalStateLabel(skill.global_state) : STATE_LABELS[target.state];
-      const Status = issue ? AlertTriangle : linked ? Check : Minus;
-      const status = issue ? "issue" : linked ? "visible" : "idle";
-      return detailed ? <details key={target.agent_id} data-status={status}>
-        <summary><BrandAgentIcon agentId={target.agent_id}/><strong>{name}</strong>
-          <span>{label}</span><ChevronRight size={14}/></summary>
-        <code>{target.target_path}</code>
-        {target.detail && <p>{target.detail}</p>}
-      </details> : <span key={target.agent_id} title={name+" · "+label} data-status={status}>
-        <Status size={12} aria-hidden="true"/>{name}<span className="sr-only"> · {label}</span>
-      </span>;
-    })}
-    {!skill.targets.length && <span>尚无分发目标</span>}
+  const targets = skill.targets.map(target=>{
+    const name = agents.find(agent=>agent.agent_id===target.agent_id)?.display_name ?? target.agent_id;
+    const linked = target.state==="linked" || (target.state==="follows_global" && skill.global_state==="enabled");
+    const issue = projectionIssue(target.state);
+    const label = target.state==="follows_global" ? "跟随全局 · "+globalStateLabel(skill.global_state) : projectionLabel(target.state);
+    return {target,name,label,status:issue?"issue":linked?"visible":"idle"};
+  });
+  if(!targets.length) return <span className="agent-chips">尚无分发目标</span>;
+  if(detailed) return <div className="agent-projections">
+    {targets.map(({target,name,status,label})=><details key={target.agent_id} data-status={status}>
+      <summary><BrandAgentIcon agentId={target.agent_id}/><strong>{name}</strong>
+        <span>{label}</span><ChevronRight size={14}/></summary>
+      <code>{target.target_path}</code>
+      {target.detail && <p>{target.detail}</p>}
+    </details>)}
   </div>;
+  const issues = targets.filter(t=>t.status==="issue");
+  const inactive = targets.filter(t=>t.status!=="visible");
+  const visible = targets.length-inactive.length;
+  const exception = issues.length===1 ? issues[0] : inactive.length===1 ? inactive[0] : undefined;
+  const summary = issues.length>1 ? visible+" / "+targets.length+" 个可见 · "+issues.length+" 项分发异常" :
+    exception ? exception.name+" "+exception.label :
+    inactive.length ? visible+" / "+targets.length+" 个可见" : "全部 "+visible+" 个可见";
+  return <span className="agent-chips">
+    <span data-status={issues.length?"issue":"summary"} title={targets.map(t=>t.name+" · "+t.label).join("\n")}>
+      {issues.length>0 && <AlertTriangle size={13}/>}{summary}
+    </span>
+    <span className="sr-only">{targets.map(({target,name,label,status})=>
+      <span key={target.agent_id} data-status={status} title={name+" · "+label}>{name} · {label}。</span>)}</span>
+  </span>;
 }
 
 // Links are local Skill metadata only. They never select a tool or alter a group grant.
@@ -361,15 +376,14 @@ function SharedOperations({ ids }: { ids: string[] }) {
 
 function SkillCard({ skill, agents, onSelect }: DistributionProps & { onSelect: (skill: SkillCatalogEntry) => void }) {
   const operations = operationLinks(skill);
-  const issueCount = skill.targets.filter((target) => target.state === "conflict" || target.state === "broken").length
-    + (skill.can_apply ? 0 : 1);
+  const invalid = !skill.can_apply || skill.global_state==="invalid" || skill.global_state==="split_brain";
   return <button className="resource-skill" aria-haspopup="dialog" onClick={() => onSelect(skill)} type="button">
     <span className="resource-icon"><BookOpen size={18}/></span>
     <span className="cb-skill-copy" title={SOURCE_LABELS[skill.source_kind]+" · "+shortPath(skill.source_path)}>
       <strong>{skill.name}{operations.length>0 && <span className="ml-2 text-xs text-muted">关联操作 {operations.length}</span>}</strong>
       <small>{skill.description || SOURCE_LABELS[skill.source_kind] + " · " + shortPath(skill.source_path)}</small>
     </span>
-    <StatePill issue={issueCount>0} label={issueCount ? `${issueCount} 项异常` : globalStateLabel(skill.global_state)}/>
+    <StatePill issue={invalid} label={!skill.can_apply && skill.global_state==="enabled" ? "包需核对" : globalStateLabel(skill.global_state)}/>
     <SkillDistribution skill={skill} agents={agents}/>
     <ChevronRight size={15}/>
   </button>;
@@ -386,7 +400,8 @@ function AssignmentView({ snapshot, previewing, onPreview }: {
       <table className="resource-assignment w-full min-w-[1080px] table-fixed border-collapse">
         <thead><tr>{["Skill", ...(snapshot?.targets.map((target) => target.display_name) ?? [])].map((label, index) => <th className={cn("h-12 border-b border-r px-3 text-left text-xs last:border-r-0", "bg-surface-tint border-line text-muted", index === 0 && "sticky left-0 z-10 w-[250px]")} key={label}>{label}</th>)}</tr></thead>
         <tbody>{snapshot?.skills.map((skill) => <tr key={skill.id}><td className={cn("sticky left-0 z-10 h-[68px] w-[250px] border-b border-r px-3", "bg-surface border-line")}><div className="flex min-w-0 items-center gap-2"><span className={cn("grid size-8 shrink-0 place-items-center rounded-md border", "bg-surface-soft border-line text-muted")}><BookOpen className="size-3.5" /></span><div className="min-w-0"><div className="truncate text-xs font-medium">{skill.name}</div><div className={cn("truncate font-mono text-[11px]", "text-faint")}>{globalStateLabel(skill.global_state)}</div></div></div></td>{snapshot.targets.map((definition) => {
-          const target = skill.targets.find((candidate) => candidate.agent_id === definition.agent_id)!;
+          const target = skill.targets.find((candidate) => candidate.agent_id === definition.agent_id);
+          if (!target || !Object.hasOwn(STATE_LABELS,target.state)) return <td key={definition.agent_id} className="border-b border-line px-3 text-xs text-warning">状态待核对</td>;
           const enabled = target.state === "linked";
           const immutable = !target.mutable;
           const key = `${skill.id}:${definition.agent_id}`;
@@ -402,7 +417,7 @@ function ReconcileView({ issues, packageIssues }: {
   packageIssues: SkillCatalogEntry[];
 }) {
   if (!issues.length && !packageIssues.length) return <div className="resource-panel resource-empty"><ShieldCheck/><span>当前没有包冲突、软链冲突或断链</span></div>;
-  return <div className="resource-list">{packageIssues.map((skill) => <div className={cn("grid min-w-0 grid-cols-[minmax(160px,1fr)_minmax(220px,1.6fr)_110px] items-center gap-4 border-b px-4 py-3 max-md:grid-cols-[minmax(0,1fr)_100px]", "border-line")} key={`${skill.id}:package`}><div className="min-w-0"><div className="truncate text-xs font-medium">{skill.name} · 技能包</div><div className={cn("mt-0.5 truncate text-xs", "text-faint")}>需要人工处理，CodeBridge 不会自动选边或覆盖</div></div><div className={cn("truncate font-mono text-xs max-md:hidden", "text-muted")}>{skill.source_path}</div><div className="flex items-center gap-1.5 text-[11px] text-warning"><AlertTriangle className="size-3.5" />{globalStateLabel(skill.global_state)}</div></div>)}{issues.map(({ skill, target }) => <div className={cn("grid min-w-0 grid-cols-[minmax(160px,1fr)_minmax(220px,1.6fr)_110px] items-center gap-4 border-b px-4 py-3 last:border-b-0 max-md:grid-cols-[minmax(0,1fr)_100px]", "border-line")} key={`${skill.id}:${target.agent_id}`}><div className="min-w-0"><div className="truncate text-xs font-medium">{skill.name} → {target.agent_id}</div><div className={cn("mt-0.5 truncate text-xs", "text-faint")}>{target.detail}</div></div><div className={cn("truncate font-mono text-xs max-md:hidden", "text-muted")}>{target.target_path}</div><div className={cn("flex items-center gap-1.5 text-[11px]", stateTone(target.state))}><AlertTriangle className="size-3.5" />{STATE_LABELS[target.state]}</div></div>)}</div>;
+  return <div className="resource-list">{packageIssues.map((skill) => <div className={cn("grid min-w-0 grid-cols-[minmax(160px,1fr)_minmax(220px,1.6fr)_110px] items-center gap-4 border-b px-4 py-3 max-md:grid-cols-[minmax(0,1fr)_100px]", "border-line")} key={`${skill.id}:package`}><div className="min-w-0"><div className="truncate text-xs font-medium">{skill.name} · 技能包</div><div className={cn("mt-0.5 truncate text-xs", "text-faint")}>需要人工处理，CodeBridge 不会自动选边或覆盖</div></div><div className={cn("truncate font-mono text-xs max-md:hidden", "text-muted")}>{skill.source_path}</div><div className="flex items-center gap-1.5 text-[11px] text-warning"><AlertTriangle className="size-3.5" />{globalStateLabel(skill.global_state)}</div></div>)}{issues.map(({ skill, target }) => <div className={cn("grid min-w-0 grid-cols-[minmax(160px,1fr)_minmax(220px,1.6fr)_110px] items-center gap-4 border-b px-4 py-3 last:border-b-0 max-md:grid-cols-[minmax(0,1fr)_100px]", "border-line")} key={`${skill.id}:${target.agent_id}`}><div className="min-w-0"><div className="truncate text-xs font-medium">{skill.name} → {target.agent_id}</div><div className={cn("mt-0.5 truncate text-xs", "text-faint")}>{target.detail}</div></div><div className={cn("truncate font-mono text-xs max-md:hidden", "text-muted")}>{target.target_path}</div><div className={cn("flex items-center gap-1.5 text-[11px]", stateTone(target.state))}><AlertTriangle className="size-3.5" />{projectionLabel(target.state)}</div></div>)}</div>;
 }
 
 function ActivityView({ activities, scannedAt }: { activities: ActivityEntry[]; scannedAt: string | null }) {
@@ -468,11 +483,14 @@ function PreviewDialog({ preview, error, applying, onApply, onClose }: { error: 
 
 function DetailSection({ title, children }: { title: string; children: React.ReactNode }) { return <section className={cn("border-t py-4", "border-line")}><h4 className={cn("mb-3 font-brand text-xs uppercase tracking-[0.08em]", "text-muted")}>{title}</h4>{children}</section>; }
 function Fact({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) { return <div className="grid grid-cols-[82px_minmax(0,1fr)] gap-2 py-1.5 text-xs"><span className="text-faint">{label}</span><span className={cn("min-w-0 break-all", mono && "font-mono text-xs", "text-ink-soft")}>{value}</span></div>; }
-function StatePill({ label, issue }: { label: string; issue: boolean }) { return <span className={cn("flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]", issue ? "border-warning/30 text-warning" : "border-line text-muted")}><span className={cn("size-1.5 rounded-full", issue ? "bg-warning" : "bg-success")} />{label}</span>; }
+function StatePill({ label, issue }: { label: string; issue: boolean }) {
+  return issue ? <span className="inline-flex items-center gap-1 text-xs text-warning"><AlertTriangle size={14}/>{label}</span>
+    : <span className="text-xs text-muted">{label}</span>;
+}
 function FilterSelect({ label, options, value, onValue }: { label: string; options: Array<[string, string]>; value: string; onValue: (value: string) => void }) { return <Select onValueChange={onValue} value={value}><SelectTrigger aria-label={label} className="h-9 w-full min-w-0 border-line bg-surface px-2.5 text-xs text-ink shadow-none focus-visible:ring-1"><SelectValue /></SelectTrigger><SelectContent className="border-line-strong text-ink-soft shadow-panel" surface="frosted">{options.map(([id, optionLabel]) => <SelectItem className="data-[highlighted]:bg-surface-soft" key={id} value={id}>{optionLabel}</SelectItem>)}</SelectContent></Select>; }
 function actionClass(primary: boolean) { return cn("inline-flex h-9 min-w-9 items-center justify-center gap-2 rounded-md border px-3 text-xs transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50", primary ? "bg-accent text-accent-ink border-accent" : "bg-surface text-ink border-line-strong"); }
 function iconButtonClass() { return cn("grid size-9 place-items-center rounded-md border transition-opacity hover:opacity-80", "border-line text-muted"); }
-function stateTone(state: SkillProjectionState) { return state === "linked" || state === "follows_global" ? "text-success" : state === "conflict" || state === "broken" ? "text-warning" : "text-muted"; }
+function stateTone(state: SkillProjectionState) { return state === "linked" || state === "follows_global" ? "text-success" : projectionIssue(state) ? "text-warning" : "text-muted"; }
 function shortPath(value: string) { const parts = value.split("/").filter(Boolean); return parts.length > 3 ? `…/${parts.slice(-3).join("/")}` : value; }
 function globalStateLabel(state: SkillCatalogEntry["global_state"]) { return ({ enabled: "全局启用", disabled: "全局停用", external: "外部观察", split_brain: "启停冲突", invalid: "包无效" })[state]; }
 function mutationLabel(kind: SkillMutationKind) { return ({ adopt: "纳管", global_state: "全局状态", assignment: "Agent 分发", unmanage: "取消纳管" })[kind]; }

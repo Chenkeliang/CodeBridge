@@ -171,10 +171,9 @@ export function BotAccountsPanel({onDirty,onNotify,onSummary}:Props) {
     {dialog}
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 className="text-lg font-semibold text-ink">{draft && identity ?
-          (draft.editing ? "编辑" : "添加") + " · " + identity.name : "我的机器人"}</h2>
-        <p className="mt-1 text-sm leading-6 text-muted">{draft ? identity?.hint :
-          "同一平台可以接入多个账号，每个账号单独选择 Agent 和项目。仅支持本人文字私聊。"}</p>
+        <h2 className="text-base font-semibold text-ink">{draft && identity ?
+          (draft.editing ? "编辑" : "添加") + " · " + identity.name : "机器人账号"}</h2>
+        <p className="mt-1 text-xs leading-5 text-muted">{draft ? identity?.hint : "仅支持本人文字私聊"}</p>
       </div>
       {!draft && <Button size="sm" variant="outline" disabled={busy} onClick={()=>void load()}><RefreshCw size={14}/>刷新状态</Button>}
     </div>
@@ -234,8 +233,7 @@ export function BotAccountsPanel({onDirty,onNotify,onSummary}:Props) {
               </div>
               <span className="resource-state" data-state={b.error?"error":ready(b)?"connected":"pending"}>{describe(b)}</span>
             </div>
-            {b.paired && <p className="break-all text-sm text-muted">使用人 {b.paired.name}
-              {b.paired.user!==b.paired.name && " · "+b.paired.user}</p>}
+            {b.paired && <p className="break-words text-sm text-muted">使用人 {b.paired.name && b.paired.name!==b.paired.user ? b.paired.name : "账号尾号 "+b.paired.user.slice(-6)}</p>}
             {b.bindingStored && !b.paired && <p className="text-sm text-muted">已保存本人绑定。更换设置前请先解绑。</p>}
             {b.candidate && <div className="grid gap-2 rounded-xl bg-surface-soft p-3 text-sm">
               <strong className="break-all text-ink">{b.candidate.name}{b.candidate.name!==b.candidate.user && " · "+b.candidate.user}</strong>
@@ -270,6 +268,7 @@ export function BotAccountsPanel({onDirty,onNotify,onSummary}:Props) {
               </>}
             </div>
             <details className="min-w-0 text-xs text-muted"><summary className="cursor-pointer">连接详情</summary>
+              {b.paired && <p className="mt-2 break-all">使用人账号 {b.paired.user}</p>}
               <p className="mt-2 break-all leading-5">Agent {b.agentId}<br/>项目目录 {b.cwd}<br/>应用 ID {b.appId} {b.teamId && " · 工作区 "+b.teamId}<br/>账号标识 {b.id} · 凭据来源 {b.environmentManaged?"启动环境":"系统凭据库"}</p>
             </details>
           </article>;

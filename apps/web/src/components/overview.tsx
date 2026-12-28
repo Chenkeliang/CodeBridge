@@ -5,13 +5,10 @@ import {
   ArrowUpRight,
   ChevronRight,
   CircleAlert,
-  Clock3,
   Inbox,
   Layers3,
   Plus,
   RefreshCw,
-  ShieldCheck,
-  TriangleAlert,
 } from "@/components/icons";
 import { api } from "@/lib/api";
 import type { AgentProfile, AgentSession } from "@/lib/types";
@@ -20,6 +17,7 @@ import { ChannelShare, Count, DotPlot, Pulse } from "./overview-dials";
 import { Hands } from "./overview-hands";
 import { RoutingMap } from "./routing-map";
 import { BrandAgentIcon } from "./brand-agent-icon";
+import { attentionTypes } from "./task-ui";
 import {
   type PanelArea,
   relativeTime,
@@ -212,6 +210,7 @@ export function Overview({
     : "暂无后续计划";
   const busy = loading || (!channels && !failed);
   const unhealthy = attention || !!scheduler?.lastError || !!scheduler?.maintenance;
+  const needsReview = pending?.items.some(item=>item.kind==="task_delivery" || item.kind==="failed_run");
   const newest = report === "created_at";
   const series = newest ? created : updated;
   const showMetrics = activity?.days === days ? activity.counts : null;
@@ -223,10 +222,10 @@ export function Overview({
         <div className="cb-hero-copy">
           <span className="health" data-alert={!busy && unhealthy}>
             <i />
-            {busy ? "正在连接" : unhealthy ? "系统需关注" : "系统运行正常"}
+            {busy ? "正在连接" : unhealthy ? "系统需关注" : "服务运行正常"}
           </span>
           <p className="cb-hero-title">
-            {busy ? "连接中" : unhealthy ? "需要关注" : "一切就绪"}
+            {busy ? "连接中" : unhealthy ? "需要关注" : pending?.total ? "可以开始" : "一切就绪"}
             <em>.</em>
           </p>
           <div className="cb-hero-facts">
@@ -238,7 +237,7 @@ export function Overview({
               {pending
                 ? (
                   <>
-                    <b>{pending.total}</b> 项待处理
+                    <b>{pending.total}</b> 项待处理{needsReview && <span className="text-danger"> · 有待核对结果</span>}
                   </>
                 )
                 : "待办待核对"}
@@ -484,21 +483,22 @@ export function Overview({
           </section>
           <section className="panel">
             <div className="ptitle">
-              <h2>待处理 {pending && <span className="n">{pending.total}</span>}</h2>
+              <h2>待处理</h2>
               {more("inbox")}
             </div>
             {pending?.items.slice(0, 3).map((item) => {
-              const warn = item.kind === "failed_run" || item.kind === "task_delivery",
-                I = warn ? TriangleAlert : item.kind === "runtime_approval" ? Clock3 : ShieldCheck;
+              const warn = item.kind === "failed_run" || item.kind === "task_delivery";
+              const {icon:Icon, label} = attentionTypes[item.kind];
               return (
                 <button type="button" className="issue" key={item.id} onClick={() => onItem(item)}>
                   <div className={"tile " + (warn ? "error" : item.kind === "runtime_approval" ? "blue" : "warning")}>
-                    <I size={17} />
+                    <Icon size={17} />
                   </div>
                   <div className="grow">
                     <strong>{item.title}</strong>
                     <p className="small">
-                      {agents.find((a) => a.agent_id === item.agentId)?.display_name || item.agentId || "任务"} <i>·</i>
+                      {label} <i>·</i>{" "}
+                      {item.agentId && <>{agents.find(a=>a.agent_id===item.agentId)?.display_name || item.agentId} <i>·</i></>}
                       {" "}
                       {relativeTime(item.updatedAt)}
                     </p>

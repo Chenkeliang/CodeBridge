@@ -152,6 +152,7 @@ describe("SkillControlPlanePage", () => {
   it("uses named Agent delivery states on cards and keeps the full package revision in details", async () => {
     const view = await renderPage();
     const first = view.host.querySelector(".resource-skill")!;
+    expect(first.querySelector(".agent-chips > span")?.textContent).toBe("全部 5 个可见");
     expect(first.textContent).toContain("Claude Code");
     expect(first.textContent).not.toContain(snapshot.skills[0].package_revision.slice(0,8));
     expect(first.querySelector('[title="Claude Code · 目录可见"]')?.getAttribute("data-status")).toBe("visible");
@@ -164,6 +165,34 @@ describe("SkillControlPlanePage", () => {
     expect(apiMock.applySkillPlan).not.toHaveBeenCalled();
     act(() => view.root.unmount());
     view.host.remove();
+  });
+
+  it("surfaces an unrecognized projection and withholds its assignment control", async()=>{
+    const old=structuredClone(snapshot);
+    Object.assign(old.skills[0]!.targets[1]!,{state:"legacy_projection"});
+    apiMock.skills.mockResolvedValueOnce(old);
+    const view=await renderPage();
+    expect(view.host.querySelector(".resource-skill .agent-chips > span")?.textContent).toBe("Claude Code 状态待核对");
+    expect(view.host.textContent).not.toContain("undefined");
+    click(view.host,"Agent 分发");
+    expect(view.host.querySelector("tbody tr")?.textContent).toContain("状态待核对");
+    expect(view.host.querySelector('button[aria-label*="database-query"][aria-label*="Claude Code"]')).toBeNull();
+    click(view.host,"软链对账");
+    expect(view.host.textContent).toContain("状态待核对");
+    expect(apiMock.previewSkillAssignment).not.toHaveBeenCalled();
+    act(()=>view.root.unmount());view.host.remove();
+  });
+
+  it("distinguishes several broken targets from ordinary partial distribution",async()=>{
+    const partial=structuredClone(snapshot);
+    partial.skills[0]!.targets[0]!.state="broken";
+    partial.skills[0]!.targets[1]!.state="conflict";
+    apiMock.skills.mockResolvedValueOnce(partial);
+    const view=await renderPage();
+    const card=view.host.querySelector(".resource-skill")!;
+    expect(card.querySelector(".agent-chips > [data-status]")?.textContent).toBe("3 / 5 个可见 · 2 项分发异常");
+    expect(card.textContent).toContain("全局启用");
+    act(()=>view.root.unmount());view.host.remove();
   });
 
   it("loads the real catalog and filters without inventing records", async () => {
@@ -235,6 +264,11 @@ describe("SkillControlPlanePage", () => {
     });
     expect(apiMock.previewSkillGlobalState).toHaveBeenCalledWith("database-query", false);
     expect(view.host.textContent).toContain("移入停用目录");
+    expect(view.host.querySelectorAll("dialog")).toHaveLength(1);
+    expect(view.host.querySelector('dialog[aria-label="变更预览"]')).not.toBeNull();
+    click(view.host,"取消");
+    expect(view.host.querySelector('dialog[aria-label="Skill 详情"]')).not.toBeNull();
+    expect(apiMock.applySkillPlan).not.toHaveBeenCalled();
     act(() => view.root.unmount());
     view.host.remove();
   });

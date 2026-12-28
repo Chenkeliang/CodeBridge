@@ -199,16 +199,6 @@
 .cb-session-row [aria-current="page"] {
   color: var(--agnet-ink);
 }
-.cb-session-row [aria-current="page"]:before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 25%;
-  width: 3px;
-  height: 50%;
-  border-radius: 4px;
-  background: var(--agnet-control-accent);
-}
 .cb-header-avatar {
   display: inline-grid;
   flex: none;

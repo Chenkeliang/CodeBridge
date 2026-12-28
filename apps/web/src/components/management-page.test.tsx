@@ -27,6 +27,27 @@ const button = (text: string) => [...container.querySelectorAll("button")].find(
 async function show(area: "channels" | "tasks") { await act(async () => root.render(<ManagementPage area={area} onNotify={vi.fn()} />)); }
 async function click(text: string) { await act(async () => button(text).click()); }
 describe("Channels and Tasks active surface", () => {
+  it("replaces the channel grid with details and checks a draft before returning to the grid", async()=>{
+    let release!:(result:ManagementSnapshot)=>void;
+    vi.mocked(api.management).mockReturnValueOnce(new Promise(resolve=>{release=resolve;}));
+    await act(async()=>root.render(<ManagementPage area="channels" onHost={vi.fn()} startAtIndex onNotify={vi.fn()}/>));
+    expect(container.querySelectorAll(".cb-channel-placeholder")).toHaveLength(3);
+    await act(async()=>release(structuredClone(data)));
+    expect(container.querySelectorAll('.resource-channels[data-index=true] > button')).toHaveLength(3);
+    await click("飞书");
+    expect(container.querySelector(".resource-channels")).toBeNull();
+    await click("回复规则");
+    const auto=()=>container.querySelector<HTMLInputElement>('input[aria-label="自动回复"]')!;
+    await act(async()=>auto().click());
+    await click("全部渠道");
+    expect(container.querySelector("dialog")?.textContent).toContain("返回消息渠道");
+    await click("继续编辑");
+    expect(auto().checked).toBe(true);
+    await click("全部渠道");
+    await click("放弃修改并继续");
+    expect(container.querySelector(".resource-channels")).not.toBeNull();
+    expect(api.changeManagement).not.toHaveBeenCalled();
+  });
   it("displays the protected owner and removes a scoped admin grant without changing other admins", async () => {
     const snapshot = structuredClone(data);
     Object.assign(snapshot.channels[0]!, { superAdmin: "ou_example_owner", administrators: ["ou_example_admin"],

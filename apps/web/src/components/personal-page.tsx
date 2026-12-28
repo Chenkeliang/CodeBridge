@@ -5,9 +5,8 @@ import { ArrowLeft, ArrowUpRight, AtSign, Bell, Check, ChevronRight, Clock3, Fil
   LoaderCircle, MessageSquare, RefreshCw, Search, Send, Settings2, ShieldCheck, Sparkles, Users, X } from "./icons";
 import { Mascot } from "./pixel-mark";
 import { useDecision } from "./decision-dialog";
-import { TaskField, TaskSelect } from "./task-ui";
+import { PersonalLoading, TaskField, TaskSelect } from "./task-ui";
 import { Button } from "./ui/button";
-import "./personal-page.css";
 
 const labels = {direct: "私聊", mention: "@我", related: "与我相关", document: "文档", task: "我的任务"};
 const glyph = {direct:MessageSquare, mention:AtSign, related:Users, document:FileText, task:ListChecks};
@@ -118,6 +117,7 @@ export default function PersonalPage({onInbox,onDirty,onDue}: Props) {
     });
   }
   const problems = [error,data?.warning,...data?.lastSync?.issues??[]].filter(Boolean);
+  if (!data && !error) return <PersonalLoading onInbox={onInbox}/>;
   return <section className="resource-page pa" aria-label="个人工作助手" data-detail={!!current}>
     <header className="resource-heading">
       <div><h1>个人工作助手</h1>
@@ -138,7 +138,7 @@ export default function PersonalPage({onInbox,onDirty,onDue}: Props) {
         <div>{problems.map((p,i)=><p key={i}>{p}</p>)}</div>
         <Button size="sm" disabled={!!busy} onClick={async()=>{if(await leaveDetail())await reload();}}>刷新状态</Button></div>}
       {(note || (busy && !current) || data?.syncing) && <p className="pa-note" role="status">{busy|| (data?.syncing?"同步中":note)}</p>}
-      {!data ? !error && <div className="resource-empty"><Mascot pose="work"/>正在读取本机设置</div> : editing ?
+      {!data ? null : editing ?
         <Preferences snapshot={data} busy={!!busy} change={change} onBack={()=>void leaveDetail()}
           save={settings=>run("正在核对账号",async()=>{
             const next=await post<PersonalSnapshot>({action:"configure",revision:data.revision,settings});

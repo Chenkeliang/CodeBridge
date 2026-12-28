@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentTaskAttemptDetail, AgentTaskDefinition, AgentTaskDraft, AgentTaskOptions } from "@codebridge/core";
 import { AgentTaskEditor, AgentTasksPage } from "./agent-tasks-page";
 import { TaskAttentionPage } from "./task-attention-page";
+import { taskDate } from "./task-ui";
 import { AlertIncidents, AlertIncidentsPanel } from "./alert-incidents-panel";
 import { api } from "@/lib/api";
 vi.mock("@/lib/api", () => ({ api: { agentTasks: vi.fn(), agentTaskOptions: vi.fn(), agentTask: vi.fn(), agentTaskAttempt: vi.fn(), preflightAgentTask: vi.fn(), saveAgentTask: vi.fn(), agentTaskAction: vi.fn(), downloadTaskFile: vi.fn(), pendingTasks: vi.fn(), resolveAgentPermission: vi.fn(), alertIncidents: vi.fn(), managementMembers: vi.fn() } }));
@@ -100,6 +101,73 @@ it("shows the observation interval, trigger counts and coverage gaps by source",
   expect(host.textContent).toContain("示例来源");
   expect(host.textContent).toContain("缺口 1 段");
   expect(button("编辑任务").disabled).toBe(true);
+});
+it("keeps a slow poll alive, lets explicit refresh supersede it and resumes polling afterwards",async()=>{
+  vi.useFakeTimers();
+  const visible=vi.spyOn(document,"hidden","get").mockReturnValue(false);
+  try {
+    let first!:(v:typeof pending)=>void,manual!:(v:typeof pending)=>void;
+    vi.mocked(api.pendingTasks)
+      .mockImplementationOnce(()=>new Promise(resolve=>{first=resolve;}))
+      .mockImplementationOnce(()=>new Promise(resolve=>{manual=resolve;}));
+    await act(async()=>root.render(<TaskAttentionPage onOpenTask={vi.fn()} onOpenSession={vi.fn()}/>));
+    await act(async()=>vi.advanceTimersByTimeAsync(5500));
+    expect(api.pendingTasks).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[aria-label="正在读取待处理事项"]')).not.toBeNull();
+    await act(async()=>host.querySelector<HTMLButtonElement>('[aria-label="刷新待处理"]')!.click());
+    expect(api.pendingTasks).toHaveBeenCalledTimes(2);
+    await act(async()=>first(pending));
+    await act(async()=>vi.advanceTimersByTimeAsync(5000));
+    expect(api.pendingTasks).toHaveBeenCalledTimes(2);
+    expect(host.querySelector("button.attention-row")).toBeNull();
+    await act(async()=>manual({...pending,items:pending.items.slice(0,1),total:1}));
+    expect(host.querySelectorAll("button.attention-row")).toHaveLength(1);
+    await act(async()=>vi.advanceTimersByTimeAsync(5000));
+    expect(api.pendingTasks).toHaveBeenCalledTimes(3);
+    expect(host.querySelectorAll("button.attention-row")).toHaveLength(3);
+  } finally {visible.mockRestore();vi.useRealTimers();}
+});
+
+it("uses the plan's calendar across DST and marks invalid legacy time zones explicitly",()=>{
+  const before=Date.parse("2026-03-08T07:55:00Z");
+  expect(taskDate("2026-03-08T10:00:00Z","America/Los_Angeles",before)).toContain("明天 03:00");
+  expect(taskDate("2026-03-08T10:00:00Z","",before)).toContain("本机时间");
+  expect(taskDate("2026-03-08T10:00:00Z","invalid/location",before)).toContain("UTC · 时区待核对");
+  expect(taskDate("2026-03-08T10:00:00Z","invalid/location")).toContain("UTC · 时区待核对");
+});
+it("links the status and next run to details without touching the switch or scheduling actions", async()=>{
+  const scheduled={...task,enabled:true,pausedReason:null,nextRunAt:"2031-01-01T01:00:00Z"};
+  vi.mocked(api.agentTasks).mockResolvedValue({revision:detail.revision,tasks:[scheduled],
+    scheduler:{running:true,lastCheckAt:null,lastError:null,maintenance:false}});
+  vi.mocked(api.agentTask).mockResolvedValue({revision:detail.revision, task:scheduled, runs:[],total:0,nextOffset:null});
+  await act(async()=>root.render(<AgentTasksPage onNotify={vi.fn()} onOpenSession={vi.fn()}/>));
+  const row=host.querySelector(".cb-plan-row")!;
+  expect(row.querySelector(".cb-plan-main time")?.textContent).toContain("09:00");
+  expect(row.querySelector(".cb-plan-main [role=switch]")).toBeNull();
+  await act(async()=>row.querySelector<HTMLElement>(".resource-state")!.click());
+  expect(host.textContent).toContain("尚未运行。下次计划为");
+  expect(host.textContent).not.toContain("再启用调度");
+  expect(api.agentTaskAction).not.toHaveBeenCalled();
+});
+it("does not show a next run during maintenance or turn a batch selection into navigation", async()=>{
+  const planned={...task,enabled:true,nextRunAt:"2031-01-01T01:00:00Z",pausedReason:null};
+  vi.mocked(api.agentTask).mockResolvedValue({revision:detail.revision, task:planned, runs:[],total:0,nextOffset:null});
+  vi.mocked(api.agentTasks).mockResolvedValue({revision:detail.revision,tasks:[planned],
+    scheduler:{running:true,lastCheckAt:null,lastError:null,maintenance:true}});
+  await act(async()=>root.render(<AgentTasksPage onNotify={vi.fn()} onOpenSession={vi.fn()}/>));
+  expect(host.querySelector(".cb-plan-row time")).toBeNull();
+  expect(host.querySelector<HTMLButtonElement>(".cb-plan-row [role=switch]")?.disabled).toBe(true);
+  await click("批量管理");
+  expect(host.querySelectorAll(".cb-plan-row :is(button,input)")).toHaveLength(1);
+  await act(async()=>host.querySelector<HTMLElement>(".cb-plan-main")!.click());
+  expect(host.querySelector(".cb-plan-row input:checked")).not.toBeNull();
+  expect(api.agentTask).not.toHaveBeenCalled();
+  await click("完成管理");
+  await act(async()=>host.querySelector<HTMLButtonElement>(".cb-plan-main")!.click());
+  expect(button("运行一次").disabled).toBe(true);
+  expect(host.querySelector(".resource-state")?.textContent).toBe("维护中");
+  expect(host.textContent).not.toContain("下次计划为");
+  expect(api.agentTaskAction).not.toHaveBeenCalled();
 });
 it("does not advertise future runs as active when scheduling is globally disabled", async () => {
   vi.mocked(api.agentTasks).mockResolvedValue({revision:detail.revision,tasks:[{...task,enabled:true,nextRunAt:"2031-01-01T01:00:00Z"}],

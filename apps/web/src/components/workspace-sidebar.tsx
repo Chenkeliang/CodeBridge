@@ -1,7 +1,7 @@
 import type { WorkbenchProject, WorkbenchSpace } from "@codebridge/core";
 import type { AgentSession } from "@/lib/types";
 import { orderSessions } from "@/lib/workbench-logic";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { type WorkspaceAction, type WorkspaceActions, WorkspaceEditor } from "./workspace-editor";
 import {
   Archive,
@@ -43,6 +43,7 @@ export interface SidebarProps extends WorkspaceActions {
   state: "running" | "paused" | "queued" | "idle" | undefined;
   sessions: AgentSession[];
   drawer: boolean;
+  deleting?: boolean;
   notice?: { text: string; kind: string } | null;
   onClose: () => void;
   onSelect: (session: AgentSession) => void;
@@ -50,7 +51,7 @@ export interface SidebarProps extends WorkspaceActions {
   onNew: () => void;
   needsProject: boolean;
   onManage: () => void;
-  onDelete: (id: string) => Promise<void>;
+  onDelete: (id: string) => Promise<void | boolean>;
   onReload: () => void;
   onError: (text: string) => void;
 }
@@ -200,12 +201,12 @@ export function WorkspaceSidebar(props: SidebarProps) {
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
   }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const node = dialog.current;
-    if (small && drawer) node?.showModal?.();
+    if (small && drawer && !editor) node?.showModal?.();
     if (!small && drawer) onClose();
     return () => node?.close?.();
-  }, [small, drawer, onClose]);
+  }, [small, drawer, editor, onClose]);
   useEffect(() => {
     localStorage.setItem(
       "codebridge:folded-projects",
@@ -318,13 +319,11 @@ export function WorkspaceSidebar(props: SidebarProps) {
           className="cb-leaf-title"
           aria-current={active ? "page" : undefined}
           aria-label={"打开会话 " + title}
-          aria-description={hint}
+          aria-description={run==="running" ? "运行中 · "+hint : hint}
           title={hint}
           onClick={() => select(row)}
         >
-          {run === "running"
-            ? <i className="cb-breathe" aria-label="运行中" />
-            : run === "paused"
+          {run === "paused"
             ? <i className="cb-pause-dot" aria-label="已暂停" />
             : run === "queued"
             ? <i className="cb-queue-dot" aria-label="已排队" />
@@ -380,6 +379,7 @@ export function WorkspaceSidebar(props: SidebarProps) {
             )}
           <button
             className="is-danger"
+            disabled={props.deleting}
             onClick={() => row.trashed ? void onDelete(id) : setEditor({ kind: "trashSession", session: row })}
           >
             <Trash2 />
@@ -622,7 +622,8 @@ export function WorkspaceSidebar(props: SidebarProps) {
           <X size={12} />
         </button>
       )}
-      {small && props.notice && <p className="cb-tree-problem" role="status">{props.notice.text}</p>}
+      {props.deleting ? <p className="cb-tree-problem" role="status">正在删除会话…</p> :
+        small && props.notice && <p className="cb-tree-problem" role={props.notice.kind==="error"?"alert":"status"}>{props.notice.text}</p>}
       {view.sidebar?.problem && <p className="cb-tree-problem" role="alert">{view.sidebar.problem}</p>}
       <div className="cb-tree-label">
         <span>{mode === "active" ? "项目目录" : "全部空间"}</span>
@@ -656,7 +657,7 @@ export function WorkspaceSidebar(props: SidebarProps) {
           </>
         )}
       </div>
-      <div ref={tree} className="cb-tree-scroll">
+      <div ref={tree} className="cb-tree-scroll" inert={props.deleting}>
         {mode === "active" ? visible.length ? visible.map(folder) : blank : (
           <>
             {deleted.map((item) => (
@@ -705,7 +706,7 @@ export function WorkspaceSidebar(props: SidebarProps) {
         <button
           className="cb-tiny"
           aria-label="批量管理会话"
-          title="全部会话与批量整理"
+          title="批量管理会话"
           onClick={() => {
             onClose();
             onManage();
@@ -818,7 +819,7 @@ export function WorkspaceSidebar(props: SidebarProps) {
                   >
                     <Trash2 />
                   </button>
-                  <button aria-label="批量管理会话" title="全部会话" onClick={onManage}>
+                  <button aria-label="批量管理会话" title="批量管理会话" onClick={onManage}>
                     <Sliders />
                   </button>
                 </div>

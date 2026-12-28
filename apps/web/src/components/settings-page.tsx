@@ -379,8 +379,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
   return <div className="resource-page agent-preferences">
     {decision}
     <header className="resource-heading">
-      <div><h1 className="font-brand text-xl font-normal tracking-tight text-ink">Agent 与模型</h1>
-        <p className="mt-1 text-sm leading-6 text-muted">管理本机可用的 Agent、默认模型与阅读偏好。</p></div>
+      <h1 className="font-brand text-xl font-normal tracking-tight text-ink">Agent 与模型</h1>
       {section === "agents" && <button className="inline-flex min-h-9 items-center gap-2 rounded-lg border border-line-strong px-3 text-sm text-ink hover:bg-surface-soft" disabled={agentAction !== null} onClick={() => void detectAllAgents()} type="button">
         <RefreshCw className={cn("size-3.5", agentAction?.id === "*" && "motion-safe:animate-spin")} />
         {agentAction?.id === "*" ? "检测中…" : "检测全部"}
@@ -413,9 +412,6 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
             </span>
           )}
           <span>{agentCards.filter(agent => agent.status === "healthy").length} / {agentCards.length} 可用</span>
-          <span className="agent-readiness" aria-hidden="true">
-            {agentCards.map(agent=><i key={agent.agent_id} data-ready={agent.status === "healthy"}/>)}
-          </span>
         </div>
       </div>
       <AcpPresetPicker busy={agentAction !== null} refresh={() => void detectAllAgents()}/>
@@ -431,6 +427,9 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
           const isEffectiveDefault = effectiveDefaultAgentId === agent.agent_id;
           const busy = agentAction?.id === agent.agent_id;
           const diagnostic = setup?.diagnostic;
+          const readiness = setup?.installation==="missing" ? "未安装" : setup?.configuration==="needs_configuration" ? "待配置" :
+            agent.status==="unavailable" || setup?.runtime==="unavailable" ? "连接不可用" :
+            diagnostic ? "需检查" : agent.status==="healthy" ? "可用" : agent.status==="needs_setup" ? "尚未就绪" : setupRuntimeLabel(setup);
           const primaryStrategy = manifest.install_strategies.find((strategy) => strategy.available) ?? manifest.install_strategies[0] ?? null;
           return <article className="resource-agent" key={agent.agent_id} data-default={isEffectiveDefault}>
             <div className="resource-agent-row">
@@ -447,11 +446,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
                   {setup?.version && <span className="break-all font-mono">{setup.version}</span>}
                 </div>
               </div>
-              <div className="agent-readout" aria-label={manifest.display_name+" 状态"}>
-                <span data-state={setup?.installation} title={setupInstallationLabel(setup)}>{setup?.installation==="installed"?"已安装":setupInstallationLabel(setup)}</span>
-                <span data-state={setup?.configuration}>{setupConfigurationLabel(setup)}</span>
-                <span data-state={agent.status}>{agent.status === "needs_setup" ? "尚未就绪" : setupRuntimeLabel(setup)}</span>
-              </div>
+              <div className="agent-readout" aria-label={manifest.display_name+" 状态"} data-issue={readiness!=="可用"}>{readiness}</div>
               <div className="resource-agent-actions">
                 {agent.instance && <button className="agent-default" type="button" disabled={!agent.instance.enabled || agentAction !== null}
                   onClick={()=>void detectAgent(agent)}>检测连接</button>}
@@ -472,6 +467,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
               <summary>{agent.instance ? "实例与能力" : "安装与配置"}<ChevronDown className="size-3.5" /></summary>
               <div className="grid gap-3">
               <div className="text-xs leading-5 text-muted">
+                <p className="mb-2">{setupInstallationLabel(setup)} · {setupConfigurationLabel(setup)} · {setupRuntimeLabel(setup)}</p>
                 {agent.instance && <div className="mb-2 grid gap-2">
                   <span className="break-all">批准的项目 · {agent.instance.cwd}</span>
                   <span>协议声明 · {agent.instance.features.join(" / ") || "尚未取得可选能力"}</span>

@@ -93,6 +93,23 @@
 .sys-panel-head { padding: 21px 0; gap: 14px; border-bottom: 1px solid var(--agnet-line); }
 .sys-panel-head h2 { margin: 0; font-size: 17px; font-weight: 590; width:fit-content; }
 .sys-panel-head h2:focus-visible { outline:2px solid var(--sys-accent); outline-offset:4px; border-radius:3px; }
+.sys-panel-head .sys-group-picker { display:none; }
+@container system (max-width:1260px) {
+  .sys-layout[data-index=false] > nav,
+  .sys-panel-head h2:has(.sys-group-picker) > span { display:none; }
+  .sys-panel-head .sys-group-picker {
+    display:inline-flex;
+    width:fit-content;
+    min-height:36px;
+    gap:9px;
+    padding:0 5px 0 0;
+    background:transparent;
+    border:0;
+    box-shadow:none;
+    font:inherit;
+  }
+  .sys-panel-head .sys-group-picker svg { width:16px; height:16px; }
+}
 .sys-panel-head p, .sys-field p, .sys-footnote, .sys-locked, .sys-field code, .sys-error {
   margin: 4px 0 0; color: var(--agnet-muted); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere;
 }

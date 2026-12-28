@@ -159,28 +159,40 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
   useEffect(() => {
     if (data && area === "tasks") onCounts?.({ local: data.local.tasks.length, publisher: data.publishers.length, alert: data.alerts.length });
   }, [data, area, onCounts]);
+  const channelDetail = area==="channels" && !atIndex && !!onHost;
+  const channelLabel = {feishu:"飞书",telegram:"Telegram",slack:"Slack",bots:"多机器人"}[channel];
+  const ownRefresh = channelDetail && !!data && !error && (channel==="bots" || channel==="slack");
   return <section aria-label={area === "channels" ? "渠道管理" : "任务管理"} className="resource-page flex min-h-0 flex-1 flex-col overflow-y-auto">
     {decision}
     <header className="resource-heading">
-      <div><h1 className="font-brand text-xl font-normal tracking-tight text-ink">{area === "channels" ? "消息渠道" : navigation ? "自动化任务" : heading?.[0] ?? "计划、推送与告警"}</h1><p className="mt-1 max-w-prose text-sm leading-6 text-muted">{area === "channels" ? "检查连接状态，配置谁可以发送消息以及何时回复。" : heading?.[1] ?? "在一个地方管理本地计划、推送与告警。"}</p></div>
-      <div className="flex flex-wrap gap-2">
+      <div>
+        {channelDetail && <button type="button" disabled={busy} className="cb-back-index"
+          onClick={async()=>{ if(await discard("返回消息渠道")) { markDirty(false); setAtIndex(true); } }}>
+          <ArrowLeft size={14}/>全部渠道
+        </button>}
+        <h1 className="font-brand text-xl font-normal tracking-tight text-ink">{area==="channels" ? channelDetail ? channelLabel : "消息渠道" : navigation ? "自动化任务" : heading?.[0] ?? "计划、推送与告警"}</h1>
+        {area==="tasks" && <p className="max-w-prose">{heading?.[1] ?? "在一个地方管理本地计划、推送与告警。"}</p>}
+      </div>
+      {!ownRefresh && <div className="flex flex-wrap gap-2">
       <Button aria-label="刷新管理数据" disabled={busy} onClick={async () => { if (area !== "channels" || await discard("刷新")) await load(); }} size="sm" variant="outline"><RefreshCw className="mr-1.5 size-3.5" />刷新</Button>
       {area === "tasks" && data && !selected && <>
         {(!taskTab || taskTab === "local") && <Button disabled={busy} onClick={() => setAdding(v => !v)} size="sm" variant="secondary">{adding ? <X className="mr-1 size-4"/> : <Plus className="mr-1 size-4"/>}{adding ? "取消接入" : "接入本地计划"}</Button>}
         {(!taskTab || taskTab === "alert") && <Button disabled={busy} onClick={() => setSelected("new-alert")} size="sm" variant="secondary"><Plus className="mr-1 size-4"/>新增告警</Button>}
       </>}
-      </div>
+      </div>}
     </header>
     <div className="resource-content grid gap-5">
       {navigation}
       {error && <div className="flex items-start gap-2 rounded-md bg-danger-soft px-4 py-3 text-sm text-danger" role="alert"><X className="mt-0.5 size-4 shrink-0" /><span>{error}</span></div>}
       {backup && <p className="break-all text-xs leading-5 text-muted" role="status">修改前的加密备份：{backup}</p>}
-      {!data ? !error && <div aria-label="正在读取管理数据" className="grid gap-3">{[1, 2, 3].map((i) => <div className="h-14 animate-pulse rounded-md bg-surface-soft motion-reduce:animate-none" key={i} />)}</div> : area === "channels" ? <>
-        {!atIndex && onHost && <button type="button" disabled={busy} className="cb-back-index"
-          onClick={async()=>{ if(await discard("返回消息渠道")) { markDirty(false); setAtIndex(true); } }}>
-          <ArrowLeft size={14}/>全部渠道
-        </button>}
-        <div aria-label="选择渠道" data-index={atIndex} className="resource-channels" role="group" onKeyDown={moveResourceFocus}>
+      {!data ? !error && (area==="channels" && atIndex ?
+        <div className="resource-channels cb-channel-loading" role="status" data-index="true" aria-label="正在读取消息渠道">
+          {Array.from({length:2+Number(!!slack)+Number(!!bots)+Number(!!onHost)},(_,i)=>
+            <div className="cb-channel-placeholder" key={i} aria-hidden="true"><i/><span/><span/><span/></div>)}
+        </div> : <div aria-label="正在读取管理数据" role="status" className="resource-panel resource-panel-body grid gap-4">
+          <span className="cb-loading-line w-1/3"/><span className="cb-loading-line w-2/3"/><span className="cb-loading-line w-1/2"/>
+        </div>) : area === "channels" ? <>
+        {!channelDetail && <div aria-label="选择渠道" data-index={atIndex} className="resource-channels" role="group" onKeyDown={moveResourceFocus}>
           {data.channels.map((item) => {
             const state = item.connection?.state ?? (!item.configured ? "unconfigured" : item.connected ? "connected" : "unknown");
             return <button type="button" aria-pressed={!atIndex && channel === item.channel} key={item.channel} disabled={busy}
@@ -231,7 +243,7 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
             <span className="resource-state" data-state="connected">本机</span>
             <span className="cb-card-hint">主机与安全 <ArrowRight size={14}/></span>
           </button>}
-        </div>
+        </div>}
         {!atIndex && channel==="bots" && <BotAccountsPanel key={reload} onDirty={markDirty} onNotify={onNotify}
           onSummary={setBots}/>}
         {!atIndex && channel==="slack" && <SlackConnection onDirty={markDirty} onSaved={load} onNotify={onNotify}/>}

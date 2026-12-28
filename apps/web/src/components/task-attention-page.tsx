@@ -2,14 +2,11 @@ import "./resource-pages.css";
 import "./task-attention-page.css";
 import { Mascot } from "./pixel-mark";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { ArrowUpRight, Check, ChevronRight, Inbox, RefreshCw, X, ShieldCheck, MessageCircleQuestion, CirclePause, TriangleAlert, Send } from "@/components/icons";
+import { ArrowUpRight, Check, ChevronRight, Inbox, RefreshCw, X, MessageCircleQuestion, TriangleAlert } from "@/components/icons";
 import type { TaskAttentionItem } from "@codebridge/core";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
-import { TaskError, TaskSelect, taskDate, useTaskResource } from "@/components/task-ui";
-
-const labels = { runtime_approval: "执行步骤审批", agent_permission: "Agent 权限请求", paused_queue: "暂停的队列", failed_run: "执行未完成", task_delivery: "结果投递问题" };
-const icons = { runtime_approval: ShieldCheck, agent_permission: MessageCircleQuestion, paused_queue: CirclePause, failed_run: TriangleAlert, task_delivery: Send };
+import { attentionTypes, TaskError, TaskSelect, taskDate, useTaskResource } from "@/components/task-ui";
 const sourceLabel = {case:"接管",operation:"受控操作",personal:"个人助手",alert:"告警",task:"自动化"};
 const observedAt=(at:number)=>taskDate(new Date(at).toISOString());
 
@@ -202,47 +199,52 @@ export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpe
     }
   }
 
-  const DetailIcon = success ? Check : problem ? TriangleAlert : item ? icons[item.kind] : Inbox;
+  const DetailIcon = success ? Check : problem ? TriangleAlert : item ? attentionTypes[item.kind].icon : Inbox;
   return <section ref={list} aria-label="待处理总览" className="resource-page flex min-h-0 flex-1 flex-col overflow-y-auto">
-    <header className="resource-heading">
-      <div><h1 className="font-brand text-xl font-normal tracking-tight text-ink">待处理</h1>
-        <p>需要你确认的操作和未完成的结果。{page && <span className="attention-count">{page.total} 项</span>}</p>
-      </div>
+    <header className="resource-heading cb-inbox-heading">
+      <h1 className="font-brand text-xl font-normal tracking-tight text-ink">待处理</h1>
       <div className="resource-actions">
         <Button size="sm" variant="outline" aria-expanded={tracking} onClick={()=>showTracking(!tracking)}>
-          <Inbox size={15}/>{tracking ? "收起跟进" : "事项跟进"}
+          <Inbox size={15}/>{tracking ? "收起事项跟进" : "展开事项跟进"}
         </Button>
-        {onPersonal && <Button size="sm" variant="secondary" onClick={onPersonal}><MessageCircleQuestion size={15}/>个人工作助手
+        {onPersonal && <Button size="sm" variant="outline" onClick={onPersonal}><MessageCircleQuestion size={15}/>个人工作助手
           {!!personalDue && <span className="attention-count">{personalDue}</span>}</Button>}
-        <Button ref={refresh} aria-label="刷新待处理" onClick={() => void resource.reload()} size="sm" variant="outline">
-          <RefreshCw size={15} />刷新
-        </Button>
       </div>
+      <Button ref={refresh} aria-label="刷新待处理" onClick={() => void resource.reload()} size="sm" variant="outline">
+        <RefreshCw size={15} />刷新
+      </Button>
     </header>
     <div className="resource-content grid gap-4">
       {tracking && <FollowupPanel onOpenTask={onOpenTask} onOpenSession={onOpenSession} onPersonal={onPersonal}/>}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="w-full sm:w-56">
           <TaskSelect label="待处理类型" value={kind} onChange={value => { setKind(value as AttentionListPosition["kind"]); setOffset(0); }}
-            options={[{ value: "", label: "全部类型" }, ...Object.entries(labels).map(([value, label]) => ({ value, label }))]} />
+            options={[{ value: "", label: "全部类型" }, ...Object.entries(attentionTypes).map(([value, {label}]) => ({ value, label }))]} />
         </div>
-        {page && <span className="text-xs text-muted">最近检查 {taskDate(page.checkedAt)}</span>}
+        {page ? <span className="text-xs text-muted">{page.total} 项 · 最近检查 {taskDate(page.checkedAt)}</span>
+          : !resource.error && <span className="cb-loading-line attention-checking" aria-hidden="true"/>}
       </div>
       <TaskError message={resource.error} />
       {page?.issues.map(message => <TaskError key={message} message={message} />)}
-      {!page ? !resource.error && <p className="py-10 text-sm text-muted" role="status">正在读取待处理事项…</p>
+      {!page ? !resource.error && <div role="status" aria-label="正在读取待处理事项" className="resource-list divide-y divide-line">
+        {[1,2,3].map(n=><div className="attention-row" key={n} aria-hidden="true">
+          <i className="attention-label cb-loading-line"/>
+          <span className="attention-copy"><i className="cb-loading-line w-2/5"/><i className="cb-loading-line w-4/5"/></span>
+          <span className="attention-meta"><i className="cb-loading-line w-20"/></span>
+        </div>)}
+      </div>
         : !page.items.length ? <div className="resource-panel resource-empty" role="status">
           <Mascot pose={page.issues.length || resource.error ? "hmm" : "sleep"}/><h2 className="text-base font-medium">{page.issues.length || resource.error ? "部分待办暂时无法核实" : offset ? "这一页已没有待办" : kind ? "当前没有这类待办" : "暂无待处理事项"}</h2>
           {kind && <Button size="sm" onClick={() => { setKind(""); setOffset(0); }}>查看全部类型</Button>}
         </div> : <div className="resource-list divide-y divide-line" aria-busy={resource.loading}>
           {page.items.map(entry => {
-            const Icon = icons[entry.kind];
+            const {icon:Icon,label} = attentionTypes[entry.kind];
             const marked = !!target && matches(entry, target);
             return <button key={entry.id} type="button" className="attention-row" data-kind={entry.kind}
               ref={marked ? trigger : undefined} aria-haspopup="dialog" aria-expanded={!!selected && marked}
               data-returned={marked && !selected || undefined} onClick={() => { select(entry); void resource.reload(); }}>
               <span className="attention-label" aria-hidden="true"><Icon size={17} /></span>
-              <span className="attention-copy"><strong>{entry.title}</strong><span>{labels[entry.kind]}{entry.summary && " · " + entry.summary}</span></span>
+              <span className="attention-copy"><strong>{entry.title}</strong><span>{label}{entry.summary && " · " + entry.summary}</span></span>
               <span className="attention-meta">{entry.agentId && <span>{entry.agentId}</span>}<time dateTime={entry.updatedAt}>{taskDate(entry.updatedAt)}</time></span>
               <ChevronRight size={16} className="text-muted" />
             </button>;
@@ -262,7 +264,7 @@ export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpe
             {success ? <Mascot pose="joy"/> : problem ? <Mascot pose="hmm"/> :
               permission || item.kind==="runtime_approval" ? <Mascot pose="wait"/> : <DetailIcon size={22}/>}
           </span>
-          <span className="attention-label">{labels[item.kind]}</span>
+          <span className="attention-label">{attentionTypes[item.kind].label}</span>
           <Button aria-label="关闭待办详情" disabled={!!busy} size="icon" variant="ghost" onClick={close}><X size={18} /></Button>
         </header>
         <div className="attention-body">

@@ -234,7 +234,7 @@ export function Composer({ agentControl, onDictation, attachments, commands, com
         />}
       </div>
       <div className="flex items-center gap-1.5">
-        <span className="cb-count" aria-label="草稿字符数">{draft.length} 字</span>
+        {draft.length>0 && <span className="cb-count" aria-label="草稿字符数">{draft.length} 字</span>}
         {onDictation && <Dictation disabled={sending || disabled} onText={onDictation}/>}
         {running && <Button
           aria-label="停止当前 Run"

@@ -133,6 +133,32 @@ describe("system configuration",()=>{
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps edits and reports unsaved counts through the compact group selector",async()=>{
+    respond(snapshot());
+    await mount();
+    const previous=Object.getOwnPropertyDescriptor(HTMLElement.prototype,"scrollIntoView");
+    Object.defineProperty(HTMLElement.prototype,"scrollIntoView",{configurable:true,value:vi.fn()});
+    const picker=()=>container.querySelector<HTMLButtonElement>('[aria-label="切换配置分组"]')!;
+    const choose=async(label:string)=>{
+      await act(async()=>{picker().dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}));});
+      const target=[...document.querySelectorAll<HTMLElement>('[role="option"]')].find(el=>el.textContent?.includes(label))!;
+      expect(target,label).toBeDefined();
+      await act(async()=>{target.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}));});
+    };
+    try {
+      await fill("排队上限","18");
+      await choose("执行与并发");
+      expect(picker().textContent).toBe("执行与并发");
+      await choose("1 项未保存");
+      expect(picker().textContent).toBe("会话与工作区");
+      expect(field("排队上限").value).toBe("18");
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      if(previous) Object.defineProperty(HTMLElement.prototype,"scrollIntoView",previous);
+      else Reflect.deleteProperty(HTMLElement.prototype,"scrollIntoView");
+    }
+  });
+
   it("marks the modified field, section and review bar while keeping the saved summary intact",async()=>{
     respond(snapshot());
     await mount();

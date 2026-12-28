@@ -1,7 +1,7 @@
 import "./resource-pages.css";
 import "./collaboration-page.css";
 import { useCallback, useState } from "react";
-import { ArrowLeft, ArrowUpRight, BookOpen, ChevronRight, Clock, History, RefreshCw, ShieldCheck, Users } from "@/components/icons";
+import { ArrowLeft, ArrowUpRight, BookOpen, ChevronRight, Clock, History, RefreshCw, Users } from "@/components/icons";
 import { api, request } from "@/lib/api";
 import { Button } from "./ui/button";
 import { useDecision } from "./decision-dialog";
@@ -91,26 +91,38 @@ export function CollaborationPage({initial,navigate}:{initial?:Tab;navigate:(are
   }
   const logs=groups.flatMap(g=>g.audit.map(a=>({...a,chat:g.chat}))).sort((a,b)=>b.at-a.at);
   const temporary=groups.flatMap(g=>(g.temporary??[]).map(u=>({...u,chat:g.chat})));
-  const groupRow=(g:Group)=><button key={g.chat} className="co-row" onClick={()=>open("groups",g.chat)}>
+  const groupRow=(g:Group)=><button key={g.chat} className="co-row co-group" onClick={()=>open("groups",g.chat)}>
     <span className="co-mark"><Users size={18}/></span><span className="min-w-0 flex-1"><strong>{groupName(g.chat)}</strong>
-    <small>{display(g.environment)} · {users(g.chat)?users(g.chat)!.length+" 位群成员":"成员数待核实"} · {g.users.length?"单独设置 "+g.users.length+" 人":"无个人例外"}</small>
-    <small>全群默认 · {g.defaults.map(cap).join("、")||"未授权"}</small></span>
+    <small>{display(g.environment)} · {users(g.chat)?users(g.chat)!.length+" 位成员":"成员数待核实"}</small>
+    <small>群默认 · {g.defaults.map(cap).join("、")||"无"}</small>
+    {(g.users.length>0 || !!g.temporary?.length) && <small>{[
+      g.users.length ? g.users.length+" 人单独设置" : "",
+      g.temporary?.length ? g.temporary.length+" 人临时使用" : "",
+    ].filter(Boolean).join(" · ")}</small>}</span>
     <span className="resource-state" data-state={g.writes?"pending":"paused"}>{g.writes?"受控写入":"写入关闭"}</span><ChevronRight size={15}/></button>;
   const visibleGroups=groups.filter(g=>find([g.chat,groupName(g.chat),...(users(g.chat)??[]).map(u=>u.name),...g.defaults.map(cap),...g.users.flatMap(u=>u.effective.map(cap))].join(" "),query));
   const visibleCaps=catalog.filter(c=>find([c.name,c.id,c.summary,display(c.status),...c.aliases??[]].join(" "),query));
+  const visibleTemporary=temporary.filter(t=>find(groupName(t.chat)+name(t.id,t.chat),query));
+  const searchHints={groups:"搜索群名、成员或能力",catalog:"搜索能力名称或用途",temporary:"搜索群名或使用人",audit:"搜索群名、操作或成员"};
   return <section className="resource-page co-page min-h-0 flex-1 overflow-y-auto" aria-label="协作管理">{dialog}
-    <header className="resource-heading"><div><h1 className="text-xl font-brand">协作管理</h1><p>选择群组，查看谁能使用哪些能力，以及哪些操作需要确认。</p></div>
+    <header className="resource-heading"><h1 className="font-brand text-xl font-normal tracking-tight text-ink">协作管理</h1>
       <Button variant="outline" size="sm" disabled={busy||resource.loading} onClick={()=>void refresh()}><RefreshCw size={14}/>刷新</Button></header>
     <div className="resource-content grid gap-5">
     <nav className="resource-tabs" aria-label="协作管理分类">{sections.map(([id,title,Icon])=><button key={id} aria-pressed={tab===id} onClick={()=>open(id)}><Icon size={16}/>{title}</button>)}</nav>
     <TaskError message={resource.error||error||chats.error}/>{note&&<p role="status">{note}</p>}
     {!resource.data?<p>{resource.loading?"正在读取权限…":"权限暂时不可用，请刷新"}</p>:<>
-    {!chat&&!item&&<div className="co-bar"><input aria-label="搜索协作管理" className={taskInputClass} placeholder="搜索群组、成员或能力…" value={query} onChange={e=>search(e.target.value)}/>
+    {!chat&&!item&&<div className="co-bar co-find"><input type="search" aria-label="搜索协作管理" className={taskInputClass} placeholder={searchHints[tab]} value={query} onChange={e=>search(e.target.value)}/>
     {tab==="groups"&&<Button disabled={!directory.length} onClick={()=>setChat("new")}>＋ 新增群组</Button>}</div>}
     {tab==="groups"&&!chat&&<>
       <div className="resource-panel">{visibleGroups.map(groupRow)}{!visibleGroups.length&&<p className="p-5">{query?"没有匹配的群组":"暂未授权任何群。先将机器人加入飞书群，再新增群组。"}</p>}</div>
-      <div className="co-bar"><button className="co-link" onClick={()=>navigate("channels",{channel:"feishu",section:"grants"})}>旧项目授权与问答模型 <ArrowUpRight size={14}/></button><p>所有者 · {feishu?.superAdmin?name(feishu.superAdmin):"由主机指定"} 群默认权限包含未来成员，个人拒绝优先。</p>
-      <Button size="sm" variant="ghost" onClick={()=>navigate("channels",{channel:"feishu",section:"members"})}>成员准入 <ArrowUpRight size={14}/></Button></div>
+      <div className="co-bar"><p>所有者 · {feishu?.superAdmin?name(feishu.superAdmin):"由主机指定"}</p>
+        <button className="co-link" onClick={()=>navigate("channels",{channel:"feishu",section:"members"})}>管理成员准入 <ArrowUpRight size={14}/></button></div>
+      <details className="resource-disclosure"><summary>群权限规则与旧版设置</summary>
+        <div className="grid gap-3 p-4">
+          <p>群默认权限包含未来加入的成员。可为指定成员追加能力，个人拒绝优先。开启群写入后，仍须按能力要求确认。</p>
+          <button className="co-link" onClick={()=>navigate("channels",{channel:"feishu",section:"grants"})}>查看旧项目授权与问答模型 <ArrowUpRight size={14}/></button>
+        </div>
+      </details>
     </>}
     {chat&&<><button className="co-link" onClick={()=>open("groups")}><ArrowLeft size={15}/>全部群组</button>
       {chat==="new"?<TaskField label="选择已接入的飞书群"><TaskSelect label="选择群组" value="" onChange={setChat} options={[{value:"",label:"选择群组"},...directory.filter(x=>!groups.some(g=>g.chat===x.id)).map(x=>({value:x.id,label:x.name}))]}/></TaskField>:<>
@@ -121,23 +133,35 @@ export function CollaborationPage({initial,navigate}:{initial?:Tab;navigate:(are
         <button className="co-link" onClick={()=>{open("audit");search(groupName(chat))}}>查看本群操作记录 <ArrowUpRight size={14}/></button>
       </>}
     </>}
+    {tab==="catalog"&&!item&&<div className="co-grid">{visibleCaps.map(c=>{
+      const count=groups.filter(g=>uses(g,c.id)).length;
+      const inactive=groups.some(g=>Object.values(g.bindings??{}).some(rows=>rows.some(row=>row.id===c.id && row.reason)));
+      const scope=c.visibility==="owner_private"?"仅限所有者私聊":count?count+" 个群已生效"+(inactive?" · 部分授权未生效":""):
+        inactive?"授权未生效，查看原因":c.status==="published"?"尚未授权":"暂无生效群组";
+      return <button key={c.id} className="co-cap resource-panel" onClick={()=>open("catalog",c.id)}>
+        <span className="co-bar"><strong>{c.name}</strong>
+          <span className={c.status==="published"?"text-xs text-muted":"text-xs text-warning"}>{display(c.status)}</span></span>
+        <small className="co-scope">{scope} <ChevronRight size={14}/></small>
+        <p>{c.summary||"当前没有可用的审核说明"}</p>
+        <small>{c.version} · {c.risk==="read_only"?"只读":"受控写入"}{c.confirmation && c.confirmation!=="none" && " · "+display(c.confirmation)}{c.privatePreview && " · 私聊预览"}</small>
+      </button>;
+    })}{!visibleCaps.length&&<p>{query?"没有匹配的能力。":"尚未登记能力，可查看下方的接入步骤。"}</p>}</div>}
     {tab==="catalog"&&!item&&<details className="resource-disclosure"><summary>如何接入、更新和上架能力？</summary>
       <div className="grid gap-2 p-4"><p>Skill 描述工作方式，能力包限定可以执行的操作。接入和发布由主机维护者审核。上架后还需在群组授权中选择使用人。</p>
       <p>在主机终端将以下示例目录换成实际的本地能力包目录，检查版本差异和离线测试，通过后确认发布。更新版本后需重新授权。</p>
       <pre className="overflow-auto text-xs">{["codebridge cap validate ./example","codebridge cap test ./example","codebridge cap diff ./example","codebridge cap publish ./example"].join("\n")}</pre>
       <button className="co-link" onClick={()=>navigate("skills")}>查看 Skills <ArrowUpRight size={14}/></button></div>
     </details>}
-    {tab==="catalog"&&!item&&<div className="co-grid">{visibleCaps.map(c=><button key={c.id} className="co-cap resource-panel" onClick={()=>open("catalog",c.id)}>
-      <span className="co-bar"><ShieldCheck size={20}/><span className="resource-state" data-state={c.status==="published"?"connected":"paused"}>{display(c.status)}</span></span>
-      <strong>{c.name}</strong><p>{c.summary||"当前没有可用的审核说明"}</p><small>{c.version} · {c.risk==="read_only"?"只读":"受控写入"} · {groups.filter(g=>uses(g,c.id)).length} 个群已启用</small>
-    </button>)}{!visibleCaps.length&&<p>没有匹配的能力。请在主机审核并上架能力包。</p>}</div>}
     {item&&<><button className="co-link" onClick={()=>open("catalog")}><ArrowLeft size={14}/>全部能力</button>
       {selected&&<><article className="resource-panel resource-panel-body grid gap-3"><h2>{selected.name} · {selected.version}</h2><p>{selected.summary||"说明不可用"}</p>
       <p>{display(selected.status)} · {selected.risk==="read_only"?"只读":"受控写入"} · {selected.confirmation?display(selected.confirmation):"确认方式未知"} {selected.privatePreview?" · 私聊预览":""}</p>
-      <p>支持环境 · {selected.environments?.map(display).join("、")||"未提供"}</p><p>调用方式 · {selected.adapter?.toUpperCase()||"未知"} {selected.phases?.map(display).join(" → ")}</p>
+      <p>支持环境 · {selected.environments?.map(display).join("、")||"未提供"}</p>
       {selected.expectedCount && <p>发起人须引用本次核查结果申请处理，复查通过后再私聊确认。预期影响 {selected.expectedCount} 条，数量不符需人工核实。</p>}
-      <p>输入字段 · {selected.parameters?.join("、")||"无"}</p>
-      <Identifier value={item}/>
+      <details className="co-technical"><summary>查看技术详情</summary>
+        <p>调用方式 · {selected.adapter?.toUpperCase()||"未知"} {selected.phases?.map(display).join(" → ")}</p>
+        <p>输入字段 · {selected.parameters?.join("、")||"无"}</p>
+        <Identifier value={item}/>
+      </details>
       {selected.status==="published"&&<div className="flex gap-2 flex-wrap">
         <Button disabled={busy} size="sm" variant="outline" onClick={()=>void operate("catalog/"+encodeURIComponent(item)+"/test",{epoch:selected.epoch},"","离线输入和输出规则校验通过，未调用业务接口。")}>离线校验</Button>
         <Button disabled={busy} size="sm" variant="outline" onClick={()=>void operate("catalog/"+encodeURIComponent(item)+"/disable",{epoch:selected.epoch},"全局停用 "+selected.name+"，相关授权和未确认提案会失效。再次上架需要主机重新审核。","能力已停用。")}>全局停用</Button>
@@ -153,7 +177,7 @@ export function CollaborationPage({initial,navigate}:{initial?:Tab;navigate:(are
       <button className="co-link" onClick={()=>{open("audit");search(selected.name)}}>近期调用记录 <ChevronRight size={14}/></button></>}
     </>}
     {tab==="temporary"&&<><p>临时使用个人 Agent 仅在指定群有效，不可转授权。所有者在群中原生 @ 成员发起，私聊确认后生效。</p>
-      {!temporary.length&&<p>暂无有效临时授权。</p>}{temporary.filter(t=>find(groupName(t.chat)+name(t.id,t.chat),query)).map(t=><div key={t.chat+t.id} className="co-row"><button onClick={()=>open("groups",t.chat)}><strong>{name(t.id,t.chat)}</strong></button><span>{groupName(t.chat)}</span><small>{name(t.grantedBy,t.chat)} 授予 · {new Date(t.expiresAt).toLocaleString()} 到期</small>
+      {!visibleTemporary.length&&<p>{query?"没有匹配的临时授权。":"暂无有效临时授权。"}</p>}{visibleTemporary.map(t=><div key={t.chat+t.id} className="co-row"><button className="min-w-0 flex-1 text-left" onClick={()=>open("groups",t.chat)}><strong>{name(t.id,t.chat)}</strong> · {groupName(t.chat)}<small>{name(t.grantedBy,t.chat)} 授予 · {new Date(t.expiresAt).toLocaleString()} 到期</small></button>
       <Button size="sm" variant="outline" disabled={busy} onClick={()=>void operate("groups/"+t.chat+"/revoke-temporary",{user:t.id,expiresAt:t.expiresAt},"收回 "+name(t.id,t.chat)+" 在 "+groupName(t.chat)+" 的临时 Agent 权限，保留专项能力。","临时授权已收回。")}>收回临时权限</Button></div>)}</>}
     {tab==="audit"&&<><p>每群最近 20 条提案和执行记录。点击记录查看对应群组。</p>
       {logs.filter(a=>find(groupName(a.chat)+name(a.actor,a.chat)+cap(a.action)+display(a.state),query)).map((a,i)=><button className="co-row" key={i} onClick={()=>open("groups",a.chat)}>
@@ -204,7 +228,7 @@ function GroupEditor({chat,group,members,owner,catalog,busy,change,name,inspect}
                 {" · "+row.version+" / 第 "+row.epoch+" 次发布"}{reason?" · "+reason:""}</p>;
             }))}
             {!group.bindings[id]?.length&&!group.bindings[""]?.length&&<p>没有群默认或个人追加授权。</p>}
-            <p>实际权限以右侧结果为准。临时授权单独计算。</p>
+            <p>临时授权单独计算。</p>
           </details>}
           <Identifier value={id}/></div>
         {id!==owner&&<div className="flex flex-wrap gap-2">{effective.map(key=><button key={key} className="co-link" onClick={()=>inspect(key)}>{catalog.find(c=>c.id===key)?.name??key}{rules?.[key]?" · "+(rules[key].readOnly?"只读":display(rules[key].confirm)):""}</button>)}{!effective.length&&<small>无业务权限</small>}</div>}
@@ -215,6 +239,7 @@ function GroupEditor({chat,group,members,owner,catalog,busy,change,name,inspect}
       <h2>调整权限</h2>
       <div className="resource-switcher">{["指定成员","全群默认"].map((s,i)=><button key={s} aria-pressed={all===!!i} onClick={()=>{setAll(!!i);setAction("grant");setIds([])}}>{s}</button>)}</div>
       <p>{who||"请在上方勾选成员，可一次选择 20 位。"}</p>
+      <p className="text-xs">{all?"群默认权限也适用于以后加入的成员。":""}个人拒绝优先。核对后，仍需所有者在飞书私聊中确认。</p>
       <div className="grid gap-3 md:grid-cols-3">
         <TaskField label="环境"><TaskSelect label="环境" value={env} options={group?[{label:display(env),value:env}]:[{value:"",label:"选择环境"},...environments.map(value=>({value,label:display(value)}))]} disabled={!!group} onChange={x=>{setEnv(x);setCap("")}}/></TaskField>
         <TaskField label="操作"><TaskSelect label="操作" value={action} onChange={setAction} options={actions}/></TaskField>

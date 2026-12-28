@@ -3,6 +3,7 @@ import { QRCodeSVG } from "qrcode.react";
 import { request } from "@/lib/api";
 import { Button } from "./ui/button";
 import { taskInputClass } from "./task-ui";
+import { LoaderCircle, ShieldCheck, CircleAlert } from "./icons";
 
 interface Login { loginId:string; qr:string; until:number }
 interface Progress { status:"waiting"|"scanned"|"pin"|"verified"|"expired"|"unsupported"; appId?:string }
@@ -86,14 +87,11 @@ export function WeixinLogin({id,revision,previous,locked,saved,onReady}:Props) {
   return <div className="grid min-w-0 gap-3 rounded-xl bg-surface-soft p-4 text-sm text-ink md:col-span-2">
     <strong>微信机器人 · 扫码授权</strong>
     <p className="leading-6 text-muted">请用本人微信扫描，核对手机上的授权说明。二维码只在本机生成，保存后还需启用并完成本人配对。</p>
-    {login && login.qr && <QRCodeSVG value={login.qr} title="微信机器人授权二维码" size={204}
-      level="M" marginSize={4} className="max-w-full rounded-lg"/>}
-    <p role="status">{progress==="verified" && login ? "微信已授权，请在有效期内保存。":
-      login && progress==="scanned" ? "已扫码，请在手机上确认。" : login && progress==="pin" ?
-      "请在下方填写微信手机端显示的本次数字验证码，不要发到聊天里。" : login ? "等待微信扫码…" : ""}</p>
-    {progress==="pin" && login && <div className="flex flex-wrap gap-2">
+    <div className="grid min-h-[204px] min-w-0 place-items-center rounded-xl bg-surface" aria-busy={busy}>
+      {progress==="pin" && login ? <div className="grid max-w-60 gap-2 px-3">
+        <p className="text-xs leading-5 text-muted">输入微信手机端显示的本次验证码。请勿发到聊天里。</p>
       <input aria-label="微信数字验证码" type="password" inputMode="numeric" autoComplete="off"
-        disabled={locked||busy} className={taskInputClass+" max-w-44"} maxLength={8} value={pin}
+        disabled={locked||busy} className={taskInputClass} maxLength={8} value={pin}
         onKeyDown={e=>{
           if (e.key!=="Enter") return;
           e.preventDefault();
@@ -102,9 +100,19 @@ export function WeixinLogin({id,revision,previous,locked,saved,onReady}:Props) {
         onChange={e=>setPin(e.target.value.replace(/\D/g,""))}/>
       <Button type="button" disabled={locked||busy||pin.length<4}
         onClick={()=>active.current && void poll(login,active.current.signal,pin)}>提交验证码</Button>
-    </div>}
-    {error && <p role="alert" className="text-danger">{error}</p>}
-    <Button type="button" className="w-fit" variant="outline" disabled={locked||busy} onClick={()=>void begin()}>
+      </div> : login?.qr ? <QRCodeSVG value={login.qr} title="微信机器人授权二维码" size={204}
+        level="M" marginSize={4} className="h-auto max-w-full rounded-lg"/> :
+        busy ? <LoaderCircle className="text-muted motion-safe:animate-spin" size={28}/> :
+        error ? <CircleAlert size={32} className="text-danger"/> :
+        <ShieldCheck size={36} className={login?"text-success":"text-muted"}/>}
+    </div>
+    <p className={"min-h-10 text-sm leading-5 "+(error?"text-danger":"text-muted")} role={error?"alert":"status"}>
+      {error || (busy ? login ? "正在验证…" : "正在获取二维码…" :
+        progress==="verified" && login ? "微信已授权，请在有效期内保存。" :
+        login && progress==="scanned" ? "已扫码，请在手机上确认。" :
+        login && progress==="pin" ? "等待验证" : login ? "等待微信扫码…" : "获取二维码后，用本人微信扫码。")}
+    </p>
+    <Button type="button" className="w-fit min-w-36" variant="outline" disabled={locked||busy} onClick={()=>void begin()}>
       {busy?"处理中…":login || previous ? "重新扫码" : "获取微信二维码"}
     </Button>
   </div>;

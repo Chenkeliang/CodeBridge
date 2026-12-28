@@ -50,6 +50,9 @@ afterEach(() => {
 });
 
 it("distinguishes readiness from default eligibility and refreshes only after an explicit action", async () => {
+  expect(host.querySelector('.agent-readout[aria-label="primary 状态"]')?.textContent).toBe("可用");
+  expect(host.querySelector('.agent-readout[aria-label="offline 状态"]')?.textContent).toBe("待配置");
+  expect(host.querySelector(".resource-agent details")?.textContent).toContain("已安装 · 已配置 · 运行正常");
   expect(host.textContent).toContain("待配置");
   expect(button("primary 已设为默认").disabled).toBe(true);
   expect(button("offline 设为默认").disabled).toBe(true);

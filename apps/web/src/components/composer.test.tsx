@@ -140,6 +140,7 @@ function click(element: Element | null) {
 describe("Composer", () => {
   it("uses the minimal layout while preserving attachments and Run actions", () => {
     const view = renderComposer();
+    expect(view.host.querySelector(".cb-count")?.textContent).toBe(view.props.draft.length+" 字");
     const attachments = view.host.querySelector("[data-composer-attachments]");
 
     expect(attachments?.nextElementSibling?.hasAttribute("data-composer-editor")).toBe(true);
@@ -178,6 +179,7 @@ describe("Composer", () => {
 
   it("opens slash suggestions even before Agent commands have loaded", () => {
     const view = renderComposer({ commands: [], commandOpen: false, draft: "" });
+    expect(view.host.querySelector(".cb-count")).toBeNull();
     const editor = view.host.querySelector("[contenteditable=true]")!;
     const event = new Event("paste", { bubbles: true, cancelable: true });
     Object.defineProperty(event, "clipboardData", {
