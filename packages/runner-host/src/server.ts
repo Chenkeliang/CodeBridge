@@ -57,7 +57,7 @@ import type {
   SessionCompactionResult,
   SessionCommandReceipt,
 } from "@codebridge/core";
-import { DEFAULT_DATA_DIR, VERSION } from "@codebridge/core";
+import { DEFAULT_BACKEND_PROFILES, DEFAULT_DATA_DIR, VERSION, isSupportedAgentId } from "@codebridge/core";
 import { isNativeSessionCommand, NATIVE_SESSION_COMMANDS, type NativeCommandUnavailableReason, type NativeSessionCommand } from "@codebridge/core/native-session-command";
 import { Hono } from "hono";
 import { execFile } from "node:child_process";
@@ -74,6 +74,7 @@ import { writeFcbScript } from "./fcb-script.js";
 import { dependencyRequest, inspectTaskDependencies } from "./task-dependencies.js";
 import { cleanupAttachments, materializeAttachments } from "./materialize-attachments.js";
 import { SessionLeaseStore, type SessionLease } from "./session-lease.js";
+import { AcpInstances } from "./acp-instances.js";
 import { compactionDigest, compactionReceiptFile, finishCompactionReceipt, readCompactionReceipt, reserveCompactionReceipt } from "./compaction-receipts.js";
 import { COMMAND_PROTOCOL, codexCompactionFingerprint, readCommandEvidence } from "./compaction-evidence.js";
 
@@ -84,6 +85,16 @@ const AGENT_ID_BY_BACKEND_TYPE: Partial<Record<BackendProfile["type"], string>> 
   "cursor-cli": "cursor",
   "generic-spawn": "opencode",
 };
+
+// Do not trust a backend merely because its configured ID matches a built-in preset.
+const slackPresets = structuredClone(DEFAULT_BACKEND_PROFILES);
+function slackPresetRevision(id: string, profile?: BackendProfile): string | undefined {
+  if (!isSupportedAgentId(id) || id === "pi" || !profile) return;
+  const builtin = slackPresets[id];
+  if (profile.type !== builtin.type || profile.acpCommand !== builtin.acpCommand ||
+      JSON.stringify(profile.acpArgs) !== JSON.stringify(builtin.acpArgs)) return;
+  return crypto.createHash("sha256").update(JSON.stringify([id, profile])).digest("hex");
+}
 
 export interface RunnerHostOptions {
   token: string;
@@ -214,6 +225,7 @@ function resolveAdditionalDirectories(
 }
 
 export class RunnerHost {
+  readonly acpInstances: AcpInstances;
   private readonly registry = new BackendRegistry();
   private readonly active = new Map<string, ActiveRun>();
   private readonly runLifecycles = new Map<string, RunLifecycle>();
@@ -248,7 +260,7 @@ export class RunnerHost {
    */
   private readonly pendingPermissions = new Map<
     string,
-    Array<{ requestId: string; title: string; resolve: (approve: boolean) => void }>
+    Array<{ requestId: string; title: string; approveGuard?: () => boolean; resolve: (approve: boolean) => void }>
   >();
 
   private readonly deploymentMcpServerPath: string;
@@ -256,6 +268,7 @@ export class RunnerHost {
   constructor(private readonly options: RunnerHostOptions) {
     this.maxConcurrent = options.maxConcurrentRuns ?? 4;
     this.dataDir = options.dataDir ?? DEFAULT_DATA_DIR;
+    this.acpInstances = new AcpInstances(this.dataDir, options.config.backends);
     this.deploymentMcpServerPath = options.deploymentMcpServerPath
       ?? fileURLToPath(new URL("./deployment-mcp-server.js", import.meta.url));
     this.skillControlPlane = options.skillControlPlane ?? new SkillControlPlane({
@@ -335,6 +348,7 @@ export class RunnerHost {
   > {
     const results: Record<string, AgentAuthProbe> = {};
     for (const [backendId, profile] of Object.entries(this.options.config.backends)) {
+      if (profile.type === "generic-spawn" && backendId !== "opencode") continue;
       const agentId = AGENT_ID_BY_BACKEND_TYPE[profile.type];
       if (!agentId) continue;
       try {
@@ -445,6 +459,7 @@ export class RunnerHost {
     options?: { limit?: number; all?: boolean },
   ): Promise<{ sessions: CliSessionSummary[]; error?: string }> {
     const profile = this.options.config.backends[backendId];
+    if (!profile && this.acpInstances.list().some(item => item.agentId === backendId)) return { sessions: [] };
     if (!profile) {
       return { sessions: [], error: `Unknown backend: ${backendId}` };
     }
@@ -810,6 +825,8 @@ export class RunnerHost {
     model?: string | null,
   ): Promise<{ options: BackendConfigOption[]; error?: string }> {
     const profile = this.options.config.backends[backendId];
+    // Reading this endpoint is not consent to create an upstream configuration session.
+    if (!profile && this.acpInstances.list().some(item => item.agentId === backendId)) return { options: [] };
     if (!profile) {
       return { options: [], error: `Unknown backend: ${backendId}` };
     }
@@ -878,6 +895,10 @@ export class RunnerHost {
 
   async checkTaskDependencies(input: ReturnType<typeof dependencyRequest.parse>) {
     const profile = this.options.config.backends[input.agentId];
+    if (!profile && this.acpInstances.list().some(item => item.agentId === input.agentId && item.status === "ready")) {
+      if (input.skills.length) throw Error("Registered ACP has no managed Skill directory");
+      return { cli: input.cli.map(name => ({ name, available: false })), mcp: [], internalMcp: false };
+    }
     if (!profile || !Object.hasOwn(this.options.config.backends, input.agentId)) throw new Error("Unknown backend");
     return inspectTaskDependencies(input, () => this.scanSkills(false), await this.fcbBinDir,
       profile.type === "pi-sdk" ? undefined : this.deploymentMcpServerPath);
@@ -925,6 +946,18 @@ export class RunnerHost {
   }
 
   async *executeRun(request: RunRequest): AsyncGenerator<AgentEvent> {
+    if (request.slackAgentRevision !== undefined && request.slackPersonal !== true) {
+      yield { type: "error", message: "Slack 运行范围缺失。", fatal: true };
+      yield { type: "done", exitCode: 1 };
+      return;
+    }
+    if ((request.acpInstance || request.slackPersonal) &&
+        (["personal-assistant", "owner-investigation", "feishu-collaboration"].includes(request.sessionKey.backendId)
+        || request.delegated || request.backgroundReadOnly || this.active.has(request.runId))) {
+      yield { type: "error", message: "该入口不能执行此任务。", fatal: true };
+      yield { type: "done", exitCode: 1 };
+      return;
+    }
     const investigation = request.sessionKey.backendId === "owner-investigation";
     const personal = request.sessionKey.backendId === "personal-assistant";
     if (personal || investigation || request.sessionKey.backendId === "feishu-collaboration") {
@@ -1005,7 +1038,26 @@ export class RunnerHost {
     if (lifecycle.cancelRequested) return;
 
     const backendId = request.sessionKey.backendId;
-    const profile = this.options.config.backends[backendId];
+    const instance = request.acpInstance;
+    const slackActor = typeof instance?.actor === "string" && instance.actor.startsWith("slack:");
+    const slack = request.slackPersonal === true;
+    const restricted = slack || !!instance;
+    const configured = Object.hasOwn(this.options.config.backends, backendId) ? this.options.config.backends[backendId] : undefined;
+    if ((instance && (slackActor !== slack || slack && !/^slack:[UW][A-Z0-9]+$/.test(instance.actor))) ||
+        (slack && (!request.slackAgentRevision ||
+      request.slackAgentRevision !== (instance ? instance.revision : slackPresetRevision(backendId, configured))))) {
+      yield { type: "error", message: "Slack 与 Runner 的 Agent 绑定不一致，请重新核对。", fatal: true };
+      yield { type: "done", exitCode: 1 };
+      return;
+    }
+    if (restricted && (request.additionalDirectories?.length || request.attachments?.length ||
+      (!instance && (!configured || configured.type === "pi-sdk")) || (instance && !!configured))) {
+      yield { type: "error", message: "此入口只支持已注册的 ACP 文字会话和已批准的目录。", fatal: true };
+      yield { type: "done", exitCode: 1 };
+      return;
+    }
+    const profile = instance ? { type: "generic-spawn" as const }
+      : slack && configured ? { ...configured, acpConfig: undefined, claudePermissionMode: undefined } : configured;
     if (request.backgroundReadOnly && profile?.type === "pi-sdk") {
       yield { type: "error", message: "Pi SDK 暂不支持后台只读跟进", fatal: true };
       yield { type: "done", exitCode: 1 };
@@ -1040,7 +1092,7 @@ export class RunnerHost {
 
     let sessionLease: SessionLease | null = null;
     if (request.resumeSessionId) {
-      const sessionId = request.resumeSessionId;
+      const sessionId = instance ? JSON.stringify([backendId, request.resumeSessionId]) : request.resumeSessionId;
       if ([...this.active.values()].some((run) => run.sessionId === sessionId)) {
         yield {
           type: "error",
@@ -1108,6 +1160,8 @@ export class RunnerHost {
       if (lifecycle.cancelRequested) return;
       const ctx: RunContext = {
         runId: request.runId,
+        acpInstance: instance && { revision: instance.revision, actor: instance.actor, sessionId: instance.sessionId, agentId: backendId },
+        slackPersonal: slack,
         cwd: resolvedCwd.cwd,
         prompt: request.prompt,
         additionalDirectories: resolvedAdditional.directories,
@@ -1116,10 +1170,10 @@ export class RunnerHost {
         backendConfig: profile,
         model: request.model,
         effort: request.effort,
-        mode: request.delegated || request.backgroundReadOnly ? undefined : request.mode,
-        claudePermissionMode: request.delegated || request.backgroundReadOnly ? undefined : request.claudePermissionMode,
-        acpConfig: request.delegated || request.backgroundReadOnly ? undefined : request.acpConfig,
-        mcpServers: request.delegated ? [] : [createDeploymentMcpServerConfig(
+        mode: restricted || request.delegated || request.backgroundReadOnly ? undefined : request.mode,
+        claudePermissionMode: restricted || request.delegated || request.backgroundReadOnly ? undefined : request.claudePermissionMode,
+        acpConfig: restricted || request.delegated || request.backgroundReadOnly ? undefined : request.acpConfig,
+        mcpServers: restricted || request.delegated ? [] : [createDeploymentMcpServerConfig(
           this.deploymentMcpServerPath,
           {
             api: `http://127.0.0.1:${this.options.config.bridge?.apiPort ?? 19790}`,
@@ -1127,7 +1181,8 @@ export class RunnerHost {
             runId: request.runId, backgroundReadOnly: request.backgroundReadOnly,
           },
         )],
-        extraEnv: request.delegated
+        extraEnv: restricted ? { HOME: os.homedir(), PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "en_US.UTF-8" }
+          : request.delegated
           ? { FCB_API: "", FCB_TOKEN: "", FCB_RUN_ID: "", FCB_CHAT_ID: "", FCB_TOPIC_ID: "",
               RUNNER_TOKEN: "", FEISHU_APP_SECRET: "", TELEGRAM_BOT_TOKEN: "" }
           : await this.buildAgentEnv(request),
@@ -1158,13 +1213,17 @@ export class RunnerHost {
     delegated = false,
   ): AsyncGenerator<AgentEvent> {
     const handleRef: Parameters<typeof runAcpSession>[2] = {};
+    const instance = ctx.acpInstance;
+    const guard = instance && (() => this.acpInstances.available(instance.agentId, instance.revision));
+    const sessionKey = (id: string) => instance ? JSON.stringify([instance.agentId, id]) : id;
     const activeRun: ActiveRun = {
       runId,
-      sessionId: ctx.resumeSessionId,
+      sessionId: ctx.resumeSessionId && sessionKey(ctx.resumeSessionId),
       aborted: false,
       // handleRef 在 runAcpSession 生成器体起始处赋值（首次 next() 即可用）
       cancel: () => handleRef.current?.cancel(),
-      steer: async (prompt: string) => {
+      // The existing steer request carries no verified actor or registration revision.
+      steer: instance || ctx.slackPersonal ? undefined : async (prompt: string) => {
         const steer = handleRef.current?.steer;
         if (!steer) throw new Error("当前 ACP Agent 未声明 steering 支持或仍在初始化");
         return steer(prompt);
@@ -1189,10 +1248,13 @@ export class RunnerHost {
       if (idx >= 0) queue.splice(idx, 1);
       if (queue.length === 0) this.pendingPermissions.delete(runId);
     };
+    const permissionPolicy = delegated || ctx.slackPersonal || (instance && this.acpPermissionPolicy === "auto_allow")
+      ? "prompt_deny" : this.acpPermissionPolicy;
     const requestDecision =
-      !delegated && this.acpPermissionPolicy === "prompt_feishu"
+      permissionPolicy === "prompt_feishu"
         ? (info: { title: string }) =>
             new Promise<boolean>((resolve) => {
+              if (runFinished || activeRun.aborted || (guard && !guard())) return resolve(false);
               const requestId = crypto.randomUUID();
               const timer = setTimeout(() => {
                 removePending(requestId); // 只摘自己，不动同 run 的其它挂起请求
@@ -1208,6 +1270,7 @@ export class RunnerHost {
               queue.push({
                 requestId,
                 title: info.title,
+                approveGuard: guard && (() => !activeRun.aborted && !runFinished && guard()),
                 resolve: (approve: boolean) => {
                   clearTimeout(timer);
                   removePending(requestId);
@@ -1225,26 +1288,40 @@ export class RunnerHost {
 
     let exitCode = 0;
     try {
+      const registered = instance && await this.acpInstances.prepare(instance.agentId, instance, ctx.cwd, ctx.resumeSessionId);
+      if (registered) {
+        ctx.backendConfig = registered.profile;
+        ctx.extraEnv = registered.env;
+      }
       for await (const event of runAcpSession(
         ctx,
         {
-          permissionPolicy: delegated ? "prompt_deny" : this.acpPermissionPolicy,
+          permissionPolicy,
+          stillAuthorized: guard,
           isAborted: () => activeRun.aborted,
           ...this.acpRunOptions,
-          sessionPool: delegated ? undefined : this.sessionPool,
+          sessionPool: delegated || (ctx.slackPersonal && !instance) ? undefined : this.sessionPool,
           requestDecision,
           pollOutOfBandEvents: () => oobEvents.splice(0),
         },
         handleRef,
       )) {
-        if (event.type === "session") activeRun.sessionId = event.sessionId;
+        if (event.type === "session") {
+          if (guard && !guard()) throw Error("acp_registration_unavailable");
+          registered?.bind(event.sessionId, ctx.resumeSessionId === undefined);
+          activeRun.sessionId = sessionKey(event.sessionId);
+        }
         if (event.type === "error" && event.fatal) exitCode = 1;
-        yield event;
+        yield event.type === "error" && (instance || ctx.slackPersonal)
+          ? { ...event, message: "Agent 请求失败，请在本机核对授权和实际支持的功能。" } : event;
       }
     } catch (err) {
       yield {
         type: "error",
-        message: err instanceof Error ? err.message : String(err),
+        message: instance || ctx.slackPersonal
+          ? ctx.resumeSessionId ? "无法恢复原会话，请核对实例、登录及续聊支持，未自动新建会话。"
+            : "无法运行该 Agent，请核对实例修订、工作目录和登录状态。"
+          : err instanceof Error ? err.message : String(err),
         fatal: true,
       };
       exitCode = 1;
@@ -1339,6 +1416,7 @@ export class RunnerHost {
   resolvePermission(runId: string, approve: boolean, expectedRequestId?: string): boolean {
     const pending = this.pendingPermissions.get(runId)?.[0];
     if (!pending || expectedRequestId !== undefined && pending.requestId !== expectedRequestId) return false;
+    if (pending.approveGuard && (!expectedRequestId || (approve && !pending.approveGuard()))) return false;
     pending.resolve(approve);
     return true;
   }
@@ -1363,6 +1441,17 @@ export function createRunnerApp(host: RunnerHost, token: string) {
   }));
 
   app.get("/doctor", async (c) => c.json(await host.doctor()));
+
+  app.get("/acp-instances", (c) => c.json(host.acpInstances.list()));
+  app.post("/acp-instances/:id/probe", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (typeof body?.revision !== "string") return c.json({ error: "acp_revision_required" }, 400);
+    try {
+      return c.json(await host.acpInstances.probe(c.req.param("id"), body.revision));
+    } catch {
+      return c.json({ error: "acp_probe_unavailable" }, 409);
+    }
+  });
 
   app.get("/agents/setup", async (c) => {
     return c.json({ agents: await host.listAgentSetup() });
@@ -1602,8 +1691,14 @@ export function createRunnerApp(host: RunnerHost, token: string) {
     return c.json(result, result.ok ? 200 : 409);
   });
 
-  app.post("/runs", async (c) => {
+  app.on("POST", ["/runs", "/runs/scoped-v1"], async (c) => {
     const body = (await c.req.json()) as RunRequest;
+    if (body.slackAgentRevision !== undefined && body.slackPersonal !== true ||
+        body.slackPersonal !== undefined && typeof body.slackPersonal !== "boolean" ||
+        body.acpInstance !== undefined && (!body.acpInstance || typeof body.acpInstance !== "object") ||
+        Boolean(body.acpInstance || body.slackPersonal) !== (c.req.path === "/runs/scoped-v1")) {
+      return c.json({ error: "runner_scope_mismatch" }, 400);
+    }
     const encoder = new TextEncoder();
     const stream = new ReadableStream({
       async start(controller) {

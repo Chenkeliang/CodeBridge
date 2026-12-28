@@ -1,3 +1,5 @@
+import { instanceAvailable, type AcpInstances } from "./acp-instances.js";
+import type { SlackService } from "./slack.js";
 import { AgentRegistry, cloneSetupManifest, projectAgentStatus, projectSetupState } from "@codebridge/agent-registry";
 import type { ChannelSlot, ConfigStore, SessionCompactionResult, SessionObservationKind } from "@codebridge/core";
 import { isNativeSessionCommand, readAdvertisedAgentCommands, type NativeCommandUnavailableReason, type NativeSessionCommand } from "@codebridge/core/native-session-command";
@@ -25,6 +27,8 @@ export interface SessionApiOptions {
   catalog: SessionCatalogStore;
   agents: AgentProfile[] | (() => AgentProfile[]);
   agentRegistry?: AgentRegistry;
+  instances?: AcpInstances;
+  slack?: () => Pick<SlackService, "isCurrentRequest" | "canComplete"> | undefined;
   configStore?: ConfigStore;
   workItems: SqliteEventStore;
   executor?: RunExecutor;
@@ -44,8 +48,13 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
   const isBusy=(id:string)=>!!options.workItems.getSessionRuntime(id)?.activeRunId ||
     options.workItems.listQueuedTurns(id,{limit:1}).total>0;
   const channelOriginToken = randomUUID();
-  const currentAgents = () => options.agentRegistry?.list()
-    ?? (typeof options.agents === "function" ? options.agents() : options.agents);
+  const currentAgents = () => [
+    ...(options.agentRegistry?.list() ?? (typeof options.agents === "function" ? options.agents() : options.agents)),
+    ...options.instances?.list() ?? [],
+  ];
+  const present = (agent: AgentProfile) => ({
+    ...toApiAgent(agent), instance: options.instances?.get(agent.agentId),
+  });
   const currentProfiles = () => new Map(currentAgents().map((agent) => [agent.agentId, agent]));
   const configOptionRequests = new Map<string, Promise<Awaited<ReturnType<RunnerClient["listConfigOptions"]>>>>();
   const historyImporter = options.runner
@@ -61,7 +70,7 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     const agents = currentAgents();
     const defaultAgentId = options.configStore?.get().defaultAgent ?? null;
     return {
-      agents: agents.map(toApiAgent),
+      agents: agents.map(present),
       default_agent_id: defaultAgentId,
       effective_default_agent_id: resolveEffectiveDefaultAgentId(agents, defaultAgentId),
     };
@@ -97,6 +106,7 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
       executor: options.executor,
       capabilities: options.capabilities,
       channelOriginToken,
+      instances: options.instances,
     });
   }
 
@@ -105,12 +115,13 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
   app.get("/v1/agents/:agent_id", (c) => {
     const agent = currentProfiles().get(c.req.param("agent_id"));
     if (!agent) return c.json({ error: "agent_not_found" }, 404);
-    return c.json(toApiAgent(agent));
+    return c.json(present(agent));
   });
 
   app.post("/v1/agents/detect", async (c) => {
     if (!options.runner) return c.json({ error: "runner_unavailable" }, 503);
     try {
+      if (options.instances) await options.instances.refresh().catch(() => undefined); // Old Runner: built-ins still work.
       const setup = await options.runner.detectAllAgents();
       for (const agent of setup.agents) {
         const profile = currentProfiles().get(agent.agentId);
@@ -128,6 +139,13 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     if (!agent) return c.json({ error: "agent_not_found" }, 404);
     if (!options.runner) return c.json({ error: "runner_unavailable" }, 503);
     try {
+      if (options.instances?.get(agentId)) {
+        if (!isLocalManagementRequest(c.req.raw) || c.req.header("x-codebridge-run-id")) return c.json({ error: "local_management_only" }, 403);
+        await options.instances.probe(agentId);
+        const next = currentProfiles().get(agentId);
+        if (!next) return c.json({error:"acp_instance_changed"}, 409);
+        return c.json(present(next));
+      }
       const setup = await options.runner.detectAgent(agentId);
       const nextAgent = applySetupToAgent(agent, setup);
       return c.json(toApiAgent(nextAgent));
@@ -171,6 +189,8 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     const agent = currentProfiles().get(agentId);
     if (!agent) return c.json({ error: "agent_not_found" }, 404);
     const setup = agent.setup;
+    if (options.instances?.get(agentId) && !localWorkbench(c.req.raw)) return c.json({error:"local_management_only"},403);
+    if (options.instances?.get(agentId) && !setup?.canSelectDefault) return c.json({ error:"agent_unavailable" },409);
     if (!setup || setup.installation !== "installed") {
       return c.json({ error: "agent_not_installed", message: `${agent.displayName ?? agent.agentId} is not installed.` }, 409);
     }
@@ -354,6 +374,9 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
       const cached = options.workItems.getIdempotencyResponse(creationScope, idempotencyKey);
       if (cached !== undefined) return c.json(cached, 201);
     }
+    const custom = options.instances?.get(agent.agentId);
+    if (custom && !localWorkbench(c.req.raw)) return c.json({error:"local_management_only"},403);
+    if (custom && !instanceAvailable(custom, cwd)) return c.json({error:"acp_workspace_mismatch", message:"请选择此 Agent 登记时批准的项目目录"},409);
     const session = options.catalog.createSession({
       agentId: agent.agentId,
       model: asNullableString(sessionBody.model),
@@ -376,8 +399,12 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     }
     const channel = c.req.param("channel");
     const conversationId = c.req.param("conversation_id");
-    const requestedAgent = typeof body.agent_id === "string" ? currentProfiles().get(body.agent_id) : undefined;
-    const agent = requestedAgent ?? currentAgents().find((candidate) => candidate.status === "healthy");
+    if (!["feishu","telegram","slack"].includes(channel)) return c.json({error:"unknown_channel"},404);
+    const native = isNativeChannelRequest(c.req.raw);
+    if (channel === "slack" && (!native || !options.slack?.() || !options.coordinator))
+      return c.json({error:"untrusted_channel"},403);
+    const agent = body.agent_id === undefined ? currentAgents().find(candidate => candidate.status === "healthy")
+      : typeof body.agent_id === "string" ? currentProfiles().get(body.agent_id) : undefined;
     if (!agent) return c.json({ error: "agent_unavailable" }, 409);
     let cwd = asNullableString(body.cwd);
     if (cwd && options.runner) {
@@ -405,10 +432,14 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     ) {
       return c.json({ error: "invalid_delivery" }, 400);
     }
+    if (hasReplyToMessageId && !native) {
+      if (body.reply_context !== undefined) return c.json({error:"invalid_reply_context"},400);
+      return c.json({error:"native_delivery_required"},403);
+    }
     const rawActorRef = body.actor_ref && typeof body.actor_ref === "object"
       ? body.actor_ref as Record<string, unknown>
       : null;
-    const actorRef = isNativeChannelRequest(c.req.raw) && (channel === "feishu" || channel === "telegram")
+    const actorRef = native && (channel === "feishu" || channel === "telegram" || channel === "slack")
       ? {
           channel,
           id: rawActorRef?.channel === channel && typeof rawActorRef.id === "string" && rawActorRef.id.trim()
@@ -416,6 +447,13 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
             : "unknown",
         }
       : undefined;
+    const custom = options.instances?.get(agent.agentId);
+    if (custom && (!instanceAvailable(custom, cwd) || !actorRef || actorRef.id === "unknown" || body.reply_context))
+      return c.json({error:"acp_scope_invalid"},403);
+    if (channel === "slack" && (!actorRef || !hasReplyToMessageId || !cwd || !body.agent_id ||
+        body.attachments || body.reply_context || agent.status !== "healthy" || !options.slack?.()?.isCurrentRequest({
+          actorId:actorRef.id, conversationId, replyToMessageId:String(body.reply_to_message_id), agentId:agent.agentId,cwd
+        }))) return c.json({error:"slack_binding_invalid"},403);
     const temporary = (body.reply_context as { temporary?: { grantId?: unknown } } | undefined)?.temporary;
     if (temporary !== undefined && (actorRef?.channel !== "feishu" || !temporary ||
         typeof temporary.grantId !== "string" || !/^[a-f0-9]{24}$/.test(temporary.grantId)))
@@ -646,6 +684,7 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     if (!options.runner) return c.json({ error: "runner_unavailable" }, 503);
     const cwd = session.cwd ?? options.defaultCwd;
     if (!cwd) return c.json({ options: [], error: "workspace_required" });
+    if (options.instances?.get(session.agentId)) return c.json({options: []});
     const cacheKey = `${session.agentId}\0${cwd}\0${session.model ?? ""}`;
     let request = configOptionRequests.get(cacheKey);
     if (!request) {
@@ -1160,7 +1199,22 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     return c.body(null, 204);
   });
 
+  app.use("/v1/deliveries/:turn_id/*", async (c,next) => {
+    if (!isNativeChannelRequest(c.req.raw)) return c.json({error:"untrusted_channel"},403);
+    const id = c.req.param("turn_id");
+    if (options.workItems.getTurn(id)?.message.actorRef?.channel === "slack") {
+      if (c.req.path.endsWith("/complete")) {
+        const body = await readJson(c);
+        if (typeof body?.owner !== "string" || !options.slack?.()?.canComplete(id,body.owner))
+          return c.json({error:"slack_delivery_pending"},409);
+      }
+    }
+    await next();
+  });
+
   app.get("/v1/deliveries", (c) => {
+    if (c.req.query("channel")==="slack" && !isNativeChannelRequest(c.req.raw))
+      return c.json({error:"untrusted_channel"},403);
     const channel = c.req.query("channel");
     if (!channel) return c.json({ error: "channel_required" }, 400);
     return c.json({
@@ -1406,6 +1460,10 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     if (typeof body?.approve !== "boolean" || body.request_id !== undefined && (typeof body.request_id !== "string" || !body.request_id)) {
       return c.json({ error: "approve (boolean) is required" }, 400);
     }
+    const run=options.workItems.getRun(c.req.param("run_id"));
+    const source=run?.turnId ? options.workItems.getTurn(run.turnId)?.message : undefined;
+    if(source?.actorRef?.channel==="slack" || (source?.acpRevision &&
+        (!localWorkbench(c.req.raw) || !body.request_id))) return c.json({resolved:false,error:"permission_scope_invalid"},403);
     const resolved = await options.runner.resolvePermission(
       c.req.param("run_id"),
       body.approve,
@@ -1422,6 +1480,11 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     const body = await readJson(c);
     if (typeof body?.prompt !== "string" || !body.prompt.trim()) {
       return c.json({ ok: false, error: "prompt is required" }, 400);
+    }
+    const run=options.workItems.getRun(c.req.param("run_id"));
+    const message=run?.turnId ? options.workItems.getTurn(run.turnId)?.message : undefined;
+    if (message?.actorRef?.channel==="slack" || message?.acpRevision) {
+      return c.json({ok:false,error:"steer_unsupported",message:"这个会话不支持运行中补充，请等本轮结束后再发。"},409);
     }
     // Register before forwarding. Timeout or rejected ACK never resurrects the previous source.
     try {
@@ -1469,7 +1532,7 @@ async function syncProviderSessions(
   const errors: string[] = [];
   for (const id of ids) {
     const profile = profiles.get(id);
-    if (!profile || profile.status !== "healthy") continue;
+    if (!profile || profile.status !== "healthy" || options.instances?.get(id)) continue;
     try {
       const result = await options.runner.listSessions(id, cwd, { all: true, limit: 100 });
       for (const provider of result.sessions) {
@@ -1506,6 +1569,7 @@ function resolveEffectiveDefaultAgentId(
   if (defaultAgentId) {
     const saved = agents.find((agent) => agent.agentId === defaultAgentId && agent.setup?.canSelectDefault);
     if (saved) return saved.agentId;
+    if (defaultAgentId.startsWith("acp-")) return null;
   }
   return agents.find((agent) => agent.setup?.canSelectDefault)?.agentId ?? null;
 }

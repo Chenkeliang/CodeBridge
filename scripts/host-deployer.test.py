@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import sqlite3
 import tarfile
 import tempfile
@@ -73,6 +74,196 @@ class Fake(m.Adapter):
 
 
 class Tests(unittest.TestCase):
+    def runtime_release(self, *features):
+        (self.source / "package.json").write_text(json.dumps({"codebridgeRuntimeFeatures": features}))
+        self.job["app"] = str(self.source)
+        return self.source
+
+    def add_source_tables(self):
+        with contextlib.closing(sqlite3.connect(self.data / "orchestration.sqlite")) as db:
+            db.executescript("""
+                ALTER TABLE runs ADD COLUMN agent_id TEXT;
+                ALTER TABLE channel_turn_delivery ADD COLUMN channel TEXT;
+                CREATE TABLE session_turns(status TEXT, dispatched_run_id TEXT, message_json TEXT);
+                CREATE TABLE session_runtime(session_id TEXT, queue_state TEXT);
+                INSERT INTO session_runtime VALUES('example','paused');
+            """)
+
+    def slack_journal(self, state):
+        with contextlib.closing(sqlite3.connect(self.data / "slack.sqlite")) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS inbox (state TEXT)")
+            db.execute("DELETE FROM inbox")
+            db.execute("INSERT INTO inbox VALUES (?)", (state,))
+            db.commit()
+
+    def test_cancelled_slack_reservation_is_not_a_send_receipt(self):
+        self.add_source_tables()
+        self.slack_journal("cancelled")
+        with contextlib.closing(sqlite3.connect(self.data / "orchestration.sqlite")) as db:
+            db.executescript("""
+                ALTER TABLE session_turns ADD COLUMN turn_id TEXT;
+                ALTER TABLE session_turns ADD COLUMN session_id TEXT;
+                ALTER TABLE channel_turn_delivery ADD COLUMN session_id TEXT;
+                ALTER TABLE channel_turn_delivery ADD COLUMN turn_id TEXT;
+                ALTER TABLE channel_turn_delivery ADD COLUMN surface_message_id TEXT;
+                INSERT INTO session_turns VALUES('cancelled',NULL,'{}','a','s');
+                INSERT INTO channel_turn_delivery VALUES('pending','2000-01-01',NULL,'slack','s','a',NULL);
+            """)
+            self.assertEqual(self.d.required_runtime_features(), set())
+            db.execute("UPDATE channel_turn_delivery SET session_id='different'")
+            db.commit()
+            self.assertEqual(self.d.required_runtime_features(), {m.SLACK_DM})
+
+    def test_paused_custom_turn_and_waiting_slack_run_need_both_readers(self):
+        self.add_source_tables()
+        with contextlib.closing(sqlite3.connect(self.data / "orchestration.sqlite")) as db:
+            db.execute("INSERT INTO runs VALUES('waiting','r1','codex')")
+            db.execute("INSERT INTO session_turns VALUES('queued',NULL,?)",
+                       (json.dumps({"actorRef":{"channel":"web"},"acpRevision":"pinned"}),))
+            db.execute("INSERT INTO session_turns VALUES('dispatched','r1',?)",
+                       (json.dumps({"actorRef":{"channel":"slack"}}),))
+            db.commit()
+        self.runtime_release(m.SLACK_DM)
+        with self.assertRaisesRegex(m.DeployError, m.ACP_INSTANCE):
+            self.d.drain(self.job)
+        self.runtime_release(m.ACP_INSTANCE)
+        with self.assertRaisesRegex(m.DeployError, m.SLACK_DM):
+            self.d.drain(self.job)
+        self.runtime_release(m.SLACK_DM, m.ACP_INSTANCE)
+        self.d.drain(self.job)
+
+    def test_unattached_pending_runs_protect_new_agent_even_without_a_turn(self):
+        self.add_source_tables()
+        with contextlib.closing(sqlite3.connect(self.data / "orchestration.sqlite")) as db:
+            db.execute("INSERT INTO runs VALUES('pending','r2','acp-local')")
+            db.commit()
+        with self.assertRaisesRegex(m.DeployError, m.ACP_INSTANCE):
+            self.d.require_runtime_readers(self.runtime_release())
+
+    def test_terminal_history_preserved_and_unknown_pending_sources_stop_switch(self):
+        self.add_source_tables()
+        with contextlib.closing(sqlite3.connect(self.data / "orchestration.sqlite")) as db:
+            db.execute("INSERT INTO runs VALUES('succeeded','r3','acp-old')")
+            db.execute("INSERT INTO session_turns VALUES('dispatched','r3',?)",
+                       (json.dumps({"actorRef":{"channel":"slack"},"acpRevision":"old"}),))
+            db.execute("INSERT INTO channel_turn_delivery VALUES('completed','2000-01-01','r3','slack')")
+            db.commit()
+            self.d.require_runtime_readers(self.runtime_release())
+            db.execute("INSERT INTO session_turns VALUES('queued',NULL,?)",
+                       (json.dumps({"actorRef":{"channel":"future"},"text":"private-payload"}),))
+            db.commit()
+            with self.assertRaisesRegex(m.DeployError, "cannot verify") as failure:
+                self.d.require_runtime_readers(self.runtime_release(m.SLACK_DM, m.ACP_INSTANCE))
+            self.assertNotIn("private-payload", str(failure.exception))
+
+    def test_preflight_active_tasks_and_outstanding_attempts_require_acp_reader(self):
+        with contextlib.closing(sqlite3.connect(self.data / "agent-tasks.sqlite")) as db:
+            db.executescript("CREATE TABLE agent_tasks(data TEXT); CREATE TABLE agent_task_attempts(state TEXT,data TEXT)")
+            db.execute("INSERT INTO agent_tasks VALUES(?)", (json.dumps({"agentId":"acp-test","enabled":True}),))
+            db.commit()
+            with self.assertRaisesRegex(m.DeployError, m.ACP_INSTANCE):
+                self.d.require_runtime_readers(self.runtime_release())
+            db.execute("DELETE FROM agent_tasks")
+            db.execute("INSERT INTO agent_task_attempts VALUES('succeeded',?)", (json.dumps({
+                "definition":{"agentId":"acp-test","acpRevision":"abc"}, "deliveryState":"unknown"}),))
+            db.commit()
+        with self.assertRaisesRegex(m.DeployError, m.ACP_INSTANCE):
+            self.d.require_runtime_readers(self.runtime_release())
+        self.d.require_runtime_readers(self.runtime_release(m.ACP_INSTANCE))
+
+    def test_reads_only_yaml_routing_fields_and_preserves_existing_named_profiles(self):
+        repo = Path(__file__).resolve().parents[1]
+        self.plist.write_bytes(plistlib.dumps({"WorkingDirectory":str(repo)}))
+        self.config["nodePath"] = shutil.which("node")
+        cfg = self.data / "config.yaml"
+        cfg.write_text('defaultAgent: "acp-shared"\nslack: { enabled: true, agentId: codex, botTokenRef: "secret-marker" }\n')
+        before = cfg.read_bytes()
+        self.assertEqual(self.d.required_runtime_features(), {m.ACP_INSTANCE, m.SLACK_DM})
+        self.assertNotIn("secret-marker", json.dumps(self.d.runtime_config()))
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(cfg.read_bytes(), before)
+        cfg.write_text("backends:\n  acp-legacy: {type: generic-spawn}\ndefaultAgent: acp-legacy\nslack:\n  enabled: false\n")
+        self.assertEqual(self.d.required_runtime_features(), set())
+        cfg.write_text("slack: [malformed secret-marker")
+        with self.assertRaisesRegex(m.DeployError, "cannot verify") as failure:
+            self.d.require_runtime_readers(self.source)
+        self.assertNotIn("secret-marker", str(failure.exception))
+
+    def test_paused_and_watch_definitions_keep_their_approved_instance_reader(self):
+        with contextlib.closing(sqlite3.connect(self.data / "agent-tasks.sqlite")) as db:
+            db.execute("CREATE TABLE agent_tasks(data TEXT)")
+            for task in [
+                {"agentId":"acp-watch", "enabled":False, "watchEnabled":True, "watch":{"source":"git_head"}},
+                {"agentId":"acp-paused", "enabled":False},
+                {"agentId":"other", "enabled":False, "acpRevision":"exact"},
+                {"agentId":"acp-archived", "enabled":False, "lifecycle":"archived"},
+            ]:
+                with self.subTest(task=task):
+                    db.execute("DELETE FROM agent_tasks")
+                    db.execute("INSERT INTO agent_tasks VALUES(?)", (json.dumps(task),))
+                    db.commit()
+                    with self.assertRaisesRegex(m.DeployError, m.ACP_INSTANCE):
+                        self.d.require_runtime_readers(self.runtime_release())
+                    self.d.require_runtime_readers(self.runtime_release(m.ACP_INSTANCE))
+            db.execute("DELETE FROM agent_tasks")
+            db.execute("INSERT INTO agent_tasks VALUES(?)", (json.dumps({
+                "agentId":"codex", "enabled":False, "watchEnabled":True, "watch":{"source":"git_head"}}),))
+            db.commit()
+            self.d.require_runtime_readers(self.runtime_release())
+
+    def test_slack_outbox_handoff_requires_compatible_reader_but_live_post_must_drain(self):
+        self.add_source_tables()
+        self.config["drainTimeoutSec"] = 0
+        with contextlib.closing(sqlite3.connect(self.data / "orchestration.sqlite")) as db:
+            db.execute("INSERT INTO channel_turn_delivery VALUES('delivering','2099-01-01',NULL,'slack')")
+            db.commit()
+        self.runtime_release()
+        with self.assertRaisesRegex(m.DeployError, m.SLACK_DM):
+            self.d.drain(self.job)
+        self.runtime_release(m.SLACK_DM)
+        for state in ("received","submitted","unknown"):
+            self.slack_journal(state)
+            self.d.drain(self.job)
+        self.slack_journal("sending")
+        with self.assertRaisesRegex(m.DeployError, "drain timed out"):
+            self.d.drain(self.job)
+
+    def test_rollback_checks_before_maintenance_and_again_at_switch_and_recovery(self):
+        self.runtime_release()
+        previous = self.root / "previous.plist"
+        previous.write_bytes(self.plist.read_bytes())
+        self.job.update(state="published", previousPlist=str(previous))
+        self.d.state["current"] = self.job["id"]
+        before = self.plist.read_bytes()
+        self.slack_journal("unknown")
+        with self.assertRaisesRegex(m.DeployError, m.SLACK_DM):
+            self.d.command({"action":"rollback","actorId":"owner","chatId":"chat","messageId":"rollback_unsafe"})
+        self.assertEqual(self.job["state"], "published")
+        self.assertFalse((self.d.root / "maintenance.json").exists())
+        self.slack_journal("complete")
+        self.d.require_rollback_readers(self.job)
+        self.slack_journal("received")
+        self.job.update(state="switching")
+        self.d.recover()
+        self.assertEqual(self.job["state"], "recovery_failed")
+        self.assertTrue((self.d.root / "maintenance.json").exists())
+        self.assertEqual(before, self.plist.read_bytes())
+        self.assertFalse(any("bootout" in command for command in self.fake.calls))
+
+    def test_automatic_rollback_checks_the_runner_separately(self):
+        self.runtime_release(m.SLACK_DM)
+        previous = self.root / "previous.plist"
+        previous.write_bytes(self.plist.read_bytes())
+        runner = self.root / "previous-runner.plist"
+        runner.write_bytes(plistlib.dumps({"WorkingDirectory":str(self.root / "old-runner")}))
+        self.job.update(state="verifying",previousPlist=str(previous),previousRunnerPlist=str(runner))
+        self.slack_journal("unknown")
+        self.d.rollback(self.job)
+        self.assertEqual(self.job["state"], "recovery_failed")
+        self.assertIn("Runner cannot restore", self.job["error"])
+        self.assertTrue((self.d.root / "maintenance.json").exists())
+        self.assertFalse(any("bootout" in command for command in self.fake.calls))
+
     def test_followup_payload_requires_a_declared_reader_without_changing_data(self):
         database = self.data / "agent-tasks.sqlite"
         with contextlib.closing(sqlite3.connect(database)) as db:

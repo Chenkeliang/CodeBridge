@@ -104,13 +104,18 @@ export function DotPlot({ dates, days, now }: { dates: string[]; days: number; n
   );
 }
 
-export function ChannelShare({ counts }: { counts: WorkbenchActivity }) {
+export function ChannelShare({ counts, showSlack }: { counts: WorkbenchActivity; showSlack?: boolean }) {
   const entries = [
     { name: "飞书", count: counts.feishu, color: "var(--dial-blue)" },
     { name: "Web", count: counts.web, color: "var(--dial-green)" },
     { name: "Telegram", count: counts.telegram, color: "var(--dial-pink)" },
   ];
-  const total = counts.web + counts.feishu + counts.telegram;
+  if (showSlack || counts.slack !== undefined) entries.push({
+    name: "Slack", count: counts.slack ?? 0, color: "color-mix(in srgb, var(--dial-blue), var(--dial-pink))",
+  });
+  const total = entries.reduce((sum, item) => sum + item.count, 0);
+  const narrow = entries.length > 3;
+  const stroke = narrow ? 24 : 31;
   return (
     <>
       <Count value={total} />
@@ -126,12 +131,12 @@ export function ChannelShare({ counts }: { counts: WorkbenchActivity }) {
       </span>
       <svg className="cb-rings" viewBox="0 0 200 175" aria-hidden="true">
         {entries.map(({ color, count, name }, i) => {
-          const r = 144 - 40 * i, fraction = total ? count / total : 0;
+          const r = 144 - (narrow ? 30 : 40) * i, fraction = total ? count / total : 0;
           // Only the top-left quadrant is visible in the instrument.
           const a = Math.PI + fraction * 1.57;
           return (
             <g key={name}>
-              <circle cx="170" cy="170" r={r} fill="none" stroke="var(--dial-track)" strokeWidth="31" />
+              <circle cx="170" cy="170" r={r} fill="none" stroke="var(--dial-track)" strokeWidth={stroke} />
               {count > 0 && (
                 <>
                   <circle
@@ -140,7 +145,7 @@ export function ChannelShare({ counts }: { counts: WorkbenchActivity }) {
                     r={r}
                     fill="none"
                     stroke={color}
-                    strokeWidth="31"
+                    strokeWidth={stroke}
                     strokeLinecap="round"
                     pathLength={100}
                     strokeDasharray={`${fraction * 25} 100`}
@@ -151,7 +156,7 @@ export function ChannelShare({ counts }: { counts: WorkbenchActivity }) {
                     y={170 + r * Math.sin(a)}
                     dy=".33em"
                     textAnchor="middle"
-                    fontSize={fraction === 1 ? 14 : 18}
+                    fontSize={fraction === 1 ? (narrow ? 11 : 14) : (narrow ? 15 : 18)}
                     fontWeight="650"
                   >
                     {Math.round(fraction * 100)}

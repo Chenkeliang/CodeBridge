@@ -231,6 +231,7 @@ export const api = {
   agentTaskAction: (id: string, action: "pause" | "resume" | "run" | "retry" | "resend" | "acknowledge", revision: string, body: unknown, key: string, attemptId?: string) =>
     request<{ revision: string; task?: AgentTaskDefinition; attempt?: AgentTaskAttempt }>(`/v1/management/agent-tasks/${encodeURIComponent(id)}${attemptId ? `/runs/${encodeURIComponent(attemptId)}` : ""}/${action}`, { method: "POST", headers: { "if-match": revision, "idempotency-key": key }, body: JSON.stringify(body) }),
   agentTaskAttempt: (id: string, attemptId: string) => request<AgentTaskAttemptDetail & { revision: string }>(`/v1/management/agent-tasks/${encodeURIComponent(id)}/runs/${encodeURIComponent(attemptId)}`),
+  followups: (offset=0) => request<import("@codebridge/core").FollowupView>(`/v1/management/followups?offset=${offset}`),
   pendingTasks: (kind?: TaskAttentionItem["kind"], offset = 0) => request<{ items: TaskAttentionItem[]; total: number; nextOffset: number | null; issues: string[]; checkedAt: string }>(`/v1/management/pending?offset=${offset}${kind ? `&kind=${encodeURIComponent(kind)}` : ""}`),
   resolveAgentPermission: (runId: string, requestId: string, approve: boolean) => request<{ resolved: boolean }>(`/v1/runs/${encodeURIComponent(runId)}/permission`, { method: "POST", body: JSON.stringify({ approve, request_id: requestId }) }),
   alertIncidents: (chatId: string, status = "", offset = 0) => request<{ items: AlertIncidentView[]; total: number; nextOffset: number | null }>(`/v1/management/alerts/${encodeURIComponent(chatId)}/incidents?offset=${offset}${status ? `&status=${encodeURIComponent(status)}` : ""}`),
@@ -242,7 +243,9 @@ export const api = {
   },
   management: () => request<ManagementSnapshot>("/v1/management"),
   changeManagement: (url: string, method: string, revision: string, body: unknown) => request<ManagementSnapshot>(`/v1/management${url}`, { method, headers: { "If-Match": revision }, body: JSON.stringify(body) }),
-  channelConnections: () => request<{ channels: Array<Pick<ManagedChannel, "channel" | "configured" | "connected" | "connection">> }>("/v1/management/connections"),
+  channelConnections: () => request<{ channels: Array<Pick<ManagedChannel, "channel" | "configured" | "connected" | "connection"> |
+    { channel: "slack"; configured:boolean; connected:boolean; enabled:boolean; installationVerified:boolean;
+      paired?: {name:string;user:string;dm:string}; connection?: never }> }>("/v1/management/connections"),
   testChannelConnection: (channel: ManagedChannel["channel"], revision: string, body: unknown) => request<ChannelVerification>(`/v1/management/connections/${channel}/test`, { method: "POST", headers: { "If-Match": revision }, body: JSON.stringify(body) }),
   managementChats: () => request<{ chats: ManagedChat[] }>("/v1/management/feishu/chats"),
   managementAlertSources: (chat: string, pageToken?: string) => request<ManagedAlertSourcePage>(`/v1/management/feishu/sources/${encodeURIComponent(chat)}${pageToken ? "?" + new URLSearchParams({ pageToken }) : ""}`),

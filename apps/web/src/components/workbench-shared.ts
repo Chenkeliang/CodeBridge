@@ -13,7 +13,7 @@ export const areaLabels: Record<PanelArea, string> = {
 export type WorkbenchTarget = {
   collaboration?: "groups" | "catalog" | "temporary" | "audit";
   config?: "session" | "runner" | "alerts" | "channels" | "models" | "contextRetrieval" | "automation" | "host";
-  channel?: "feishu" | "telegram";
+  channel?: "feishu" | "telegram" | "slack";
   section?: "connect" | "members" | "replies" | "grants";
   taskTab?: "agent" | "local" | "publisher" | "alert";
   archived?: boolean;

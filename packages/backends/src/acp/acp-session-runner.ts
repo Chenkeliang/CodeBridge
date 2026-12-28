@@ -54,6 +54,8 @@ export interface AcpRunHandle {
 
 export interface AcpRunOptions {
   permissionPolicy: AcpPermissionPolicy;
+  /** A user can revoke registration while the process is starting or waiting for a turn. */
+  stillAuthorized?: () => boolean;
   isAborted: () => boolean;
   /** 子进程 stderr 快照，用于超时/失败时给出真实原因 */
   readStderr?: () => string;
@@ -444,9 +446,9 @@ export function buildSessionMatchKeys(ctx: RunContext): {
     .map((server) => JSON.stringify(server))
     .sort();
   return {
-    spawnKey: `${profile.command} ${profile.args.join(" ")}`,
-    envKey: `${ctx.extraEnv?.FCB_CHAT_ID ?? ""}|${ctx.extraEnv?.FCB_TOPIC_ID ?? ""}|${ctx.extraEnv?.FCB_RUN_ID ?? ""}`,
-    additionalDirectoriesKey: (ctx.additionalDirectories ?? []).join("\0"),
+    spawnKey: JSON.stringify([profile.command, profile.args, ctx.acpInstance, !!ctx.slackPersonal]),
+    envKey: createHash("sha256").update(JSON.stringify(Object.entries(ctx.extraEnv ?? {}).sort())).digest("hex"),
+    additionalDirectoriesKey: JSON.stringify(ctx.additionalDirectories ?? []),
     mcpServersKey: `sha256:${createHash("sha256")
       .update(JSON.stringify(canonicalMcpServers))
       .digest("hex")}`,
@@ -498,7 +500,7 @@ async function openAcpSessionResources(
   } = buildSessionMatchKeys(ctx);
   const child = spawn(spawnProfile.command, spawnProfile.args, {
     cwd: ctx.cwd,
-    env: { ...process.env, ...ctx.extraEnv },
+    env: ctx.acpInstance || ctx.slackPersonal ? { ...ctx.extraEnv } : { ...process.env, ...ctx.extraEnv },
     stdio: ["pipe", "pipe", "pipe"],
     detached: true, // 自成进程组，killProcessTree 可 -pid 全组兜底（SIGKILL 不转发）
   });
@@ -557,7 +559,14 @@ async function openAcpSessionResources(
       "ACP initialize 超时",
     );
 
+    if (ctx.acpInstance && initializeResponse.protocolVersion !== PROTOCOL_VERSION) {
+      throw Error("acp_incompatible_protocol");
+    }
+    const caps = initializeResponse.agentCapabilities;
     const active = await openActiveSession(connection, ctx, ctx.backendConfig, {
+      negotiatedResume: ctx.acpInstance
+        ? caps?.sessionCapabilities?.resume != null ? "session/resume" : caps?.loadSession ? "session/load" : "none"
+        : undefined,
       isAborted: options.isAborted,
       supportsAdditionalDirectories:
         initializeResponse.agentCapabilities?.sessionCapabilities
@@ -567,6 +576,7 @@ async function openAcpSessionResources(
 
     const resources: AcpSessionResources = {
       sessionId: active.sessionId,
+      poolScope: ctx.acpInstance ? spawnKey : undefined,
       child,
       connection,
       active,
@@ -579,13 +589,17 @@ async function openAcpSessionResources(
       supportsClose:
         initializeResponse.agentCapabilities?.sessionCapabilities?.close != null,
       configOptions: [...(active.newSessionResponse.configOptions ?? [])],
-      readStderr: () => stderr,
+      readStderr: () => ctx.acpInstance || ctx.slackPersonal ? "" : stderr,
       carrier: { pending: null },
       runtime,
     };
     return { resources };
   } catch (err) {
-    const message = formatAcpError(err, stderr);
+    const message = ctx.acpInstance || ctx.slackPersonal
+      ? ctx.resumeSessionId
+        ? "此 Agent 无法恢复原会话，请核实能力和登录状态，或明确选择新建会话。"
+        : "无法启动此 Agent，请在本机核实协议、登录和项目授权。"
+      : formatAcpError(err, stderr);
     try {
       connection?.close();
     } catch {
@@ -618,6 +632,7 @@ export async function* runAcpSession(
     resources =
       pool.acquire(ctx.resumeSessionId, {
         cwd: ctx.cwd,
+        poolScope: ctx.acpInstance ? spawnKey : undefined,
         spawnKey,
         envKey,
         additionalDirectoriesKey,
@@ -710,6 +725,7 @@ export async function* runAcpSession(
         r.configOptions = [...configOptions];
       },
       beforePrompt: async () => {
+        if (options.stillAuthorized && !options.stillAuthorized()) throw Error("acp_registration_changed");
         // 预排干会先消费跨轮残留的 config_option_update，之后再应用本轮 model/effort/mode；
         // 这样池复用时使用的是最新能力快照，而非首次 session/new 的旧列表。
         const desired = resolveDesiredConfig(ctx, options.permissionPolicy);
@@ -723,6 +739,7 @@ export async function* runAcpSession(
           requiredConfigIds,
         );
         r.configOptions = [...result.configOptions];
+        if (options.stillAuthorized && !options.stillAuthorized()) throw Error("acp_registration_changed");
         const events: AgentEvent[] = result.warnings.map((message) => ({
           type: "error" as const,
           message,

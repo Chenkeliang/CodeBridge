@@ -1,7 +1,17 @@
 import { Globe } from "@/components/icons";
 
-export function ChannelIcon({ channel: id, size = 20 }: { channel: "feishu" | "telegram" | "web"; size?: number }) {
+export function ChannelIcon({ channel: id, size = 20 }: { channel: "feishu" | "telegram" | "web" | "slack"; size?: number }) {
   if (id === "web") return <Globe size={size} color="var(--agnet-muted)" />;
+  if (id === "slack") return (
+    <svg aria-hidden="true" viewBox="0 0 24 24" width={size} height={size} fill="currentColor">
+      {[0,90,180,270].map(angle => (
+        <g key={angle} transform={`rotate(${angle} 12 12)`}>
+          <rect x="1" y="6.5" width="10.5" height="5" rx="2.5" />
+          <path d="M9 1a2.5 2.5 0 0 1 2.5 2.5V6H9a2.5 2.5 0 0 1 0-5Z" />
+        </g>
+      ))}
+    </svg>
+  );
   if (id === "feishu")
     return (
       <svg aria-hidden="true" viewBox="0 0 40 40" width={size} height={size}>

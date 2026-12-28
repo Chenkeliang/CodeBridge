@@ -40,6 +40,7 @@ export interface AgentSetupState {
 }
 
 export interface AgentProfile {
+  instance?: import("@codebridge/core").AcpInstanceInfo;
   agent_id: string;
   display_name: string;
   adapter: "sdk" | "acp" | "cli";

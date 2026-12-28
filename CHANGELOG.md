@@ -2,6 +2,9 @@
 
 ## Unreleased — source after npm 0.1.0
 
+- Add locally approved ACP instances, optional Slack Socket Mode for a single paired user, and per-instance scheduling checks. Keep credential and permission decisions local.
+- Show related follow-ups and reviewed operations. Require native channel provenance for delivery and support explicit processing requests before private approval.
+
 - Link the Workbench mascot to editing, attachments, progress, approval and recovery. Restore the status indicator and honor reduced motion.
 - Keep project paths, user-edited titles, task links and pending counts across navigation. Reuse the same session on overlapping project creation retries. Show host-pinned Pi models and skip a Pi history turn only when its saved output matches. Update the Pi SDK to 1.12.0.
 - Verify ambiguous delivery receipts against the original reply target, retain verified operation receipts after manual follow-up and hand automatic checks back to the owner when settings change.

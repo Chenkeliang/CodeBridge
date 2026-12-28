@@ -41,6 +41,38 @@ class DeployError(Exception):
     pass
 
 
+ACP_INSTANCE = "acp-instance-v1"
+SLACK_DM = "slack-dm-v1"
+
+
+def runtime_readers(app):
+    """Missing, invalid or pre-feature release metadata confers no new capabilities."""
+    try:
+        metadata = json.loads((Path(app) / "package.json").read_text()) if app else {}
+        readers = metadata.get("codebridgeRuntimeFeatures", [])
+        if isinstance(readers, list) and all(isinstance(x, str) for x in readers):
+            return set(readers)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return set()
+
+
+def columns(db, table):
+    # Only called with fixed schema names. Older releases may not have these tables.
+    return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+
+
+@contextlib.contextmanager
+def read_state(file):
+    if file.is_symlink() or not file.is_file():
+        raise DeployError("runtime state is not a regular file")
+    with contextlib.closing(sqlite3.connect(file.as_uri()+"?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        yield db
+
+
 def atomic(path, value, binary=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -245,8 +277,7 @@ class Deployer:
                     job = job or self.state["jobs"].get(self.state["current"])
                     if not job or job["id"] != self.state["current"] or not job.get("previousPlist"):
                         raise DeployError("only the current release with a known previous version can roll back")
-                    previous = plistlib.loads(Path(job["previousPlist"]).read_bytes())
-                    self.require_task_features(previous.get("WorkingDirectory"))
+                    self.require_rollback_readers(job)
                 if not local:
                     job["messageId"] = identity["messageId"]
                     job["operationSource"] = "feishu"
@@ -393,6 +424,12 @@ class Deployer:
         db_path = self.data / "orchestration.sqlite"
         if not db_path.is_file():
             raise DeployError("orchestration database missing")
+        # A queued turn cannot drain in maintenance. Verify the next reader can recover
+        # it, including paused queues with no run_id. Recheck after draining at switch.
+        if job.get("manualRollback"):
+            self.require_rollback_readers(job)
+        else:
+            self.require_runtime_readers(job.get("app"))
         with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
             active_ids = [row[0] for row in db.execute("SELECT id FROM runs WHERE status = ?", ("running",))]
         self.a.sleep(max(3, self.c.get("ackGraceSec", 3)))
@@ -406,7 +443,18 @@ class Deployer:
             with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
                 running = db.execute("SELECT count(*) FROM runs WHERE status = ?", ("running",)).fetchone()[0]
                 placeholders = ",".join("?" for _ in active_ids) or "NULL"
-                pending = db.execute("SELECT count(*) FROM channel_turn_delivery WHERE status != ? AND (run_id IN (SELECT id FROM runs WHERE status NOT IN (?, ?)) OR status = ?) AND (created_at >= ? OR run_id IN (" + placeholders + "))", ("completed", "queued", "pending", "delivering", since, *active_ids)).fetchone()[0]
+                # Slack's durable outbox pauses in maintenance. A compatible reader
+                # resumes it. Never wait for an unknown POST to be sent again.
+                skip_slack = "AND channel IS NOT 'slack'" if "channel" in columns(db, "channel_turn_delivery") else ""
+                pending = db.execute(f"""SELECT count(*) FROM channel_turn_delivery
+                    WHERE status != ? {skip_slack}
+                      AND (run_id IN (SELECT id FROM runs WHERE status NOT IN (?, ?)) OR status = ?)
+                      AND (created_at >= ? OR run_id IN ({placeholders}))""",
+                    ("completed", "queued", "pending", "delivering", since, *active_ids)).fetchone()[0]
+            journal = self.data / "slack.sqlite"
+            if journal.exists():
+                with read_state(journal) as db:
+                    pending += bool(db.execute("SELECT 1 FROM inbox WHERE state='sending' LIMIT 1").fetchone())
             if running == 0 and pending == 0:
                 if not job.get("commandEvidence"):
                     return
@@ -523,6 +571,127 @@ class Deployer:
         if missing:
             raise DeployError("persisted tasks require a compatible task reader: " + ", ".join(sorted(missing)))
 
+    def runtime_config(self):
+        """Parse using the active installation's YAML library, not a candidate or a CLI.
+        Only non-secret routing fields cross stdout. Never use Adapter.command (build logs).
+        """
+        file = self.data / "config.yaml"
+        if not file.exists() and not file.is_symlink():
+            return {}
+        if file.is_symlink() or not file.is_file():
+            raise DeployError("runtime configuration is not a regular file")
+        current = plistlib.loads(Path(self.c["bridgePlist"]).read_bytes())
+        parser = Path(current["WorkingDirectory"]) / "packages/core/node_modules/yaml"
+        script = """
+          const doc = require(process.argv[1]).parse(require('node:fs').readFileSync(process.argv[2], 'utf8')) ?? {};
+          if (typeof doc !== 'object' || Array.isArray(doc) ||
+              (doc.slack !== undefined && typeof doc.slack?.enabled !== 'boolean' && doc.slack?.enabled !== undefined))
+            throw Error('unknown config');
+          process.stdout.write(JSON.stringify({
+            legacy:Object.keys(doc.backends ?? {}), defaultAgent:doc.defaultAgent,
+            slack:doc.slack?.enabled === true, slackAgent:doc.slack?.agentId
+          }));
+        """
+        result = subprocess.run([self.c["nodePath"], "-e", script, str(parser), str(file)],
+                                cwd=self.root, env={"PATH": "/usr/bin:/bin"},
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10)
+        return json.loads(result.stdout)
+
+    def required_runtime_features(self):
+        required = set()
+        config = self.runtime_config()
+        legacy = set(config.get("legacy", []))
+
+        def agent(agent_id):
+            if agent_id and agent_id not in legacy and agent_id.startswith("acp-"):
+                required.add(ACP_INSTANCE)
+
+        def task_features(task):
+            if task.get("acpRevision") is not None:
+                required.add(ACP_INSTANCE)
+            agent(task.get("agentId"))
+
+        agent(config.get("defaultAgent"))
+        if config.get("slack"):
+            required.add(SLACK_DM)
+            agent(config.get("slackAgent"))
+        tasks = self.data / "agent-tasks.sqlite"
+        if tasks.exists() or tasks.is_symlink():
+            with read_state(tasks) as db:
+                for (payload,) in db.execute("SELECT data FROM agent_tasks"):
+                    # Monitors store enabled=false even when watchEnabled=true. A
+                    # paused or archived definition may also be resumed later.
+                    task_features(json.loads(payload))
+                if columns(db, "agent_task_attempts"):
+                    for (payload,) in db.execute("""SELECT data FROM agent_task_attempts
+                        WHERE state IN ('claimed','queued','running','waiting')
+                           OR json_extract(data, '$.deliveryState') IN ('pending','unknown')"""):
+                        task_features(json.loads(payload)["definition"])
+
+        runs = self.data / "orchestration.sqlite"
+        with read_state(runs) as db:
+            active = "('queued','pending','running','waiting')"
+            if "agent_id" in columns(db, "runs"):
+                for (value,) in db.execute(f"SELECT DISTINCT agent_id FROM runs WHERE status IN {active}"):
+                    agent(value)
+            if columns(db, "session_turns"):
+                for (payload,) in db.execute(f"""SELECT t.message_json FROM session_turns t
+                    LEFT JOIN runs r ON t.dispatched_run_id=r.id
+                    WHERE t.status IN ('queued','pending') OR r.status IN {active}"""):
+                    turn = json.loads(payload)
+                    if turn.get("acpRevision") is not None:
+                        required.add(ACP_INSTANCE)
+                    actor = turn.get("actorRef") or {}
+                    if actor.get("channel") == "slack":
+                        required.add(SLACK_DM)
+                    elif actor.get("channel") not in (None, "web", "feishu", "telegram"):
+                        raise DeployError("unknown pending turn source")
+            if "channel" in columns(db, "channel_turn_delivery"):
+                # A cancelled queue reservation has no run or outbound attempt. Keep
+                # the historical row, but do not misclassify it as pending work.
+                exclude = ""
+                if ({"turn_id", "session_id", "run_id", "surface_message_id"} <= columns(db, "channel_turn_delivery")
+                        and {"turn_id", "session_id", "status", "dispatched_run_id"} <= columns(db, "session_turns")):
+                    exclude = """ AND NOT (d.channel IS 'slack' AND d.status IS 'pending' AND d.run_id IS NULL
+                        AND d.surface_message_id IS NULL AND EXISTS (
+                          SELECT 1 FROM session_turns t WHERE t.turn_id=d.turn_id AND t.session_id=d.session_id
+                          AND t.status='cancelled' AND t.dispatched_run_id IS NULL))"""
+                for (source,) in db.execute("SELECT DISTINCT d.channel FROM channel_turn_delivery d WHERE d.status IS NOT 'completed'" + exclude):
+                    if source == "slack":
+                        required.add(SLACK_DM)
+                    elif source not in ("feishu", "telegram", "web"):
+                        raise DeployError("unknown pending delivery source")
+
+        journal = self.data / "slack.sqlite"
+        if journal.exists() or journal.is_symlink():
+            with read_state(journal) as db:
+                if db.execute("SELECT 1 FROM inbox WHERE state NOT IN ('complete','rejected','revoked','cancelled') LIMIT 1").fetchone():
+                    required.add(SLACK_DM)
+                if columns(db,"parts") and db.execute("SELECT 1 FROM parts WHERE state IN ('unknown','sending') LIMIT 1").fetchone():
+                    required.add(SLACK_DM)
+        return required
+
+    def require_runtime_readers(self, app, runner=None):
+        try:
+            required = self.required_runtime_features()
+        except Exception:
+            raise DeployError("cannot verify pending runtime sources or configuration") from None
+        targets = [("Bridge", app)]
+        if runner is not None:
+            targets.append(("Runner", runner))
+        for name, path in targets:
+            missing = required.difference(runtime_readers(path))
+            if missing:
+                raise DeployError(name + " cannot restore pending runtime scope: " + ", ".join(sorted(missing)))
+
+    def require_rollback_readers(self, job):
+        previous = plistlib.loads(Path(job["previousPlist"]).read_bytes())
+        app = previous.get("WorkingDirectory")
+        self.require_task_features(app)
+        runner = job.get("previousRunnerPlist") or self.c.get("runnerPlist")
+        directory = plistlib.loads(Path(runner).read_bytes()).get("WorkingDirectory", "") if runner else None
+        self.require_runtime_readers(app, directory)
+
     def compatible(self, job, old):
         env = old.get("EnvironmentVariables", {})
         baseline = env.get("CODEBRIDGE_RELEASE_COMMIT")
@@ -616,6 +785,7 @@ class Deployer:
             job["restartRunner"] = True
         if job["restartRunner"] and not self.c.get("runnerPlist"):
             raise DeployError("Runner restart requires runnerPlist configuration")
+        self.require_runtime_readers(job.get("app"), None if job["restartRunner"] or not self.c.get("runnerPlist") else directory)
 
     def publish(self, job):
         switched = False
@@ -725,10 +895,13 @@ class Deployer:
 
     def rollback(self, job):
         try:
-            previous = plistlib.loads(Path(job["previousPlist"]).read_bytes())
-            self.require_task_features(previous.get("WorkingDirectory"))
+            self.require_rollback_readers(job)
         except Exception as error:
-            job["error"] = "rollback blocked by task compatibility; maintenance remains enabled: " + str(error)
+            marker = self.root / "maintenance.json"
+            if not marker.exists():
+                atomic(marker, {"releaseId": job["id"], "since": time.time()})
+            detail = str(error) if isinstance(error, DeployError) else "cannot verify previous readers"
+            job["error"] = "rollback blocked by reader compatibility; maintenance remains enabled: " + detail
             self.change(job, "recovery_failed")
             self.notify(job)
             return

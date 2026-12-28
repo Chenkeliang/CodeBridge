@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { AcpInstances, resolveAcpRequest } from "./acp-instances.js";
+import { SlackControl } from "./connection-directory.js";
+import { SlackService } from "./slack.js";
 import { readAlertIncidents } from "./alert-incidents.js";
 import { AgentTaskStore } from "./agent-task-store.js";
 import { followupAlertStatus, followupSource } from "./task-followup.js";
@@ -17,6 +20,9 @@ import { FeishuBridge, FeishuCli, runDoctor, probeGroupAccess } from "@codebridg
 import { TelegramBridge } from "@codebridge/channel-telegram";
 import {
   ConfigStore,
+  DEFAULT_BACKEND_PROFILES,
+  isSupportedAgentId,
+  canonicalWorkspaceKey,
   DEFAULT_DATA_DIR,
   VERSION,
   migrateConfigSecrets,
@@ -44,6 +50,7 @@ import { SessionCoordinator, SessionLeaseService, SessionRecoveryService, reclai
 import { SqliteEventStore } from "@codebridge/work-items";
 import { Command } from "commander";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -258,6 +265,9 @@ program
       baseUrl: config.runner.url,
       token: config.runner.token,
     });
+    let slack: SlackService | undefined;
+    let recoveryReady = false;
+    const instances = new AcpInstances(runnerClient, () => store.get());
     const collaboration = new FeishuCollaboration({
       dataDir, config: () => store.get(), isOwner: id => deployment.isOwner(id),
       runner: runnerClient, policy: policyEngine, registry: mcpRegistry, tasks: () => tasks,
@@ -422,18 +432,27 @@ program
           config.workspaces?.root ??
           process.cwd();
         const requestedBackend = linkedSession?.agentId ?? workItem.agentId;
-          const backendId =
-          requestedBackend && config.backends[requestedBackend]
-            ? requestedBackend
-            : resolveDefaultAgentId(config);
+        const backendId = requestedBackend || resolveDefaultAgentId(store.get());
+        const instance = resolveAcpRequest({instances,config:store.get(),backendId,cwd,sessionId:run.sessionId,
+          turn,isHostOwner,telegramConversation:actor?.channel==="telegram" && turn?.acpRevision
+            ? workItemStore.listDeliveries("telegram").find(row=>row.turnId===run.turnId)?.conversationId : undefined});
+        const personalSlack = actor?.channel === "slack";
+        if (personalSlack) {
+          const target=workItemStore.listDeliveries("slack").find(row=>row.turnId===run.turnId && row.runId===run.id);
+          if (!target || store.get().backends[backendId]?.type==="pi-sdk" || !await slack?.authorizeRun({
+            actorId:actor.id,agentId:backendId,cwd,conversationId:target.conversationId,replyToMessageId:target.replyToMessageId
+          })) throw Error("Slack 私聊绑定已失效或身份无法确认");
+        }
         const basePrompt =
           typeof latestMessage === "string" ? latestMessage : workItem.title;
-        const deploymentGuidance = temporary ? "" : deployment.guidanceForRun(run.id, workItemStore);
+        const deploymentGuidance = temporary || personalSlack || instance ? "" : deployment.guidanceForRun(run.id, workItemStore);
         const guidedPrompt = deploymentGuidance ? `${basePrompt}\n\n${deploymentGuidance}` : basePrompt;
         const prompt = guidedPrompt;
         const request = {
           runId: run.id,
           ...(temporary ? { delegated: true as const } : {}),
+          ...(personalSlack ? {slackPersonal:true,slackAgentRevision:store.get().slack?.agentRevision} : {}),
+          ...(instance ? {acpInstance:instance} : {}),
           sessionKey: {
             chatId: workItem.conversationId,
             backendId,
@@ -449,6 +468,10 @@ program
         };
         if (temporary) return { ...request, prompt: turn!.text, additionalDirectories: undefined };
         const prepared = tasks ? await tasks.prepareRunRequest(run, request) : request;
+        if (personalSlack || instance) {
+          return {...prepared,prompt:prepared===request ? turn!.text : prepared.prompt,
+            mode:undefined,acpConfig:undefined,additionalDirectories:undefined};
+        }
         if (prepared === request) {
           const retrieved = withRetrievedContext({ request, run, config: store.get(), workItems: workItemStore, catalog: sessionCatalog, taskStore, isHostOwner });
           const preference = actor?.channel === "feishu" && delivery && !turn?.replyContext
@@ -462,7 +485,7 @@ program
     sessionRecovery.scanExpired();
     sessionRecovery.scanCancellationDeadlines();
     const reclaimQueued = (): void => {
-      if (deployment.isMaintenance()) return;
+      if (!recoveryReady || deployment.isMaintenance()) return;
       try {
         reclaimQueuedRuns({
           store: workItemStore,
@@ -507,7 +530,6 @@ program
         );
       }
     }, 1_000);
-    reclaimQueued();
     const projectCatalog = new ProjectCatalogStore(
       path.join(dataDir, "project-catalog.sqlite"),
     );
@@ -616,13 +638,24 @@ program
           token: config.runner.token,
         })
       : undefined;
+    const registeredAgents = () => [...registry.list(),...instances.list()];
+    let instanceIssue=false;
+    const syncInstances = async () => {
+      try { await instances.refresh(); instanceIssue=false; }
+      catch {
+        if(!instanceIssue) console.warn("未取得自定义 ACP 实例，内置 Agent 可继续使用");
+        instanceIssue=true;
+      }
+    };
+    await syncInstances();
+
     const sessionCatalogApp = createSessionApp(
       {
         trashFile: path.join(dataDir,"session-trash.json"),
         relatedTasks: () => taskStore.sessionLinks(),
         catalog: sessionCatalog,
         agents: () => registry.list(),
-        agentRegistry: registry,
+        agentRegistry: registry, instances, slack:()=>slack,
         configStore: store,
         workItems: workItemStore,
         isMaintenance: () => deployment.isMaintenance(),
@@ -668,7 +701,41 @@ program
         else telegram = adapter as TelegramBridge | undefined;
       },
     });
-    connections.bindIngress(channelSessionIngress);
+    channelSessionIngress.localAgents=()=>instances.list().filter(a=>a.status==="healthy").map(a=>a.agentId);
+    const ingress = connections.bindIngress(channelSessionIngress);
+    slack = new SlackService({
+      dataDir,ingress,config:()=>slackControl.config(),isMaintenance:()=>deployment.isMaintenance(),
+      queueCancelled:(row,revoke)=>{
+        if(row.channel!=="slack" || row.status!=="pending" || row.runId || row.surfaceMessageId) return false;
+        const turn=workItemStore.getTurn(row.turnId);
+        if(!turn || turn.sessionId!==row.sessionId || turn.dispatchedRunId || turn.message.actorRef?.channel!=="slack")return false;
+        if(turn.status==="cancelled")return true;
+        if(!revoke || turn.status!=="queued")return false;
+        return sessionCoordinator.cancelQueuedTurn({sessionId:row.sessionId,turnId:row.turnId,expectedVersion:turn.version,
+          idempotencyKey:"slack-revoke:"+row.turnId}).turn.status==="cancelled";
+      },
+    });
+    const slackControl:SlackControl = new SlackControl({
+      dataDir,store,service:slack,agents:registeredAgents,
+      agentRevision: id=>{
+        const custom=instances.get(id);
+        if (custom) return custom.enabled && custom.status==="ready" ? custom.revision : undefined;
+        if(!isSupportedAgentId(id) || id==="pi") return undefined;
+        const original=DEFAULT_BACKEND_PROFILES[id],profile=store.get().backends[id];
+        if (!profile || profile.type!==original.type || profile.acpCommand!==original.acpCommand ||
+          JSON.stringify(profile.acpArgs)!==JSON.stringify(original.acpArgs)) return undefined;
+        return createHash("sha256").update(JSON.stringify([id,profile])).digest("hex");
+      },
+      directories:id=>{
+        const item=instances.get(id);
+        if(item)return [item.cwd];
+        const ws=store.get().workspaces;
+        return [...new Set([ws?.default,ws?.root,...Object.values(ws?.named??{})].filter((v):v is string=>!!v && path.isAbsolute(v)).map(v=>canonicalWorkspaceKey(v).key))];
+      },
+      busy:()=>workItemStore.listDeliveries("slack").some(d=>!!d.runId && !d.runTerminalAt && d.status!=="completed"),
+    });
+    const refreshInstances=setInterval(()=>void syncInstances().then(()=>slackControl.start()),30_000);
+    refreshInstances.unref();
     store.onChange(() => connections!.syncConfig());
 
     const updateObservationCard = async (task: import("@codebridge/core").AgentTaskDefinition) => {
@@ -679,7 +746,7 @@ program
     tasks = new AgentTaskService({
       isHostOwner, mcpRegistry,
       store: taskStore, workItems: workItemStore, catalog: sessionCatalog, coordinator: sessionCoordinator, executor: runExecutor,
-      config: () => store.get(), agents: () => registry.list(), runner: runnerClient, dataDir,
+      config: () => store.get(), agents: registeredAgents, acpInstance:id=>instances.get(id), runner: runnerClient, dataDir,
       connected: (channel) => channel === "feishu" ? bridge?.isConnected ?? false : telegram?.isConnected ?? false,
       feishuChats: () => bridge ? bridge.listManagedChats() : Promise.reject(new Error("飞书尚未连接")),
       pendingPermissions: () => runnerClient.listPendingPermissions(),
@@ -741,6 +808,8 @@ program
       assignment:(source,owner,cache)=>{
         const t=source.target;
         if(t.kind!=="im" || !t.group)return;
+        const linked=groups.caseAssignment(t.chat,[t.message,t.root,t.parent,t.thread].filter((id):id is string=>!!id));
+        if(linked)return linked;
         const alerts=store.get().feishu.alertMonitor;
         const managed=alerts && alerts.enabled!==false && alerts.groups.some(g=>g.chatId===t.chat && g.enabled!==false);
         const incidents=cache?.get(t.chat)??(managed?alertMonitor?.listIncidents(t.chat):[]);
@@ -766,6 +835,8 @@ program
       },
     }) : undefined;
     const shutdown = async () => {
+      clearInterval(refreshInstances);
+      await slack?.close();
       personal?.close();
       questions.cancelAll();
       await tasks.stop();
@@ -798,6 +869,9 @@ program
     try { await telegram?.connect(); }
     catch { connections.noteStartupFailure("telegram"); console.error("Telegram启动连接失败；管理页面继续可用，可更新凭据后重试"); }
 
+    await slackControl.start();
+    recoveryReady=true;
+    reclaimQueued();
     const apiPort = config.bridge?.apiPort ?? 19790;
     const { serve } = await import("@hono/node-server");
     const { createBridgeApp } = await import("./outbound-api.js");
@@ -877,8 +951,8 @@ skillApp,
       groups, isHostOwner, personal,
       store, dataDir, token: config.runner.token,
       local: new LocalTaskManager({ dataDir }), runbooks: new ManagedRunbooks(dataDir),
-      connections, tasks, attention,
-      runtime: { agents: () => registry.list(), runner: runnerClient, mcpRegistry },
+      connections, slack:slackControl, tasks, attention,
+      runtime: { agents: registeredAgents, runner: runnerClient, mcpRegistry },
       incidents: (chatId) => readAlertIncidents(alertMonitor, workItemStore, sessionCatalog, chatId),
       members: (chatId) => bridge ? bridge.listManagedChatMembers(chatId) : Promise.reject(new Error("飞书尚未连接")),
       chats: () => bridge ? bridge.listManagedChats() : Promise.reject(new Error("飞书尚未连接")),

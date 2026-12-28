@@ -11,6 +11,8 @@ import { raceWithAbort } from "./acp-race.js";
 export const ACP_LOAD_TIMEOUT_MS = 60_000;
 
 export interface OpenActiveSessionOptions {
+  /** Required for a registered (not built-in) adapter. */
+  negotiatedResume?: "session/load" | "session/resume" | "none";
   isAborted?: () => boolean;
   loadTimeoutMs?: number;
   supportsAdditionalDirectories?: boolean;
@@ -88,8 +90,11 @@ export async function openActiveSession(
     mcpServers,
   };
 
+  if (ctx.acpInstance && (!options.negotiatedResume || options.negotiatedResume === "none")) {
+    throw Error("此 Agent 不能恢复原会话，请选择是否新建会话。");
+  }
   const loadMethod =
-    acpContinueMethod(backendConfig) === "session/load"
+    (options.negotiatedResume ?? acpContinueMethod(backendConfig)) === "session/load"
       ? methods.agent.session.load
       : methods.agent.session.resume;
   const response = await raceWithAbort(

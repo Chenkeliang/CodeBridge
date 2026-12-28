@@ -81,6 +81,31 @@ function fixture(assignment?:(source:import("./personal-sources.js").Source,owne
 }
 
 describe("Personal work inbox",()=>{
+  it.each(["dismissed","handled"] as const)("keeps manual %s after a late version or assignment and restart",async action=>{
+    let assigned=false;
+    const f=fixture(()=>assigned?"active":undefined);
+    const [row]=await f.enable();
+    f.assistant.decide(row!.id,row!.revision,action);
+    f.records[0]!.content="后来补充的原文";
+    assigned=true;
+    await f.assistant.refresh();
+    const restored=f.create();
+    const current=restored.snapshot().items[0]!;
+    expect(current.status).toBe(action);
+    expect(current.text).toBe(row!.text);
+    expect(current.reason).toContain("保留原决定");
+    await restored.refresh();
+    expect(restored.snapshot().items[0]!.revision).toBe(current.revision);
+    const count=f.personalPage.mock.calls.length;
+    const trace=restored.followups();
+    expect(trace[0]?.event).toMatchObject({kind:"personal",manualClosure:true,actionNeeded:false});
+    expect(JSON.stringify(trace)).not.toContain("后来补充的原文");
+    expect(f.personalPage).toHaveBeenCalledTimes(count);
+    expect(f.personalReply).not.toHaveBeenCalled();
+    expect(f.infer).not.toHaveBeenCalled();
+    f.store.update(c=>({...c,feishu:{...c.feishu,appId:"cli_changed"}}));
+    expect(restored.followups()).toEqual([]);
+  });
   it("groups repeated notifications under one original incident and never treats its bot as a human",async()=>{
     const f=fixture((source)=>source.target.kind==="im" && source.target.root==="om_root"?"active":undefined);
     Object.assign(f.records[0]!,{root_id:"om_root",sender:{id:"cli_alert",sender_type:"app"}});

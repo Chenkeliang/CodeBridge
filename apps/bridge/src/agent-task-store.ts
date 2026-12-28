@@ -27,6 +27,7 @@ export class TaskConflictError extends Error {
 export function taskDraft(task: AgentTaskDraft): AgentTaskDraft {
   const { name, prompt, agentId, cwd, skills, model, effort, permissionMode, schedule, timezone, catchUp, notification, target, enabled } = task;
   return structuredClone({ name, prompt, agentId, cwd, skills, model, effort, permissionMode, schedule, timezone, catchUp, notification, target, enabled, dependencies: task.dependencies,
+    ...(task.acpRevision ? { acpRevision:task.acpRevision } : {}),
     ...(task.watch ? { watch: task.watch } : {}), ...(task.followup ? { followup: task.followup } : {}) });
 }
 
@@ -160,6 +161,7 @@ export class AgentTaskStore {
       const next = { ...task, ...taskDraft(draft), schedule: schedule.kind === "once" ? schedule.at : draft.schedule, parsedSchedule: schedule, version: task.version + 1, updatedAt: now.toISOString(),
         nextRunAt: !draft.enabled ? null : changedSchedule || !task.enabled ? nextTaskRun(schedule, draft.timezone, now) : task.nextRunAt,
         pausedReason: draft.enabled ? null : task.pausedReason ?? "已暂停未来触发" };
+      if (!draft.acpRevision) delete next.acpRevision;
       if (!draft.watch) delete next.watch;
       if (resetWatch) delete next.watchState;
       this.write(next); return next;

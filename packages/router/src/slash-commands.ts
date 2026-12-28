@@ -19,6 +19,7 @@ import { compactProjectPath, formatSessionLine, formatSessionListFooter, formatS
 import type { SessionRouter } from "./session-router.js";
 
 export interface SlashContext {
+  localAgents?: () => readonly string[];
   defaultShowThinking?: boolean;
   chatId: string;
   topicId?: string;
@@ -408,13 +409,15 @@ export async function handleSlashCommand(
       return handleAcpConfig(ctx, arg);
 
     case "/backend": {
+      const local = ctx.localAgents?.() ?? [];
+      const preferred = ctx.config.defaultAgent;
       const id = arg === "default" || !arg
-        ? resolveDefaultAgentId(ctx.config)
+        ? ctx.localAgents && preferred?.startsWith("acp-") ? preferred : resolveDefaultAgentId(ctx.config)
         : arg;
-      if (!ctx.config.backends[id]) {
+      if (!Object.hasOwn(ctx.config.backends,id) && !local.includes(id)) {
         return {
           type: "reply",
-          text: `未知 backend: ${id}。可选: ${Object.keys(ctx.config.backends).join(", ")}`,
+          text: `未知 backend: ${id}。可选: ${[...Object.keys(ctx.config.backends),...local].join(", ")}`,
         };
       }
       ctx.router.setBinding(ctx.chatId, { backendId: id }, ctx.topicId);

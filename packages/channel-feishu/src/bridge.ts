@@ -885,6 +885,7 @@ export class FeishuBridge {
       return;
     }
     const slash = await handleSlashCommand({
+      localAgents: isDm && hostOwner && msg.senderKind === "user" ? this.sessionIngress?.localAgents : undefined,
       defaultShowThinking: FEISHU_DEFAULT_SHOW_THINKING,
       chatId: msg.chatId,
       topicId,

@@ -1,3 +1,30 @@
+/** Local read projection. Keys identify records, never approval or execution authority. */
+export interface FollowupEvent {
+  kind: "case" | "operation" | "task" | "alert" | "personal";
+  title: string;
+  at: number;
+  owner: string;
+  execution: string;
+  verification: string;
+  delivery: string;
+  outcome: string;
+  manualClosure?: boolean;
+  actionNeeded?: boolean;
+  approval?: string;
+  deadline?: number;
+  nextCheck?: number;
+  taskId?: string;
+  attemptId?: string;
+  sessions?: Array<{ sessionId:string; turnId:string; runId:string }>;
+}
+export interface FollowupView {
+  items: Array<{ ref: string; events: FollowupEvent[] }>;
+  issues: string[];
+  total: number;
+  nextOffset: number | null;
+  checkedAt: number;
+}
+
 export interface ManagedChannelConnection {
   state: "unconfigured" | "unknown" | "connected" | "disconnected" | "pending" | "applying" | "error";
   canApply: boolean; environmentManaged: boolean; appId?: string; identity?: string;
@@ -7,10 +34,11 @@ export interface ChannelVerification { valid: true; identity: string; message: s
 /** Public contracts only. Values are loaded from private per-host runtime configuration. */
 export interface ManagedChannel {
   catalog?: Array<{epoch?:number;id:string;name:string;status:string;version:string;risk:string;
-    summary?: string; environments?:string[]; confirmation?:string; privatePreview?:boolean;
+    summary?: string; environments?:string[]; confirmation?:string; privatePreview?:boolean; expectedCount?:number;
     visibility?:string; adapter?:string; phases?:string[]; parameters?:string[]; aliases?:string[]}>;
   groupAccess?: Array<{
     grantVersion?:number;
+    bindings?:Record<string,Array<{id:string;version:string;epoch:number;reason?:string}>>;
     temporary?: Array<{id:string;grantedBy:string;expiresAt:number}>;
     effectiveRules?:Record<string, Record<string,{readOnly:boolean;confirm:string}>>;
     denied?: Record<string,string[]>;
@@ -87,4 +115,5 @@ export interface WorkbenchSidebar {
   problem?: string;
   states: Record<string, "running" | "paused" | "queued">;
 }
-export type WorkbenchActivity = Record<"web" | "feishu" | "telegram" | "other", number>;
+/** Older Bridges omit Slack. Keep the historical shape for periods without Slack turns. */
+export type WorkbenchActivity = Record<"web" | "feishu" | "telegram" | "other", number> & { slack?: number };

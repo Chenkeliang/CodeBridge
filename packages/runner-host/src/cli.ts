@@ -5,15 +5,18 @@ import { fileURLToPath } from "node:url";
 
 async function main() {
   const args = process.argv.slice(2);
-  if (args.includes("--version") || args.includes("-V")) {
+  const flags = args.slice(0, args.includes("--") ? args.indexOf("--") : args.length);
+  if (flags.includes("--version") || flags.includes("-V")) {
     console.log(VERSION);
     return;
   }
-  if (args.includes("--help") || args.includes("-h")) {
+  if (flags.includes("--help") || flags.includes("-h")) {
     console.log("Usage: codebridge-runner [-c <config.yaml>] [--version] [--help]");
+    console.log("  acp register acp-ID --name NAME --cwd ABS_DIR [--approve DIGEST] -- ABS_PROGRAM [ARG ...]");
+    console.log("  acp list | acp disable acp-ID --revision REVISION");
     return;
   }
-  const configFlag = args.indexOf("-c");
+  const configFlag = flags.indexOf("-c");
   const configFile =
     configFlag >= 0 ? args[configFlag + 1] : undefined;
 
@@ -24,6 +27,29 @@ async function main() {
   // The Runner only needs its own token; never fail on Feishu/Telegram secrets it does not use.
   const store = new ConfigStore({ resolve: ["runner.token"] });
   const config = store.reload();
+
+  const local = args.slice(configFlag === 0 ? 2 : 0);
+  if (local[0] === "acp") {
+    const { AcpInstances } = await import("./acp-instances.js");
+    const instances = new AcpInstances(path.dirname(store.path), config.backends);
+    const [, command, id] = local;
+    if (command === "list" && local.length === 2) {
+      console.log(JSON.stringify(instances.list(), null, 2));
+    } else if (command === "disable" && id && local[3] === "--revision" && local.length === 5) {
+      console.log(JSON.stringify(instances.disable(id, local[4]!), null, 2));
+    } else if (command === "register" && id && local[3] === "--name" && local[5] === "--cwd"
+      && (local.indexOf("--") === 7 || local[7] === "--approve" && local.indexOf("--") === 9)) {
+      const result = await instances.register(id, local[4]!, local[6]!, local.slice(local.indexOf("--") + 1),
+        local[7] === "--approve" ? local[8] : undefined);
+      if ("preview" in result) {
+        console.error("仅预览。该程序将以本机用户身份运行，可访问本机文件和网络。核对来源和参数后，在 -- 前加入 --approve 与完整 revision。");
+      } else {
+        console.error("已批准，尚未启动。请使用下方独立 HOME 完成必要的本机登录，然后在工作台检测。");
+      }
+      console.log(JSON.stringify(result, null, 2));
+    } else throw Error("Invalid acp command. See codebridge-runner --help.");
+    return;
+  }
 
   const listen =
     config.runnerHost?.listen ??

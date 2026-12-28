@@ -135,6 +135,7 @@ export function CollaborationPage({initial,navigate}:{initial?:Tab;navigate:(are
       {selected&&<><article className="resource-panel resource-panel-body grid gap-3"><h2>{selected.name} · {selected.version}</h2><p>{selected.summary||"说明不可用"}</p>
       <p>{display(selected.status)} · {selected.risk==="read_only"?"只读":"受控写入"} · {selected.confirmation?display(selected.confirmation):"确认方式未知"} {selected.privatePreview?" · 私聊预览":""}</p>
       <p>支持环境 · {selected.environments?.map(display).join("、")||"未提供"}</p><p>调用方式 · {selected.adapter?.toUpperCase()||"未知"} {selected.phases?.map(display).join(" → ")}</p>
+      {selected.expectedCount && <p>发起人须引用本次核查结果申请处理，复查通过后再私聊确认。预期影响 {selected.expectedCount} 条，数量不符需人工核实。</p>}
       <p>输入字段 · {selected.parameters?.join("、")||"无"}</p>
       <Identifier value={item}/>
       {selected.status==="published"&&<div className="flex gap-2 flex-wrap">
@@ -143,6 +144,12 @@ export function CollaborationPage({initial,navigate}:{initial?:Tab;navigate:(are
       </div>}
       </article>
       <h2>已生效的群组</h2>{groups.filter(g=>uses(g,item)).map(groupRow)}{!groups.some(g=>uses(g,item))&&<p>尚未在群组生效。</p>}
+      {groups.flatMap(g=>Object.entries(g.bindings??{}).flatMap(([actor, rows])=>rows
+        .filter(row=>row.id===item && row.reason)
+        .map(row=><button className="co-row" key={g.chat+":"+actor} onClick={()=>open("groups",g.chat)}>
+          <span><strong>{groupName(g.chat)} · {actor?name(actor,g.chat):"群默认"}</strong>
+            <small>授权时 {row.version} · 第 {row.epoch} 次发布 → 当前 {selected.version} · 第 {selected.epoch} 次发布</small>
+            <small>{row.reason}</small></span><ChevronRight size={15}/></button>)))}
       <button className="co-link" onClick={()=>{open("audit");search(selected.name)}}>近期调用记录 <ChevronRight size={14}/></button></>}
     </>}
     {tab==="temporary"&&<><p>临时使用个人 Agent 仅在指定群有效，不可转授权。所有者在群中原生 @ 成员发起，私聊确认后生效。</p>
@@ -163,6 +170,8 @@ function GroupEditor({chat,group,members,owner,catalog,busy,change,name,inspect}
   name:(id:string)=>string;inspect:(id:string)=>void;
 }) {
   const [ids,setIds]=useState<string[]>([]),[all,setAll]=useState(false),[action,setAction]=useState("grant"),[cap,setCap]=useState(""),[env,setEnv]=useState(group?.environment??"");
+  const [memberQuery,filterMembers]=useState("");
+  const filtered=members.filter(member=>find(name(member.id)+" "+member.id,memberQuery));
   const usable=catalog.filter(c=>c.visibility==="group"&&c.status==="published");
   const environments=[...new Set(usable.flatMap(c=>c.environments??[]))];
   const options=usable.filter(c=>c.environments?.includes(env));
@@ -174,15 +183,29 @@ function GroupEditor({chat,group,members,owner,catalog,busy,change,name,inspect}
     <div className="co-bar"><h2>成员权限 · {members.length} 人</h2>
       {editable&&group&&!group.writes&&<Button variant="outline" disabled={busy} onClick={()=>void change(chat,{action:"enable",environment:env,users:[],scope:"all"},"恢复本群全部已授权的受控写入")}>申请开启写入</Button>}
     </div>
-    <div className="resource-panel">{members.map(member=>{
+    <input aria-label="查成员权限" className={taskInputClass} placeholder="按成员名或编号查看权限" value={memberQuery} onChange={e=>filterMembers(e.target.value)}/>
+    {!filtered.length&&<p>未找到匹配的群成员。</p>}
+    <div className="resource-panel">{filtered.map(member=>{
       const id=member.id,personal=group?.users.find(user=>user.id===id),effective=personal?.effective??group?.defaults??[];
       const rules=group?.effectiveRules?.[personal?id:""];
+      const temp=group?.temporary?.find(t=>t.id===id);
       return <div className="co-row" key={id}>
         {editable&&!all&&id!==owner&&<input type="checkbox" aria-label={"选择 "+name(id)} checked={ids.includes(id)}
           onChange={e=>setIds(e.target.checked?[...ids,id]:ids.filter(x=>x!==id))}/>}
         <div className="min-w-0 flex-1"><strong>{name(id)}</strong>
           <small>{id===owner?"主机所有者":group?.denied?.[id]?.includes("*")?"已拒绝继承":personal?"个人配置":"继承群默认"}</small>
           {group?.denied?.[id]?.filter(key=>key!=="*").map(key=><small key={key}>已拒绝 · {catalog.find(c=>c.id===key)?.name??"历史能力"}</small>)}
+          {temp&&<small>临时使用个人 Agent · {new Date(temp.expiresAt).toLocaleString()} 到期</small>}
+          {group?.bindings&&id!==owner&&<details className="text-xs text-muted"><summary>查看权限依据</summary>
+            {["",id].flatMap(actor=>(group.bindings?.[actor]??[]).map(row=>{
+              const deny=group.denied?.[id]??[];
+              const reason=deny.includes("*")||deny.includes(row.id)?"个人拒绝优先":row.reason;
+              return <p key={actor+":"+row.id}>{actor?"个人追加":"群默认"} · {catalog.find(c=>c.id===row.id)?.name??row.id}
+                {" · "+row.version+" / 第 "+row.epoch+" 次发布"}{reason?" · "+reason:""}</p>;
+            }))}
+            {!group.bindings[id]?.length&&!group.bindings[""]?.length&&<p>没有群默认或个人追加授权。</p>}
+            <p>实际权限以右侧结果为准。临时授权单独计算。</p>
+          </details>}
           <Identifier value={id}/></div>
         {id!==owner&&<div className="flex flex-wrap gap-2">{effective.map(key=><button key={key} className="co-link" onClick={()=>inspect(key)}>{catalog.find(c=>c.id===key)?.name??key}{rules?.[key]?" · "+(rules[key].readOnly?"只读":display(rules[key].confirm)):""}</button>)}{!effective.length&&<small>无业务权限</small>}</div>}
         {id!==owner&&group&&<Button disabled={busy} variant="ghost" size="sm" onClick={()=>void change(chat,{user:id},"撤销 "+name(id)+" 在本群的全部业务权限和临时授权，并阻止继承群默认权限。",true)}>全部撤权</Button>}

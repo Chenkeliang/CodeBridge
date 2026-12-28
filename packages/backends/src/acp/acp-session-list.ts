@@ -54,11 +54,12 @@ async function withAcpConnection<T>(
   timeoutMs = 60_000,
   clientCapabilities: ClientCapabilities = ACP_CLIENT_CAPABILITIES,
   isAborted: () => boolean = () => false,
+  environment: NodeJS.ProcessEnv = process.env,
 ): Promise<T> {
   const spawnProfile = resolveAcpSpawn(profile);
   const child = spawn(spawnProfile.command, spawnProfile.args, {
     cwd,
-    env: { ...process.env },
+    env: { ...environment },
     stdio: ["pipe", "pipe", "pipe"],
     detached: true, // 自成进程组，退出时全组一起杀，避免适配器的孙进程残留
   });
@@ -95,7 +96,28 @@ async function withAcpConnection<T>(
   } finally {
     connection.close();
     if (!child.killed) killProcessTree(child, "SIGTERM");
+    setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) killProcessTree(child, "SIGKILL");
+    }, 2000).unref();
   }
+}
+
+/** Only initialize the locally approved executable. This must not create a provider session. */
+export function probeRegisteredAcp(
+  profile: BackendProfile, cwd: string, environment: NodeJS.ProcessEnv, timeoutMs = 15_000,
+): Promise<string[]> {
+  return withAcpConnection(profile, cwd, async (_, init) => {
+    if (init.protocolVersion !== PROTOCOL_VERSION) throw Error("acp_incompatible_protocol");
+    const capabilities = init.agentCapabilities;
+    const session = capabilities?.sessionCapabilities;
+    const features = ["initialize"];
+    if (capabilities?.loadSession === true) features.push("load");
+    if (capabilities?.promptCapabilities?.image === true) features.push("image");
+    for (const key of ["list", "resume", "close", "delete", "fork"] as const) {
+      if (session?.[key] != null) features.push(key);
+    }
+    return features;
+  }, undefined, timeoutMs, ACP_CLIENT_CAPABILITIES, () => false, environment);
 }
 
 export async function compactCodexSession(

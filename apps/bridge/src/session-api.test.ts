@@ -17,6 +17,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { channelRequest } from "./channel-origin.js";
 import { createChannelSessionIngress } from "./channel-ingress.js";
 import { createSessionApp } from "./session-api.js";
 
@@ -1452,7 +1453,15 @@ describe("session API", () => {
       coordinator,
     }, TOKEN);
 
-    const response = await app.request(
+    for (const source of ["feishu","telegram","slack","unknown"]) {
+      const raw = await app.request(`/v1/channels/${source}/conversations/chat/messages`,{
+        method:"POST", headers:{authorization:`Bearer ${TOKEN}`,"content-type":"application/json"},
+        body:JSON.stringify({ message:"client input",agent_id:"pi",reply_to_message_id:"msg-42",show_thinking:false }),
+      });
+      expect(raw.status).toBe(source==="unknown"?404:403);
+      expect(workItems.listDeliveries(source)).toHaveLength(0);
+    }
+    const response = await channelRequest(app,
       "/v1/channels/feishu/conversations/chat/messages",
       {
         method: "POST",

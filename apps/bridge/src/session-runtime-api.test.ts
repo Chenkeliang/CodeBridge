@@ -284,6 +284,22 @@ describe("Session runtime command API", () => {
     fixture.workItems.close();
   });
 
+  it("does not let Web or a shared bearer mint a channel delivery",async()=>{
+    const f=setup();
+    try {
+      for(const channel of ["feishu","telegram","slack","other"]) {
+        const response=await f.app.request(`/v1/sessions/${f.session.id}/messages`, {
+          method:"POST", headers: {authorization:"Bearer "+token,"content-type":"application/json",
+            "idempotency-key":"test-origin-"+channel,"x-codebridge-channel-origin":"not-native"},
+          body:JSON.stringify({message:"test",actor_ref:{channel,id:"example"},
+            delivery:{channel,conversation_id:"demo",reply_to_message_id:"example",show_thinking:false}})
+        });
+        expect(response.status).toBe(403);
+        expect(f.workItems.listDeliveries(channel)).toHaveLength(0);
+      }
+    } finally {f.catalog.close(); f.workItems.close();}
+  });
+
   it("rejects a delivery without an explicit boolean thinking snapshot", async () => {
     const fixture = setup();
     const response = await fixture.app.request(

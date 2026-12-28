@@ -4,6 +4,7 @@ import type { SessionCatalogStore } from "@codebridge/session-catalog";
 import type { SqliteEventStore } from "@codebridge/work-items";
 import type { AgentTaskStore } from "./agent-task-store.js";
 import type { PendingAgentPermission } from "./agent-tasks.js";
+import { projectFollowups, type FollowupInput } from "./task-attention-followups.js";
 
 /** A read-only projection. Resolving an item still uses its original domain command. */
 export class TaskAttentionService {
@@ -16,6 +17,9 @@ export class TaskAttentionService {
     missedMentionIssues?: () => string[];
     now?: () => Date;
   }) {}
+  followups(input: FollowupInput) {
+    return projectFollowups(input,this.options);
+  }
   async list(input: { offset: number; limit: number; kind?: TaskAttentionItem["kind"] }) {
     const now = (this.options.now ?? (() => new Date()))();
     const sessions = new Map(this.options.catalog.listSessions().filter((session) => session.status !== "closed").map((session) => [session.id, session]));

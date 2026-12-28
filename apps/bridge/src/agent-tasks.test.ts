@@ -49,6 +49,35 @@ function fixture(target: AgentTaskTarget = { channel: "local" }) {
   return { root, config, tasks, items, catalog, coordinator, executor, requests, control, agents, runner, send, sendFile, service, options, draft, save, finish, setNow: (value: string) => { clock = new Date(value); } };
 }
 describe("Agent scheduled task runtime", () => {
+  it("pins a registered ACP to the approved revision and never dispatches a later same-name program", async () => {
+    const f = fixture();
+    const agentId = "acp-fixture";
+    let revision = "revision-one";
+    f.agents.push({ ...f.agents[0]!, agentId });
+    f.options.acpInstance = id => id === agentId ? {
+      agentId, displayName: "Synthetic ACP", revision, enabled: true, cwd: f.root,
+      status: "ready", features: [],
+    } : undefined;
+    Object.assign(f.draft, { agentId, model: null, effort: null });
+    expect((await f.service.preflight({ ...f.draft, cwd: path.join(f.root, "other") })).valid).toBe(false);
+    expect((await f.service.preflight({ ...f.draft, permissionMode: "auto_allow" })).valid).toBe(false);
+    await expect(f.service.save({ ...f.draft, acpRevision: "external" }, () => {})).rejects.toThrow();
+    const { task } = await f.save();
+    expect(f.tasks.get(task.id)?.acpRevision).toBe(revision);
+    const first = await f.service.runNow(task.id, task.version, "first");
+    const finished = await f.finish(first.id);
+    expect(finished.definition.acpRevision).toBe(revision);
+    expect(f.items.getTurn(finished.turnId!)?.message.acpRevision).toBe(revision);
+    expect(f.requests).toHaveLength(1);
+    revision = "revision-two";
+    const rename = { ...f.draft, name:"rename only" };
+    const saved = f.tasks.get(task.id)!;
+    await expect(f.service.preflight(rename, task.id)).rejects.toThrow("绑定的 ACP 版本已失效");
+    await expect(f.service.save(rename, () => {}, task.id, saved.version)).rejects.toThrow("另建任务");
+    expect(f.tasks.get(task.id)?.acpRevision).toBe("revision-one");
+    await expect(f.service.setEnabled(task.id, f.tasks.get(task.id)!.version, true, () => {})).rejects.toThrow();
+    expect(f.requests).toHaveLength(1);
+  });
   it("only advances the watch baseline after successful analysis and restores it across restarts", async () => {
     const f = fixture();
     const readTaskGitHead = vi.fn(async () => ({ head: "a".repeat(40) }));

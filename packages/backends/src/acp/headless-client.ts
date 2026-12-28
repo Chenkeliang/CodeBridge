@@ -67,11 +67,14 @@ export function createHeadlessClientApp(
         options.permissionPolicy === "prompt_feishu" &&
         options.requestDecision
       ) {
+        // An interactive approval always covers one invocation, never a persistent grant.
+        const once = ctx.params.options.filter(option => option.kind === "allow_once");
+        if (!once.length) return { outcome: { outcome: "cancelled" } };
         const approved = await options.requestDecision({
           title: permissionRequestTitle(ctx.params),
         });
         return approved
-          ? pickAllowOption(ctx.params)
+          ? pickAllowOption({ ...ctx.params, options: once })
           : { outcome: { outcome: "cancelled" } };
       }
       return { outcome: { outcome: "cancelled" } };

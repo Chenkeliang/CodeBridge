@@ -2,6 +2,7 @@ import "./resource-pages.css";
 import { ChannelIcon } from "./channel-icon";
 import { useDecision } from "./decision-dialog";
 import { AlertIncidentsPanel } from "./alert-incidents-panel";
+import { SlackConnection } from "./slack-connection";
 import { ChannelConnectionForm } from "./channel-connection-form";
 import { channelConnectionLabel } from "./workbench-shared";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
@@ -61,14 +62,15 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
   navigation?: ReactNode;
   onHost?: () => void; startAtIndex?: boolean;
   onCollaboration?: () => void;
-  initialChannel?: ManagedChannel["channel"]; initialSection?: ChannelSection; area: "channels" | "tasks";
+  initialChannel?: ManagedChannel["channel"] | "slack"; initialSection?: ChannelSection; area: "channels" | "tasks";
   onNotify: (text: string, kind?: "info" | "error") => void; onOpenSession?: (id: string) => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [data, setData] = useState<ManagementSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [channel, setChannel] = useState(initialChannel);
+  const [channel, setChannel] = useState<ManagedChannel["channel"] | "slack">(initialChannel);
+  const [slack, setSlack] = useState<{configured:boolean;connected:boolean|null;paired?:unknown} | null>(null);
   const [atIndex, setAtIndex] = useState(!!startAtIndex);
   const [section, setSection] = useState<ChannelSection>(initialChannel === "telegram" && (initialSection === "replies" || initialSection === "grants") ? "connect" : initialSection);
   const dirty = useRef(false);
@@ -80,7 +82,7 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
   const [ask, decision] = useDecision();
   const discard = async (action: string) => !dirty.current || (await ask({
     title: `放弃修改并${action}？`,
-    detail: `${channel === "feishu" ? "飞书" : "Telegram"} 有未保存的修改。继续后，未保存的设置和凭据输入都会丢失。`,
+    detail: `${channel === "feishu" ? "飞书" : channel==="slack" ? "Slack" : "Telegram"} 有未保存的修改。继续后，未保存的设置和凭据输入都会丢失。`,
     confirmLabel: "放弃修改并继续", cancelLabel: "继续编辑", danger: true,
   })) !== null;
   const [selected, setSelected] = useState<string | null>(null);
@@ -101,21 +103,24 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
   useEffect(() => {
     if (area !== "channels") return;
     let current = true;
-    const timer = setInterval(() => {
+    const refresh = () => {
       if (document.hidden) return;
       void api.channelConnections().then((result) => {
         if (!current) return;
+        setSlack(result.channels.find(item=>item.channel==="slack") ?? null);
         // Status-only updates never replace the config revision or an unsaved form draft.
         setData((previous) => previous ? { ...previous, channels: previous.channels.map((item) => {
           const status = result.channels.find((candidate) => candidate.channel === item.channel);
-          return status ? { ...item, ...status } : item;
+          return status && status.channel !== "slack" ? { ...item, ...status } : item;
         }) } : previous);
       }).catch(() => {
         if (current) setData((previous) => previous ? { ...previous, channels: previous.channels.map((item) => ({ ...item, connected: null,
           connection: { ...item.connection, state: "unknown", canApply: false, environmentManaged: item.connection?.environmentManaged ?? false, message: "暂时无法读取连接状态，请检查服务后刷新" },
         })) } : previous);
       });
-    }, 5_000);
+    };
+    refresh();
+    const timer=setInterval(refresh,5_000);
     return () => { current = false; clearInterval(timer); };
   }, [area]);
   const change: Change = async (url, method, body) => {
@@ -191,6 +196,19 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
               {atIndex && <span className="cb-card-hint">{item.configured ? "连接设置" : "接入渠道"} <ArrowRight size={14}/></span>}
             </button>;
           })}
+          {slack && <button type="button" aria-pressed={!atIndex && channel==="slack"} disabled={busy} onClick={async()=>{
+            if ((!atIndex && channel==="slack") || !await discard("切换到 Slack")) return;
+            markDirty(false); setAtIndex(false); setChannel("slack");
+          }}>
+            <span className="resource-icon" aria-hidden="true">
+              <ChannelIcon channel="slack" size={25}/>
+            </span>
+            <span><strong>Slack</strong><span className="block text-xs text-muted">本人私聊 · Socket Mode</span></span>
+            <span className="resource-state" data-state={slack.connected?"connected":slack.configured?"pending":"unconfigured"}>
+              {slack.connected ? slack.paired?"已绑定":"待配对" : slack.configured?"未连接":"待接入"}
+            </span>
+            {atIndex && <span className="cb-card-hint">连接设置 <ArrowRight size={14}/></span>}
+          </button>}
           {atIndex && onHost && <button type="button" onClick={onHost} disabled={busy}>
             <span className="resource-icon"><Globe size={23}/></span>
             <span><strong>Web</strong><span className="block text-xs text-muted">本机工作台</span></span>
@@ -198,6 +216,7 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
             <span className="cb-card-hint">主机与安全 <ArrowRight size={14}/></span>
           </button>}
         </div>
+        {!atIndex && channel==="slack" && <SlackConnection onDirty={markDirty} onSaved={load} onNotify={onNotify}/>}
         {!atIndex && data.channels.filter((item) => item.channel === channel).map((item) => <ChannelForm onCollaboration={onCollaboration} separate={!!onCollaboration} busy={busy} change={change} key={`${item.channel}:${data.revision}:${reload}`} revision={data.revision} value={item} section={item.configured ? section : "connect"} onSection={setSection} onDirty={markDirty} />)}
       </> : selected === "new-alert" ? <>
         <Button className="w-fit" onClick={() => setSelected(null)} size="sm" variant="ghost"><ArrowLeft className="mr-1 size-4" />{heading ? "全部" + heading[0] : "所有任务"}</Button>

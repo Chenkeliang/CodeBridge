@@ -15,6 +15,7 @@ import { PersonalNotices, quiet, type AssistantChannel, type AssistantClick } fr
 import { CheckPaused, type PersonalChecks, type Finding } from "./personal-checks.js";
 import type { PersonalPlan } from "./personal-operations.js";
 import type { FeishuMessage } from "@codebridge/channel-feishu";
+import type { FollowupRecord } from "./task-attention-followups.js";
 
 type Dependencies = {
   dataDir: string;
@@ -42,6 +43,7 @@ type RecordState = {
   linkedItem?:string;
   nextCheck?: number;
   manual?: boolean;
+  lateObservation?: { versionHash:string; at:number };
   editingFrom?: string;
   prepared?: string;
   preparingAt?:number;
@@ -205,6 +207,49 @@ export class PersonalAssistant {
           .run(next.revision,Date.now(),JSON.stringify(next),scope,row.source.id,prev);
     if (change.changes!==1) throw stale();
     return next;
+  }
+
+  /** Never call Feishu or open/create a writable database to draw a local timeline. */
+  followups(): FollowupRecord[] {
+    const { scope, settings, config, owner, revision } = this.current();
+    if (!settings.enabled || !owner || config.personalAssistant?.binding !== scope ||
+        !existsSync(path.join(this.deps.dataDir, "personal-assistant.sqlite"))) return [];
+    const db = privateDatabase(this.deps.dataDir, "personal-assistant.sqlite", {readOnly:true});
+    try {
+      return db.prepare("SELECT body FROM items WHERE scope=? ORDER BY updated DESC").all(scope).map(item=>{
+        const row=decodeRow(String(item.body),revision), target=row.source.target;
+        const manualClosure = !!row.manual && (row.status==="dismissed" || row.status==="handled" &&
+          row.reason!=="已不在飞书分配给我的未完成列表" && !row.linkedItem);
+        const waiting = row.status==="waiting" || row.status==="following";
+        const operation = row.operation;
+        const uncertain = !!operation && (operation.state==="unknown" ||
+          operation.state==="executing" && !this.activeOperations.has(operation.key));
+        return {
+          id:row.source.id,
+          source:target.kind==="im" && target.group ? {chat:target.chat,message:target.message} : undefined,
+          event:{
+            kind:"personal" as const,at:row.updatedAt??row.source.time,
+            title:({direct:"私聊事项",mention:"群内提及",related:"群内相关消息",document:"文档评论",task:"本人任务"})[row.source.kind],
+            owner:row.assignment==="active"||row.assignment==="other"?"原话题负责人":"本人",
+            execution:uncertain?"操作结果不明":row.assignment?"已转原话题":row.tracking?"自动复查中":
+              row.status==="review"?"已拟稿":row.operation?.state==="executing"?"操作执行中":"个人助手",
+            approval:operation?.state==="pending"?"待本人审批":row.preview?"待审核回复":undefined,
+            verification:row.lateObservation?"结案后原文有更新，保留原决定":operation?.state==="verified"?"操作已回查":operation?.state==="verify_pending"?"已提交，等待回查":
+              row.findings?.some(f=>f.verified)?"有已核实的依据":"未核实业务结果",
+            delivery:row.delivery?.receipt?"已取得发送回执":row.delivery?
+              (this.activeSends.has(row.source.id)?"正在发送":"回执不明，禁止重发"):
+              row.history?.length?"上一轮已有回执":row.ownerMessage?"本人已回复":"未发送",
+            outcome:({open:"待查看",review:"待核对",waiting:"等待补充",following:"仍在跟进",watching:"仅观察进度",
+              handled:"已处理",dismissed:"已忽略",sent:"回复已发送",sending:"等待回执",unknown:"待核实"})[row.status],
+            manualClosure,
+            actionNeeded:uncertain || (pending(row) && (row.remindAt??0)<=Date.now()) ||
+              (waiting && (row.nextCheck??Infinity)<=Date.now()) || (!!row.delivery && !row.delivery.receipt),
+            deadline:operation?.state==="pending"?operation.expires:row.preview?.deadline??row.source.due,
+            nextCheck:row.remindAt??row.nextCheck,
+          },
+        };
+      });
+    } finally {db.close();}
   }
 
   snapshot(): PersonalSnapshot {
@@ -395,6 +440,13 @@ export class PersonalAssistant {
         const answered=latest && !prior?.history?.some(d=>d.receipt===latest.id && d.text===latest.text)?latest:undefined;
         const check=checked.get(source.id);
         if (check && check.revision!==(prior?.revision??0)) continue;
+        if (prior?.manual && prior.reason!=="已不在飞书分配给我的未完成列表" && (prior.status==="handled" || prior.status==="dismissed")) {
+          // Preserve the later human decision even if the scan started with an older revision.
+          if (prior.source.version!==source.version && prior.lateObservation?.versionHash!==hash(source.version))
+            rows.set(source.id,this.put(scope,{...prior,lateObservation:{versionHash:hash(source.version),at:Date.now()},
+              reason:(prior.status==="dismissed"?"已忽略":"已处理")+"。原文有更新，保留原决定。"}));
+          continue;
+        }
         if (prior && source.version===prior.source.version && !check &&
             (!answered || prior.manual && !pending(prior) && !isTracked(prior) || prior.ownerResponse===answered.version)) continue;
         const next=fresh(source);
@@ -457,6 +509,7 @@ export class PersonalAssistant {
     const remindAt=action==="remind"?Date.now()+minutes!*60000:undefined;
     const nextCheck=action==="following"||action==="waiting" ? Date.now()+(this.current().settings.work?.followMinutes??120)*60000:undefined;
     this.put(scope,{ ...row, status:action==="remind"||action==="reopen"?"open":action, nextCheck, manual:true,
+      lateObservation:undefined,
       tracking:undefined,operation:row.operation?.state==="pending"?{...row.operation,state:"cancelled"}:row.operation,
       findings:action==="reopen"?undefined:row.findings,botCandidate:false,
       reason:{handled:"你已处理",dismissed:"已忽略",remind:"到时在工作台提醒",reopen:"已重新打开",following:progressText("following"),waiting:progressText("waiting")}[action],
@@ -594,6 +647,10 @@ export class PersonalAssistant {
           }
           const state=await a.sources.inspect(row.source,row.history);
           active();
+          if(state.otherBot){
+            this.put(a.scope,{...this.delegated(row,"other"),reason:"同一问题已有其他机器人回复，已停止自动复查。"});
+            continue;
+          }
           if(state.answered){
             this.put(a.scope,{...withReply(row,state.answered,a.settings.work!.followMinutes),operation:row.operation});continue;
           }

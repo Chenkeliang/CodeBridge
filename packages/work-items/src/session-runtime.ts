@@ -54,7 +54,7 @@ export interface SessionRuntime {
 }
 
 export type ChannelActorRef = {
-  channel: "web" | "feishu" | "telegram";
+  channel: "web" | "feishu" | "telegram" | "slack";
   id: string;
 };
 
@@ -65,6 +65,8 @@ export interface SessionTurnMessage {
   effort: string | null;
   permissionMode: string | null;
   actorRef?: ChannelActorRef;
+  /** Pin queued work to the approved local instance at admission. */
+  acpRevision?: string;
   replyContext?: ChannelReplyContext;
   executionKind: ExecutionKind;
   plan: {

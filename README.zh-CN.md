@@ -75,6 +75,8 @@ Bridge 处理通道和 API，Runner 启动本机 Agent。推荐两者运行在�
 
 ## 快速开始
 
+源码版支持[登记本机 ACP Agent 与配对 Slack 本人私聊](docs/zh-CN/agent-and-channel-extensions.md)。两项功能按需启用。首次登记请核对程序来源，只绑定自己的账号。
+
 ### 环境要求（源码安装）
 
 - macOS

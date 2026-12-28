@@ -1,5 +1,7 @@
 # Release availability / 交付状态
 
+本分支新增的 [ACP 实例、Slack 本人私聊与协作跟进](zh-CN/agent-and-channel-extensions.md) 仅在包含该实现的源码构建中提供。原 npm 0.1.0 归档不因此改变。以下历史版本对照保留原核验口径。
+
 Verified on 2026-10-15 / 核实日期：2026-10-15。
 
 The npm package and source are separate delivery tracks. 本文件记录已发布包与源码的区别，不代表任何用户主机已部署。

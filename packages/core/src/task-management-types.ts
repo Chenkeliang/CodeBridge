@@ -56,6 +56,8 @@ export interface AgentTaskFollowup {
   lastObservationKey?: string;
 }
 export interface AgentTaskDraft {
+  /** Set only on the server when an approved ACP instance is selected. */
+  acpRevision?: string;
   watch?: TaskWatch;
   dependencies?: TaskDependencies;
   name: string;

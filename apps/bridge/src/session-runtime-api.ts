@@ -1,3 +1,5 @@
+import { localWorkbench } from "./workbench-library.js";
+import { instanceAvailable, type AcpInstances } from "./acp-instances.js";
 import type { CapabilityRegistry } from "@codebridge/policy";
 import type { TemporaryAgentGrant } from "@codebridge/core";
 import { discoveredAgentCommands } from "@codebridge/router";
@@ -23,6 +25,7 @@ export interface SessionRuntimeApiOptions {
   executor?: RunExecutor;
   capabilities?: CapabilityRegistry;
   channelOriginToken?: string;
+  instances?: AcpInstances;
 }
 
 export function registerSessionRuntimeCommandRoutes(
@@ -52,7 +55,15 @@ export function registerSessionRuntimeCommandRoutes(
     if (delivery === null) {
       return c.json({ error: "invalid_delivery" }, 400);
     }
+    if (delivery && origin !== "channel") return c.json({error:"native_delivery_required"},403);
     const actorRef = origin === "channel" ? channelActorRef(body.actor_ref) : undefined;
+    if ((delivery?.channel === "slack" || actorRef?.channel === "slack") &&
+        (origin !== "channel" || actorRef?.channel !== "slack" || delivery?.channel !== "slack"))
+      return c.json({error:"slack_origin_required"},403);
+    const instance = options.instances?.get(session.agentId);
+    if (instance && origin === "web" && !localWorkbench(c.req.raw)) return c.json({error:"local_management_only"},403);
+    if (instance && (!instanceAvailable(instance, session.cwd) || origin === "channel" && (!actorRef || actorRef.id === "unknown")))
+      return c.json({error:"acp_scope_invalid"},409);
     const replyContext = body.reply_context as { senderId?: unknown; threadId?: unknown; deliveryMode?: unknown; alert?: unknown; temporary?: TemporaryAgentGrant } | undefined;
     const temporary = replyContext?.temporary;
     if (temporary !== undefined && (!temporary || !delivery || replyContext?.deliveryMode !== "group_post" ||
@@ -79,6 +90,7 @@ export function registerSessionRuntimeCommandRoutes(
         attachments,
         message: {
           text: body.message,
+          ...(instance ? {acpRevision:instance.revision} : {}),
           attachmentIds: [],
           model: nullable(body.model, session.model),
           effort: nullable(body.effort, session.effort),
@@ -417,7 +429,7 @@ function channelActorRef(value: unknown): ChannelActorRef | undefined {
   if (!value || typeof value !== "object") return undefined;
   const actor = value as Record<string, unknown>;
   if (
-    (actor.channel !== "feishu" && actor.channel !== "telegram")
+    (actor.channel !== "feishu" && actor.channel !== "telegram" && actor.channel !== "slack")
     || typeof actor.id !== "string"
     || !actor.id.trim()
   ) {

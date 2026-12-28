@@ -148,6 +148,13 @@ export function Overview({
       value: !c ? "未知" : !c.configured ? "未配置" : c.connected ? "已连接" : c.connected === false ? "断开" : "未知",
     };
   });
+  const slack = channels?.find(x => x.channel === "slack");
+  const slackReady = !!(slack?.configured && slack.enabled && slack.connected && slack.installationVerified && slack.paired);
+  if (slack) sources.push({
+    id: "slack", label: "Slack", online: slackReady,
+    value: !slack.configured ? "未配置" : !slack.enabled ? "已暂停" : !slack.connected ? "断开"
+      : !slack.paired ? "待配对" : !slack.installationVerified ? "待核实" : "已绑定",
+  });
   sources.push({ id: "web", label: "Web", online: true, value: "本机" });
   const targets = agents.map((a) => ({
     id: a.agent_id,
@@ -160,7 +167,7 @@ export function Overview({
   const attention = failed ||
     !ready.length ||
     ready.length !== agents.length ||
-    channels?.some((x) => x.configured && !x.connected) ||
+    channels?.some((x) => x.channel === "slack" ? x.enabled && !slackReady : x.configured && !x.connected) ||
     !!pending?.issues.length;
   const nav = (side: "channel" | "agent" | "bridge", id: string) => {
     if (side === "agent") {
@@ -169,7 +176,7 @@ export function Overview({
       return;
     }
     if (side === "bridge" || id === "web") onArea("system", { config: "host" });
-    else if (id === "feishu" || id === "telegram") onArea("channels", { channel: id });
+    else if (id === "feishu" || id === "telegram" || id === "slack") onArea("channels", { channel: id });
   };
   const more = (p: PanelArea) => (
     <button className="textbtn" type="button" onClick={() => onArea(p)}>
@@ -383,13 +390,13 @@ export function Overview({
             className="cb-dial cb-dark-dial cb-source-dial"
             type="button"
             onClick={openMap}
-            title={showMetrics ? "统计飞书、Web 与 Telegram 的新消息，不含导入历史和后台任务" : "查看渠道连接状态"}
+            title={showMetrics ? "统计各渠道和 Web 的新消息，不含导入历史和后台任务" : "查看渠道连接状态"}
           >
             <span className="cb-dial-label">
               {showMetrics ? "消息来源" : "已连接渠道"}
               <ArrowUpRight size={16} />
             </span>
-            {showMetrics ? <ChannelShare key={days} counts={showMetrics} /> : (
+            {showMetrics ? <ChannelShare key={days} counts={showMetrics} showSlack={slack?.configured} /> : (
               <>
                 <span className="cb-dial-value">
                   {channels ? <Count value={connected.length} /> : "—"}

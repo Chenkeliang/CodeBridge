@@ -4,7 +4,8 @@ import { diagnoseTaskRuntime } from "./runtime-diagnostics.js";
 import type { AgentTaskService } from "./agent-tasks.js";
 import type { TaskAttentionService } from "./task-attention.js";
 import type { AlertIncidentView, AppConfig } from "@codebridge/core";
-import { ChannelConnections, type ManagedChannelId } from "./channel-connections.js";
+import { ConnectionDirectory, type SlackControl } from "./connection-directory.js";
+import { ChannelConnections } from "./channel-connections.js";
 import { isLocalManagementRequest } from "./local-management.js";
 import { registerPersonalAssistant } from "./personal-api.js";
 import type { PersonalAssistant } from "./personal-assistant.js";
@@ -39,10 +40,11 @@ export interface AlertSettings {
 export interface ManagementOptions {
   personal?: PersonalAssistant;
   runtime?: Parameters<typeof diagnoseTaskRuntime>[1];
-  groups?: Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"summary"|"restrict"|"management"|"grantVersions"> & Partial<Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"requestAccessChange"|"manageCapability"|"revokeTemporaryAccess">>;
+  groups?: Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"summary"|"restrict"|"management"|"grantVersions"> & Partial<Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"requestAccessChange"|"manageCapability"|"revokeTemporaryAccess"|"followups">>;
   isHostOwner?: (id: string) => boolean;
   store: ConfigStore; dataDir: string; token: string; local: LocalTaskManager; runbooks: ManagedRunbooks;
   connections?: ChannelConnections;
+  slack?: SlackControl;
   tasks?: AgentTaskService;
   attention?: TaskAttentionService;
   incidents?: (chatId: string) => AlertIncidentView[] | Promise<AlertIncidentView[]>;
@@ -131,6 +133,19 @@ export function createManagementApp(options: ManagementOptions): Hono {
   });
   app.onError((error, c) => c.json({ error: "management_action_failed", message: error.message }, error instanceof HTTPException ? error.status : "status" in error && error.status === 409 ? 409 : 400));
   app.get("/v1/management", (c) => c.json(snapshot()));
+  // A Skill detail view needs neither the member roster nor local service discovery.
+  app.get("/v1/management/shared-operations",c=>{
+    if(c.req.header("x-codebridge-run-id")!==undefined)return c.json({error:"local_management_only"},403);
+    const groups=options.groups?.summary()??[];
+    const items=(options.groups?.management()??[]).filter(op=>op.visibility==="group").map(op=>({
+      id:op.id,name:op.name,summary:op.summary,visibility:op.visibility,version:op.version,status:op.status,
+      adapter:op.adapter,risk:op.risk,expectedCount:op.expectedCount,
+      enabledGroups:groups.filter(group=>group.defaults.includes(op.id) ||
+        group.users.some(user=>user.effective.includes(op.id))).length,
+    }));
+    c.header("Cache-Control","no-store");
+    return c.json({items});
+  });
   if (options.personal) registerPersonalAssistant(app, options.personal);
   registerSystemSettings(app, options.store, revision, checkRevision, options.isHostOwner);
   app.post("/v1/management/runtime-check", async c => {
@@ -169,23 +184,9 @@ export function createManagementApp(options: ManagementOptions): Hono {
     options.groups.restrict(c.req.param("chat"),body.user);
     return c.json(snapshot());
   });
-  const managedChannel = (value: string): ManagedChannelId => {
-    if (value !== "feishu" && value !== "telegram") throw new HTTPException(404, { message: "未知渠道" });
-    return value;
-  };
-  app.get("/v1/management/connections", (c) => c.json({ channels: (["feishu", "telegram"] as const).map((channel) => ({ channel, ...connections.metadata(channel) })) }));
-  app.post("/v1/management/connections/:channel/test", async (c) => c.json(await connections.test(managedChannel(c.req.param("channel")), record(await c.req.json()))));
-  app.put("/v1/management/connections/:channel", async (c) => {
-    const channel = managedChannel(c.req.param("channel")), body = record(await c.req.json());
-    await connections.save(channel, body, () => checkRevision(c.req.header("if-match")));
-    return c.json(snapshot());
-  });
-  app.post("/v1/management/connections/:channel/apply", async (c) => {
-    const channel = managedChannel(c.req.param("channel"));
-    checkRevision(c.req.header("if-match"));
-    await connections.apply(channel);
-    return c.json(snapshot());
-  });
+  const directory = new ConnectionDirectory(connections);
+  if (options.slack) directory.register("slack",options.slack);
+  directory.mount(app, revision, snapshot);
   app.patch("/v1/management/channels/:channel", async (c) => {
     const channel = c.req.param("channel"), body = record(await c.req.json());
     checkRevision(c.req.header("if-match"));
@@ -243,6 +244,28 @@ export function createManagementApp(options: ManagementOptions): Hono {
     if (known.has(chat)) return true;
     return options.chats ? (await availableChats()).some((group) => group.id === chat) : false;
   }
+  app.get("/v1/management/followups", async c=>{
+    if(c.req.header("x-codebridge-run-id")!==undefined)return c.json({error:"local_management_only"},403);
+    if(!options.attention)return c.json({error:"followups_unavailable",message:"当前实例尚未接入事项跟进"},503);
+    const offset=Number(c.req.query("offset")??"0");
+    if(!Number.isSafeInteger(offset)||offset<0||offset>1_000_000)return c.json({error:"invalid_offset"},400);
+    const config=options.store.get(), start=revision();
+    const incidents:AlertIncidentView[]=[], issues:string[]=[];
+    const records:import("./task-attention-followups.js").FollowupRecord[]=[];
+    for (const group of config.feishu.alertMonitor?.groups??[]) {
+      // Configured alert groups are local records. Never resolve names or run probes on page load.
+      if(!await canReadChat(group.chatId))continue;
+      if(!options.incidents){issues.push("告警状态不可用。");break;}
+      try { incidents.push(...(await options.incidents(group.chatId)).filter(row=>row.chatId===group.chatId)); }
+      catch { issues.push("部分告警暂时无法读取。"); }
+    }
+    if (start!==revision() || config.feishu.appId!==options.store.get().feishu.appId)
+      return c.json({error:"config_changed",message:"配置已变化，请重新读取。"},409);
+    try {records.push(...options.groups?.followups?.()??[]);} catch {issues.push("协作状态暂时无法读取。");}
+    try {records.push(...options.personal?.followups()??[]);} catch {issues.push("个人助手状态暂时无法读取。");}
+    c.header("Cache-Control","no-store");
+    return c.json(options.attention.followups({config,incidents,records,issues,offset}));
+  });
   registerTaskManagementRoutes(app, { tasks: options.tasks, attention: options.attention, incidents: options.incidents,
     canReadChat: async (chatId) => Boolean(options.store.get().feishu.alertMonitor?.groups.some((group) => group.chatId === chatId)) && await canReadChat(chatId),
     revision, checkRevision });

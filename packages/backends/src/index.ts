@@ -1,5 +1,6 @@
 import type { BackendProfile, DoctorResult } from "@codebridge/core";
 import { detectBackend } from "./acp/acp-doctor.js";
+export { probeRegisteredAcp } from "./acp/acp-session-list.js";
 
 export class BackendRegistry {
   private readonly profiles = new Map<string, BackendProfile>();

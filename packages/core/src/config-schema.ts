@@ -263,6 +263,18 @@ export const ConfigSchema = z.object({
       }).refine((group) => (group.approverOpenIds?.length ?? 0) > 0 || Boolean(group.ownerOpenId), "Alert group needs at least one approver")).min(1).refine((groups) => new Set(groups.map((group) => group.chatId)).size === groups.length, "Duplicate alert group"),
     }).optional(),
   }),
+  // References only. Resolve on the Bridge when this channel is explicitly applied.
+  slack: z.object({
+    enabled: z.boolean().default(false),
+    appId: z.string().regex(/^A[A-Z0-9]+$/),
+    teamId: z.string().regex(/^T[A-Z0-9]+$/),
+    botId: z.string().regex(/^B[A-Z0-9]+$/),
+    agentRevision: z.string().min(1).max(128).optional(),
+    appTokenRef: z.string().regex(/^(?:env:SLACK_APP_TOKEN|keychain:[a-zA-Z0-9._-]+)$/),
+    botTokenRef: z.string().regex(/^(?:env:SLACK_BOT_TOKEN|keychain:[a-zA-Z0-9._-]+)$/),
+    agentId: z.string().min(1),
+    cwd: z.string().startsWith("/"),
+  }).strict().optional(),
   telegram: z
     .object({
       botToken: z.string().min(1),
@@ -353,7 +365,7 @@ export function resolveDefaultAgentId(
   config: Pick<AppConfig, "defaultAgent" | "defaultBackend" | "backends">,
 ): string {
   const preferred = config.defaultAgent?.trim();
-  if (preferred && config.backends[preferred]) return preferred;
+  if (preferred && Object.hasOwn(config.backends,preferred)) return preferred;
   if (config.defaultBackend && config.backends[config.defaultBackend]) {
     return config.defaultBackend;
   }

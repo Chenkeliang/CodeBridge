@@ -221,7 +221,7 @@ export function Workbench() {
   const labeled = useMemo(() => sessions.map(s=>({...s,
     source_label:s.related_task?"定时任务 · "+s.related_task.name:s.channel_source?.channel==="feishu"?
       "飞书"+(chatNames[s.channel_source.chat]?" · "+chatNames[s.channel_source.chat]:""):
-      s.channel_source?.channel==="telegram"?"Telegram":"本地会话",
+      s.channel_source?.channel==="telegram"?"Telegram":s.channel_source?.channel==="slack"?"Slack":"本地会话",
   })), [sessions, chatNames]);
   const agentSessions = useMemo(
     () => orderSessions(labeled.filter(s=>s.agent_id === selectedAgentId &&
@@ -307,6 +307,9 @@ export function Workbench() {
       if (request !== listRequests.current) return;
       receiveWorkspace(sidebar);
       const nextAgents = agentList.agents;
+      const blockedDefault=agentList.default_agent_id?.startsWith("acp-") && !agentList.effective_default_agent_id;
+    if (agentList.effective_default_agent_id) setError(previous =>
+      previous==="默认 ACP 已停用或不可用，请重新选择 Agent。" ? null : previous);
       setAgents(nextAgents);
       setDefaultAgentId(agentList.default_agent_id);
       setEffectiveDefaultAgentId(agentList.effective_default_agent_id);
@@ -327,7 +330,7 @@ export function Workbench() {
           // Never replace a missing link with the last unrelated conversation.
           explicitNew.current = true;
           deepLinkHandled.current = importProvider;
-          const fallbackAgent = selectInitialAgent(nextAgents, agentList.effective_default_agent_id) ?? nextAgents[0]?.agent_id ?? null;
+          const fallbackAgent = blockedDefault ? null : selectInitialAgent(nextAgents, agentList.effective_default_agent_id) ?? nextAgents[0]?.agent_id ?? null;
           selectedAgentRef.current = fallbackAgent;
           setSelectedAgentId(fallbackAgent);
           setSelectedSessionId(null);
@@ -337,7 +340,8 @@ export function Workbench() {
       }
       const nextAgentId = selectedAgentRef.current && nextAgents.some((agent) => agent.agent_id === selectedAgentRef.current)
         ? selectedAgentRef.current
-        : selectInitialAgent(nextAgents, agentList.effective_default_agent_id);
+        : blockedDefault ? null : selectInitialAgent(nextAgents, agentList.effective_default_agent_id);
+      if (blockedDefault && !nextAgentId) setError("默认 ACP 已停用或不可用，请重新选择 Agent。");
       setSelectedAgentId(nextAgentId);
       const current = nextSessions.find(row=>row.session_id === selectedSessionRef.current);
       if (current?.archived_at && current.agent_id===nextAgentId && !explicitNew.current) return;
@@ -752,7 +756,7 @@ export function Workbench() {
     navigation.current++;
     deepLinkHandled.current = true;
     explicitNew.current = true;
-    const next = agentId ?? agents.find(a=>a.status==="healthy")?.agent_id ?? null;
+    const next = agentId ?? (defaultAgentId?.startsWith("acp-") && !effectiveDefaultAgentId ? null : agents.find(a=>a.status==="healthy")?.agent_id ?? null);
     // A newly added project belongs to the response revision, not the previous render.
     // useWorkspace.stale blocks submission until the selected id resolves in that revision.
     const target = workspace.editable && project?.cwd && !project.trashed &&

@@ -1,4 +1,5 @@
 import type {
+  AcpInstanceInfo,
   AgentAvailableCommand,
   AgentEvent,
   BackendConfigOption,
@@ -162,6 +163,17 @@ export class RunnerClient {
 
   async listAgentSetup(): Promise<AgentSetupListResponse> {
     return this.requestSetup<AgentSetupListResponse>("/agents/setup");
+  }
+
+  async listAcpInstances(): Promise<AcpInstanceInfo[]> {
+    return this.requestSetup<AcpInstanceInfo[]>("/acp-instances");
+  }
+
+  async probeAcpInstance(id: string, revision: string): Promise<AcpInstanceInfo> {
+    return this.requestSetup<AcpInstanceInfo>(`/acp-instances/${encodeURIComponent(id)}/probe`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ revision }),
+      signal: AbortSignal.timeout(25_000),
+    });
   }
 
   async detectAgent(agentId: string): Promise<AgentSetupRecord> {
@@ -549,7 +561,9 @@ export class RunnerClient {
     try {
       let res: Response;
       try {
-        res = await this.fetch("/runs", {
+        // Older Runners ignore unknown flags on /runs. Scoped requests must fail closed there.
+        const scoped = request.acpInstance !== undefined || request.slackPersonal || request.slackAgentRevision !== undefined;
+        res = await this.fetch(scoped ? "/runs/scoped-v1" : "/runs", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(request),

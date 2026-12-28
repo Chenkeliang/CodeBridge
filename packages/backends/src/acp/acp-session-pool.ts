@@ -24,6 +24,7 @@ export interface AcpSessionRuntime {
  */
 export interface AcpSessionResources {
   sessionId: string;
+  poolScope?: string;
   child: ChildProcess;
   connection: ClientConnection;
   active: ActiveSession;
@@ -126,6 +127,7 @@ export class AcpSessionPool {
   acquire(
     sessionId: string,
     match: {
+      poolScope?: string;
       cwd: string;
       spawnKey: string;
       envKey: string;
@@ -134,9 +136,10 @@ export class AcpSessionPool {
     },
   ): AcpSessionResources | null {
     if (!this.options.enabled) return null;
-    const entry = this.idle.get(sessionId);
+    const key = match.poolScope ? JSON.stringify([match.poolScope, sessionId]) : sessionId;
+    const entry = this.idle.get(key);
     if (!entry) return null;
-    this.idle.delete(sessionId);
+    this.idle.delete(key);
     const r = entry.resources;
     if (
       !resourcesAlive(r) ||
@@ -158,7 +161,8 @@ export class AcpSessionPool {
       return;
     }
     // 并发认领的旁路进程后到：同 id 已有空闲条目时不覆盖（否则先到者被泄漏），拆掉后来的
-    if (this.idle.has(r.sessionId)) {
+    const key = r.poolScope ? JSON.stringify([r.poolScope, r.sessionId]) : r.sessionId;
+    if (this.idle.has(key)) {
       teardownResources(r);
       return;
     }
@@ -176,7 +180,7 @@ export class AcpSessionPool {
       this.idle.delete(oldestId);
       teardownResources(evicted.resources);
     }
-    this.idle.set(r.sessionId, { resources: r, lastUsedAt: Date.now() });
+    this.idle.set(key, { resources: r, lastUsedAt: Date.now() });
   }
 
   remove(sessionId: string): boolean {

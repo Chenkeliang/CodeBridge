@@ -73,6 +73,8 @@ You can also run `npx @graychennpm/codebridge@0.1.0 init`. For local distributio
 
 ## Quick start
 
+Source builds also support [registering a local ACP agent and pairing a Slack direct message](docs/zh-CN/agent-and-channel-extensions.md). Both are opt-in. Verify the local program before approving it. Only pair your own account.
+
 ### Requirements for source installation
 
 - macOS

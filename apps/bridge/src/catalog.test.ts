@@ -2,7 +2,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { defaultConfig, enforceOutputGate, CapabilityPackageSchema, AccessConfigSchema } from "@codebridge/core";
+import { ConfigStore, defaultConfig, enforceOutputGate, CapabilityPackageSchema, AccessConfigSchema } from "@codebridge/core";
+import { createManagementApp } from "./management-api.js";
+import { LocalTaskManager } from "./managed-local-tasks.js";
+import { ManagedRunbooks } from "./managed-runbooks.js";
 import { CapabilityRegistry, PolicyEngine } from "@codebridge/policy";
 import { FeishuBridge, probeGroupAccess, type FeishuMessage } from "@codebridge/channel-feishu";
 import { GroupDirectory } from "./group-grants.js";
@@ -143,6 +146,7 @@ function fixture() {
         expiresInSec: 200,
         freezeHash: "frozen",
         verified: true,
+        businessStateMatches: true,
         idempotencyKey: e.idempotencyKey,
         receiptId: "receipt",
         affectedCount: 1,
@@ -195,6 +199,129 @@ function fixture() {
     preview,
   };
 }
+async function inspectedRequest() {
+  const f = fixture();
+  f.publish("repair", true, { processingRequest: { expectedCount: 1 },
+    inputSchema: { type: "object", additionalProperties: false, required: ["object"],
+      properties: { object: { type: "string" } } } });
+  await f.rt.handleCardAction(await f.proposal());
+  const question = f.message("核查示例 A 的原因", a);
+  f.infer.mockResolvedValueOnce(JSON.stringify({ id: "repair", phase: "inspect", input: { object: "A" } }));
+  const reply = await f.rt.answer(question, topic);
+  expect(reply).toContain("申请处理");
+  expect(f.sendPrivateCard).not.toHaveBeenCalled();
+  expect(JSON.parse(f.infer.mock.calls[0]![0]).tools.map((tool:{phase:string}) => tool.phase)).toEqual(["inspect"]);
+  f.rt.record(question, 1000, reply, "om_inspection");
+  const request = (actor = a, parent = "om_inspection") => {
+    const m = f.message("申请处理", actor);
+    (f.messages.get(m.messageId)!.raw as Record<string,unknown>).parent_id = parent;
+    return { ...m, replyToMessageId: parent };
+  };
+  async function approve() {
+    const m = request();
+    expect(f.rt.groupCommand(m)).toBe(true);
+    const text = await f.rt.answer(m, topic);
+    expect(text).toContain("私聊");
+    f.rt.record(m, 2000, text, "om_ack");
+    const [actor, , button] = f.sendPrivateCard.mock.calls[0]!;
+    return { actor, messageId: "om_private_" + actor, chatId: "oc_private",
+      value: { ...(button as {proposalId:string}), decision: "confirm" } };
+  }
+  return { ...f, question, request, approve };
+}
+
+it("keeps a reviewed operation inspect-only until a native, scoped processing request", async () => {
+  const f = await inspectedRequest();
+  for (const m of [f.request(b), f.request(a, "om_unrelated"), { ...f.request(a, "om_other"), replyToMessageId: "om_inspection" }])
+    expect(await f.rt.answer(m, topic)).toContain("请先本人核查");
+  expect(await f.rt.answer(f.request(), "om_another_thread")).toContain("请先本人核查");
+  expect(f.phases).toEqual(["inspect"]);
+  const click = await f.approve();
+  expect(await f.rt.answer(f.request(), topic)).toContain("请先本人核查");
+  expect(f.infer).toHaveBeenCalledTimes(1);
+  expect(await f.rt.handleCardAction({ ...click, actor: b })).toBeUndefined();
+  const results = await Promise.all([f.rt.handleCardAction(click), f.rt.handleCardAction(click)]);
+  expect(results.filter(r=>r?.text.includes("回查通过"))).toHaveLength(1);
+  expect(f.phases).toEqual(["inspect", "inspect", "preview", "execute", "verify"]);
+  for (const [, options] of vi.mocked(fetch).mock.calls)
+    expect(JSON.parse(String(options?.body)).input).toEqual({ object:"A" });
+});
+
+it("rejects a model-selected preview and rejects inconsistent opt-in contracts", async () => {
+  const f = await inspectedRequest();
+  f.infer.mockResolvedValueOnce(JSON.stringify({ id: "repair", phase: "preview", input: { object: "B" } }));
+  expect(await f.rt.answer(f.message("只问原因", a), topic)).toContain("未授权");
+  expect(f.phases).toEqual(["inspect"]);
+  expect(f.sendPrivateCard).not.toHaveBeenCalled();
+  const manifest = f.dir.catalog.get("repair")!.manifest;
+  for (const extra of [{visibility:"owner_private"},{requirePrivatePreview:false},{processingRequest:{expectedCount:0}},
+    {supportedPhases:["preview","execute","verify"]}])
+    expect(CapabilityPackageSchema.safeParse({...manifest,...extra}).success).toBe(false);
+});
+
+it.each(["expire", "restart", "target", "count", "source", "member", "changed after preview", "republish"])(
+  "drops stale processing requests on %s", async reason => {
+    const f = await inspectedRequest();
+    if (reason === "changed after preview") {
+      const event = await f.approve();
+      f.messages.delete(f.question.messageId);
+      await f.rt.handleCardAction(event);
+      expect(f.phases).not.toContain("execute");
+      return;
+    }
+    if (reason === "expire") vi.spyOn(Date, "now").mockReturnValue(Date.now() + 400_000);
+    if (reason === "source") f.messages.delete(f.question.messageId);
+    if (reason === "member") f.people.splice(f.people.indexOf(a), 1);
+    if (reason === "republish") {
+      const item = f.dir.catalog.get("repair")!;
+      f.dir.catalog.publish(item.dir, item.digest);
+    }
+    if (reason === "target" || reason === "count") {
+      const original = fetch;
+      vi.stubGlobal("fetch", async (...args: Parameters<typeof fetch>) => {
+        const result = await (await original(...args)).json() as Record<string,unknown>;
+        return Response.json({...result, ...(reason === "target" ? { targetRef:"another" } : { expectedCount:2 })});
+      });
+    }
+    try {
+      const rt = reason === "restart" ? new GroupPolicyRuntime(f.options) : f.rt;
+      await rt.answer(f.request(), topic);
+      expect(f.sendPrivateCard).not.toHaveBeenCalled();
+      expect(f.phases).not.toContain("execute");
+    } finally { vi.restoreAllMocks(); }
+  },
+);
+
+it.each([0, 2, "missing", "recovered", "business-only", "verify-mismatch"] as const)(
+  "requires count, receipt, request key and verified state after execution (%s)", async outcome => {
+    const f = await inspectedRequest(), click = await f.approve();
+    const original = fetch;
+    vi.stubGlobal("fetch", async (...args: Parameters<typeof fetch>) => {
+      const res = await (await original(...args)).json() as Record<string,unknown>;
+      if (res.phase === "execute") {
+        if (typeof outcome === "string") throw Error("lost response");
+        return Response.json({...res, affectedCount:outcome});
+      }
+      return Response.json({...res, ...(outcome === "verify-mismatch" ? {affectedCount:0} :
+        outcome === "missing" ? {receiptId:undefined} :
+        outcome === "business-only" ? {affectedCount:undefined} : {})});
+    });
+    await f.rt.handleCardAction(click);
+    const id = click.value.proposalId;
+    expect(f.rt.proposals.read()[id]?.state).toBe("unknown");
+    const recovered = new GroupPolicyRuntime(f.options);
+    await recovered.answer(f.message("/group-check "+id, a), topic);
+    if(outcome==="verify-mismatch") {
+      vi.stubGlobal("fetch",original);
+      expect(await recovered.answer(f.message("/group-check "+id,a),topic)).toContain("影响数量");
+      expect(f.phases.filter(x=>x==="verify")).toHaveLength(1);
+    }
+    expect(recovered.proposals.read()[id]?.state).toBe(outcome==="recovered"?"verified":"unknown");
+    expect(f.phases.filter(p=>p==="execute")).toHaveLength(1);
+    if (typeof outcome === "number") expect(f.phases).not.toContain("verify");
+  },
+);
+
 it("pins files and blocks undeclared changes, unsafe modes and unreviewed upgrades", () => {
   const f = fixture(),
     x = f.publish();
@@ -213,6 +340,38 @@ it("pins files and blocks undeclared changes, unsafe modes and unreviewed upgrad
   expect(f.dir.effective(grant, a).size).toBe(0);
   fs.chmodSync(path.join(x.dir, "SKILL.md"), 0o644);
   expect(() => computePackageDigest(x.dir)).toThrow();
+});
+it("explains stale grants without reconciling or sending cards during a management read",async()=>{
+  const f=fixture();
+  f.publish("repair",true,{processingRequest:{expectedCount:1}});
+  await f.rt.handleCardAction(await f.proposal());
+  const current=f.dir.catalog.get("repair")!;
+  expect(f.rt.management()?.[0]?.expectedCount).toBe(1);
+  expect(f.rt.summary()?.[0]?.bindings?.[a]?.[0]).toMatchObject({id:"repair",version:"v1",epoch:1});
+  f.dir.catalog.publish(current.dir,current.digest);
+  const read=f.rt.summary()?.[0]!;
+  expect(read.bindings?.[a]?.[0]?.reason).toContain("重新核对");
+  expect(read.users.find(x=>x.id===a)?.effective).toEqual([]);
+  expect(f.rt.management()?.[0]?.epoch).toBe(2);
+  expect(f.sendPrivateCard).not.toHaveBeenCalled();
+});
+it("lists shared operations for skill details without enumerating users, host jobs or private tools",async()=>{
+  const f=fixture();
+  f.publish("repair",true,{processingRequest:{expectedCount:1}});
+  f.publish("private",false,{visibility:"owner_private",displayName:"私密排查"});
+  await f.rt.handleCardAction(await f.proposal());
+  fs.writeFileSync(path.join(f.root,"config.yaml"),JSON.stringify(f.config));
+  const local=new LocalTaskManager({dataDir:f.root,home:f.root,platform:"darwin",run:vi.fn(()=> "")});
+  const list=vi.spyOn(local,"list"),token="fixture";
+  const app=createManagementApp({dataDir:f.root,store:new ConfigStore({dataDir:f.root}),token,local,
+    runbooks:new ManagedRunbooks(f.root),groups:f.rt});
+  const get=(extra?:Record<string,string>)=>app.request("/v1/management/shared-operations",{headers:{authorization:"Bearer "+token,...extra}});
+  expect((await get({"x-codebridge-run-id":"demo"})).status).toBe(403);
+  const result=await get(),raw=await result.text();
+  expect(result.status,raw).toBe(200);
+  expect(JSON.parse(raw).items).toEqual([expect.objectContaining({id:"repair",expectedCount:1,enabledGroups:1})]);
+  expect(raw).not.toMatch(/ou_example|oc_example|私密排查|audit|credential/);
+  expect(list).not.toHaveBeenCalled();
 });
 it("keeps private listings private, refuses invalid batches and ambiguous scopes", async () => {
   const f = fixture();
@@ -1328,6 +1487,41 @@ it("only sends the latest approved public text once, to the original message and
   expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ source: source.messageId, requester: a, text: "请重新尝试。" }));
   expect(restarted.proposals.read()[id]).toMatchObject({ state: "verified", feedbackDelivered: true });
   expect(f.finishCards).toHaveBeenLastCalledWith([send.messageId], "已反馈至原群并结案。");
+});
+
+it("assigns the exact linked issue to its group owner and projects closure without private details",async()=>{
+  const {f,source,draft,click}=await personalCase();
+  expect(f.rt.caseAssignment(chat,[source.messageId])).toBe("active");
+  expect(f.rt.caseAssignment("oc_other",[source.messageId])).toBeUndefined();
+  expect(f.rt.caseAssignment(chat,["om_unrelated"])).toBeUndefined();
+  await draft("仅测试私聊内容");
+  const records=f.rt.followups();
+  expect(records.find(row=>row.source?.message===source.messageId)?.event.approval).toContain("回群");
+  expect(JSON.stringify(records)).not.toContain("仅测试私聊内容");
+  await f.rt.handleCardAction(click(1));
+  const restarted=new GroupPolicyRuntime(f.options);
+  expect(restarted.caseAssignment(chat,[source.messageId])).toBe("closed");
+  expect(restarted.followups().find(row=>row.source?.message===source.messageId)?.event)
+    .toMatchObject({manualClosure:true, delivery:"仅结案，未发群消息"});
+  f.config.feishu.appId="cli_other";
+  expect(restarted.caseAssignment(chat,[source.messageId])).toBeUndefined();
+  expect(restarted.followups()).toEqual([]);
+});
+
+it("keeps a live case actionable after only the reply card expires", async () => {
+  const {f,source,draft}=await personalCase();
+  const current=()=>f.rt.followups().find(row=>row.source?.message===source.messageId)!.event;
+  const deadline=current().deadline!;
+  await draft();
+  const previewDeadline=current().deadline!;
+  expect(previewDeadline).toBeLessThan(deadline);
+  const time=vi.spyOn(Date,"now").mockReturnValue(previewDeadline+1);
+  try {
+    expect(current()).toMatchObject({deadline,approval:"回群预览已过期，请重新生成",outcome:"尚未结案",actionNeeded:true});
+    expect(f.rt.caseAssignment(chat,[source.messageId])).toBe("active");
+    time.mockReturnValue(deadline+1);
+    expect(current().outcome).toBe("已失效或已取消");
+  } finally {time.mockRestore();}
 });
 
 it("cancels a preview without closing, and closes silently on a fresh click", async () => {

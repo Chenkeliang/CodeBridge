@@ -21,8 +21,25 @@ export interface RunAttachment {
   dataBase64: string;
 }
 
+/** Public metadata only. Launch commands and environment stay on Runner. */
+export interface AcpInstanceInfo {
+  agentId: string;
+  displayName: string;
+  revision: string;
+  enabled: boolean;
+  cwd: string;
+  status: "unverified" | "ready" | "failed" | "changed" | "disabled";
+  features: string[];
+  models?: string[];
+  checkedAt?: string;
+  reason?: string;
+}
+
 export interface RunRequest {
   runId: string;
+  acpInstance?: { revision: string; actor: string; sessionId: string };
+  slackPersonal?: boolean;
+  slackAgentRevision?: string;
   /** Never supply the host control plane to a delegated Feishu run. */
   delegated?: true;
   scheduledTask?: true;
@@ -204,7 +221,7 @@ export interface ChannelSessionMessage {
   effort?: string;
   permissionMode?: string;
   inputs?: Record<string, unknown>;
-  actorRef?: { channel: "feishu" | "telegram"; id: string };
+  actorRef?: { channel: "feishu" | "telegram" | "slack"; id: string };
   replyContext?: ChannelReplyContext;
   attachments?: RunAttachment[];
   idempotencyKey?: string;
@@ -315,6 +332,8 @@ export interface ChannelDeliveryRow {
 }
 
 export interface ChannelSessionIngress {
+  /** Read-only list of approved local instances, for trusted private chats only. */
+  localAgents?(): readonly string[];
   submit(message: ChannelSessionMessage): Promise<ChannelSubmitReceipt>;
   listRuntimeApprovals?(runId: string): Promise<ChannelRuntimeApproval[]>;
   resolveRuntimeApproval?(
@@ -383,6 +402,8 @@ export interface DoctorResult {
 
 export interface RunContext {
   runId: string;
+  acpInstance?: NonNullable<RunRequest["acpInstance"]> & { agentId: string };
+  slackPersonal?: boolean;
   cwd: string;
   prompt: string;
   attachments?: LocalMediaPath[];

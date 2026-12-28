@@ -71,6 +71,8 @@ export const CapabilityPackageSchema = z
     allowedConfirmations: z.array(mode).min(1),
     defaultConfirmation: mode,
     requirePrivatePreview: z.boolean().default(false),
+    // Opt in per reviewed operation. Absence preserves the digest of existing packages.
+    processingRequest: z.object({ expectedCount: z.number().int().positive().safe() }).strict().optional(),
     proposalTtlSec: z.number().int().positive().max(300).default(300),
     inputSchema: z.record(z.unknown()),
     adapter: z.discriminatedUnion("kind", [
@@ -126,6 +128,8 @@ export const CapabilityPackageSchema = z
       m.inputSchema.additionalProperties !== false ||
       m.sideEffects !== (m.risk === "production_write") ||
       !m.allowedConfirmations.includes(m.defaultConfirmation) ||
+      (m.processingRequest && (m.visibility !== "group" || !m.sideEffects ||
+        !m.requirePrivatePreview || !phases.has("inspect"))) ||
       m.allowedConfirmations.some((c) => (c === "none") === m.sideEffects) ||
       (!m.sideEffects && (m.requirePrivatePreview || phases.size !== 1 || !phases.has("inspect"))) ||
       (m.sideEffects && (!phases.has("preview") || !phases.has("execute") || !phases.has("verify"))) ||

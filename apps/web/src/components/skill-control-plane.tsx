@@ -21,7 +21,9 @@ import {
 } from "@/components/icons";
 import { BrandAgentIcon } from "@/components/brand-agent-icon";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { api } from "@/lib/api";
+import { api, request } from "@/lib/api";
+import type { ManagedChannel } from "@codebridge/core";
+import { useTaskResource } from "./task-ui";
 import type {
   SkillAgentId,
   SkillCatalogEntry,
@@ -331,13 +333,40 @@ function SkillDistribution({ skill, agents, detailed = false }: DistributionProp
   </div>;
 }
 
+// Links are local Skill metadata only. They never select a tool or alter a group grant.
+function operationLinks(skill: SkillCatalogEntry) {
+  return [...new Set(skill.tags.flatMap(tag => /^operation:([a-zA-Z][\w.-]{0,95})$/.exec(tag)?.slice(1) ?? []))];
+}
+
+type SharedOperation = NonNullable<ManagedChannel["catalog"]>[number] & { enabledGroups:number };
+const sharedOperations=()=>request<{items:SharedOperation[]}>("/v1/management/shared-operations");
+function SharedOperations({ ids }: { ids: string[] }) {
+  const { data, loading, error, reload } = useTaskResource(sharedOperations, false);
+  if (loading) return <p role="status">正在核对操作目录…</p>;
+  if (error) return <button type="button" className={actionClass(false)} onClick={()=>void reload()}>目录暂不可用，重新读取</button>;
+  return <ul className="grid gap-2">{ids.map(id=>{
+    const item = data?.items.find(c=>c.id===id && c.visibility==="group");
+    return <li className="rounded-lg border border-line p-3 text-xs leading-5" key={id}>
+      <strong className="break-all">{item?.name ?? id}</strong>
+      {item ? <>
+        <p>{item.version} · {item.adapter?.toUpperCase() ?? "未核实"} · {item.risk==="read_only"?"只读":"受控写入"}</p>
+        {item.summary && <p className="text-muted">{item.summary}</p>}
+        {item.expectedCount && <p>须本人引用核查结果申请处理，再私聊审批。</p>}
+        <p>{item.status==="published" ? "已上架 · "+item.enabledGroups+" 个群有有效授权" :
+          item.status==="disabled" ? "已停用" : "已变化，请重新审核"}</p>
+      </> : <p>未找到对应群操作，请核对目录和操作编号。</p>}
+    </li>;
+  })}</ul>;
+}
+
 function SkillCard({ skill, agents, onSelect }: DistributionProps & { onSelect: (skill: SkillCatalogEntry) => void }) {
+  const operations = operationLinks(skill);
   const issueCount = skill.targets.filter((target) => target.state === "conflict" || target.state === "broken").length
     + (skill.can_apply ? 0 : 1);
   return <button className="resource-skill" aria-haspopup="dialog" onClick={() => onSelect(skill)} type="button">
     <span className="resource-icon"><BookOpen size={18}/></span>
     <span className="cb-skill-copy" title={SOURCE_LABELS[skill.source_kind]+" · "+shortPath(skill.source_path)}>
-      <strong>{skill.name}</strong>
+      <strong>{skill.name}{operations.length>0 && <span className="ml-2 text-xs text-muted">关联操作 {operations.length}</span>}</strong>
       <small>{skill.description || SOURCE_LABELS[skill.source_kind] + " · " + shortPath(skill.source_path)}</small>
     </span>
     <StatePill issue={issueCount>0} label={issueCount ? `${issueCount} 项异常` : globalStateLabel(skill.global_state)}/>
@@ -410,6 +439,15 @@ function SkillDrawer({ skill, agents, previewing, error, onClose, onPreview }: D
     <header className={cn("flex min-h-[72px] items-center justify-between border-b px-5", "border-line")}><h2 className="font-brand text-sm">Skill 详情</h2><button aria-label="关闭 Skill 详情" disabled={!!previewing} className={iconButtonClass()} onClick={onClose} type="button"><X className="size-4" /></button></header>
     {error && <p className="resource-error" role="alert">{error}</p>}
     <div className="min-h-0 flex-1 overflow-y-auto p-5"><div className="flex items-center gap-3"><span className={cn("grid size-11 place-items-center rounded-md border", "bg-surface-soft border-line-strong text-muted")}><BookOpen className="size-5" /></span><div className="min-w-0"><h3 className="truncate text-base font-semibold">{skill.name}</h3><p className={cn("truncate font-mono text-xs", "text-faint")}>{SOURCE_LABELS[skill.source_kind]} · {globalStateLabel(skill.global_state)}</p></div></div><p className={cn("my-5 text-xs leading-6", "text-muted")}>{skill.description || "未提供说明"}</p><div className="mb-5 flex flex-wrap gap-2">{!managed && skill.ownership !== "native_managed" && <button className={actionClass(true)} disabled={!skill.can_apply || previewing !== null} onClick={() => onPreview("adopt")} type="button">纳管 Skill</button>}{managed && <button className={actionClass(true)} disabled={!skill.can_apply || previewing !== null} onClick={() => onPreview("global_state")} type="button">{skill.global_state === "enabled" ? "全局停用" : "全局启用"}</button>}{managed && <button className={actionClass(false)} disabled={previewing !== null} onClick={() => onPreview("unmanage")} type="button">取消纳管</button>}</div>
+      <DetailSection title="共享操作">
+        {operationLinks(skill).length>0 ? <SharedOperations ids={operationLinks(skill)}/> :
+          <p className="text-xs">尚未关联共享操作。</p>}
+        <p className="my-2 text-xs leading-5 text-muted">关联仅用于查找。分发技能不会开放工具，成员可用范围请在「协作管理 → 群组授权」核对。</p>
+        <details className="text-xs leading-5"><summary>怎样关联已审核的操作？</summary>
+          <p>在本机技能的 SKILL.md 文件头合并以下标签，将示例编号换成「能力目录」内的操作编号，再刷新技能列表。</p>
+          <code className="break-all">tags: [operation:example.inspect, operation:example.repair]</code>
+        </details>
+      </DetailSection>
       <DetailSection title="Agent 分发">
         <SkillDistribution skill={skill} agents={agents} detailed/>
         <p className="mt-2 text-xs leading-5 text-muted">这里显示上次扫描的目录状态。已运行的 Agent 可能需要重新加载。</p>

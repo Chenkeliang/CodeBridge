@@ -253,7 +253,7 @@ export function createChannelSessionIngress(
     surfaceMessageId?: string,
     messageId?: string,
   ): Promise<ChannelDeliveryRow[]> => {
-    const response = await app.request(
+    const response = await channelRequest(app,
       `/v1/deliveries?channel=${encodeURIComponent(channel)}`
         + (surfaceMessageId !== undefined ? `&surface_message_id=${encodeURIComponent(surfaceMessageId)}` : "")
         + (messageId !== undefined ? `&message_id=${encodeURIComponent(messageId)}` : ""),
@@ -270,7 +270,7 @@ export function createChannelSessionIngress(
     turnId: string,
     owner: string,
   ): Promise<boolean> => {
-    const response = await app.request(
+    const response = await channelRequest(app,
       `/v1/deliveries/${encodeURIComponent(turnId)}/claim`,
       {
         method: "POST",
@@ -292,7 +292,7 @@ export function createChannelSessionIngress(
     surfaceMessageId: string,
     surfaceCardId?: string,
   ): Promise<boolean> => {
-    const response = await app.request(
+    const response = await channelRequest(app,
       `/v1/deliveries/${encodeURIComponent(turnId)}/ack`,
       {
         method: "POST",
@@ -316,7 +316,7 @@ export function createChannelSessionIngress(
     turnId: string,
     owner: string,
   ): Promise<boolean> => {
-    const response = await app.request(
+    const response = await channelRequest(app,
       `/v1/deliveries/${encodeURIComponent(turnId)}/complete`,
       {
         method: "POST",

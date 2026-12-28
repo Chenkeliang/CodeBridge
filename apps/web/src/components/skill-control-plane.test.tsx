@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SkillCatalogSnapshot } from "@/lib/types";
 
 const apiMock = vi.hoisted(() => ({
+  management: vi.fn(),
   skills: vi.fn(),
   pickSkillSource: vi.fn(),
   previewSkillAssignment: vi.fn(),
@@ -14,7 +15,7 @@ const apiMock = vi.hoisted(() => ({
   applySkillPlan: vi.fn(),
 }));
 
-vi.mock("@/lib/api", () => ({ api: apiMock }));
+vi.mock("@/lib/api", () => ({ api: apiMock,request:apiMock.management }));
 
 import { SkillControlPlanePage } from "./skill-control-plane";
 
@@ -126,6 +127,28 @@ beforeEach(() => {
 });
 
 describe("SkillControlPlanePage", () => {
+  it("looks up only explicit operation tags and never grants or exposes owner-only actions",async()=>{
+    const linked=structuredClone(snapshot);
+    linked.skills[0]!.tags=["operation:sample.read","operation:sample.write","operation:sample.write","operation:secret","operation:!bad"];
+    apiMock.skills.mockResolvedValue(linked);
+    apiMock.management.mockResolvedValue({items:[
+      {id:"sample.read",name:"查受阻原因",version:"v1",status:"published",adapter:"cli",risk:"read_only",visibility:"group",enabledGroups:1},
+      {id:"sample.write",name:"提交修复",version:"v2",status:"disabled",adapter:"http",risk:"production_write",visibility:"group"},
+      {id:"secret",name:"隐藏的私聊操作",visibility:"owner_private"},
+    ]});
+    const view=await renderPage();
+    expect(apiMock.management).not.toHaveBeenCalled();
+    await act(async()=>click(view.host,linked.skills[0]!.name));
+    expect(apiMock.management).toHaveBeenCalledWith("/v1/management/shared-operations");
+    const dialog=view.host.querySelector("dialog")!;
+    expect(dialog.textContent).toContain("查受阻原因");
+    expect(dialog.textContent).toContain("1 个群有有效授权");
+    expect(dialog.textContent).toContain("已停用");
+    expect(dialog.textContent).not.toContain("隐藏的私聊操作");
+    expect(apiMock.applySkillPlan).not.toHaveBeenCalled();
+    act(()=>view.root.unmount());
+    view.host.remove();
+  });
   it("uses named Agent delivery states on cards and keeps the full package revision in details", async () => {
     const view = await renderPage();
     const first = view.host.querySelector(".resource-skill")!;

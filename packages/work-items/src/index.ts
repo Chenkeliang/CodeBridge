@@ -616,7 +616,7 @@ export class SqliteEventStore {
 
   /** Live channel turns only. Imported history and automatic task submissions are not new user messages. */
   workbenchActivity(since: string, until: string): import("@codebridge/core").WorkbenchActivity {
-    const result = { web: 0, feishu: 0, telegram: 0, other: 0 };
+    const result: import("@codebridge/core").WorkbenchActivity = { web: 0, feishu: 0, telegram: 0, other: 0 };
     // Drive the join from the much smaller runtime table. The existing session index
     // excludes dormant sessions before SQLite examines the JSON for the requested window.
     const rows = this.database.prepare(`SELECT
@@ -635,6 +635,10 @@ export class SqliteEventStore {
         )
       GROUP BY channel`).all(since, since, until);
     for (const { channel, total } of rows) {
+      if (channel === "slack") {
+        result.slack = Number(total);
+        continue;
+      }
       const key = channel === "web" || channel === "feishu" || channel === "telegram" ? channel : "other";
       result[key] += Number(total);
     }

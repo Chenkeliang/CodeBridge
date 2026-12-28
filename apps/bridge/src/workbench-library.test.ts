@@ -253,6 +253,13 @@ describe("Workbench library", () => {
       telegram: 1,
       other: 0,
     });
+    for (const [index,channel] of ["slack","slack","unclassified"].entries()) {
+      insert.run("live-" + index, session.id, 10 + index, "queued", JSON.stringify({actorRef:{channel}}), now);
+    }
+    insert.run("turn_import_slack", session.id, 15, "queued", JSON.stringify({actorRef:{channel:"slack"}}), now);
+    expect(await (await request("workbench/activity?days=1", "GET")).json()).toEqual({
+      web: 2, feishu: 1, telegram: 1, slack: 2, other: 1,
+    });
     expect((await request("workbench/activity?days=2", "GET")).status).toBe(400);
   });
 });

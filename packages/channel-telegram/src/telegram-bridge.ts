@@ -236,6 +236,7 @@ export class TelegramBridge {
       return;
     }
     const slash = await handleSlashCommand({
+      localAgents: isPrivate && isAdmin && !message.from?.is_bot ? this.sessionIngress?.localAgents : undefined,
       chatId,
       topicId,
       senderId,

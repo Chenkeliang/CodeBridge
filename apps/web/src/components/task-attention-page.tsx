@@ -10,6 +10,64 @@ import { TaskError, TaskSelect, taskDate, useTaskResource } from "@/components/t
 
 const labels = { runtime_approval: "执行步骤审批", agent_permission: "Agent 权限请求", paused_queue: "暂停的队列", failed_run: "执行未完成", task_delivery: "结果投递问题" };
 const icons = { runtime_approval: ShieldCheck, agent_permission: MessageCircleQuestion, paused_queue: CirclePause, failed_run: TriangleAlert, task_delivery: Send };
+const sourceLabel = {case:"接管",operation:"受控操作",personal:"个人助手",alert:"告警",task:"自动化"};
+const observedAt=(at:number)=>taskDate(new Date(at).toISOString());
+
+function FollowupPanel({onOpenTask,onOpenSession,onPersonal}:Pick<AttentionProps,"onOpenTask"|"onOpenSession"|"onPersonal">) {
+  const [offset,move]=useState(0), [problem,setProblem]=useState("");
+  const resource=useTaskResource(useCallback(async()=>({...await api.followups(offset),offset}),[offset]),false);
+  const page=resource.data?.offset===offset&&!resource.error?resource.data:undefined;
+  return <section aria-label="关联事项" className="resource-panel resource-panel-body grid gap-3">
+    <header className="flex flex-wrap items-center justify-between gap-2">
+      <h2 className="font-brand text-base">事项跟进{page?" · "+page.total:""}</h2>
+      <Button variant="ghost" size="sm" disabled={resource.loading} onClick={()=>void resource.reload()}>刷新跟进</Button>
+    </header>
+    <p className="text-xs text-muted">按原消息关联，仅在本机显示。发送回执不代表对方已读。</p>
+    <TaskError message={resource.error||problem}/>
+    {page?.issues.map(issue=><TaskError key={issue} message={issue}/>)}
+    {resource.loading&&<p role="status">读取本机跟进记录…</p>}
+    {page&&!page.items.length&&<p>{page.issues.length?"部分来源不可用，请刷新核对。":"当前没有跟进记录。"}</p>}
+    {page?.items.map(item=>{
+      const recent=item.events[0]!;
+      const primary=item.events.find(e=>e.manualClosure && (e.kind==="case" || e.kind==="alert"))??
+        item.events.find(e=>e.actionNeeded)??recent;
+      return <details className="resource-disclosure" key={item.ref}>
+        <summary>
+          <span className="break-words text-sm">{primary.title} · {primary.outcome}</span>
+          <span className="text-xs text-muted">{[...new Set(item.events.map(e=>sourceLabel[e.kind]))].join(" / ")} · {observedAt(recent.at)}</span>
+        </summary>
+        <ol className="divide-y divide-line px-4">
+          {item.events.map((event,index)=><li className="grid gap-2 py-4 text-xs" key={event.kind+index}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <strong className="text-sm">{sourceLabel[event.kind]} · {event.owner}</strong>
+              <span className="break-words">{event.title}</span>
+              <span className="text-muted">{observedAt(event.at)}</span>
+            </div>
+            <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{[
+              ["执行",event.execution],["核验",event.verification],["投递",event.delivery],["事项",event.outcome],
+            ].map(([label,value])=><div key={label}><dt className="mb-1 text-muted">{label}</dt><dd>{value}</dd></div>)}</dl>
+            {event.approval&&<p>{event.approval}</p>}
+            {event.manualClosure&&<p>保留人工决定，后续观察仅作记录。</p>}
+            {event.deadline&&<p>截止时间 {observedAt(event.deadline)}</p>}
+            {event.nextCheck&&<p>下次检查 {observedAt(event.nextCheck)}</p>}
+            <div className="flex flex-wrap gap-2">
+              {event.taskId&&<Button size="sm" variant="outline" onClick={()=>onOpenTask(event.taskId!,event.attemptId)}>查看计划与记录</Button>}
+              {event.kind==="personal"&&onPersonal&&<Button size="sm" variant="outline" onClick={onPersonal}>查看个人助手</Button>}
+              {event.sessions?.map((session,i)=><Button key={session.turnId} size="sm" variant="outline" onClick={()=>{
+                setProblem("");
+                void onOpenSession(session.sessionId).catch(()=>setProblem("会话已不可用，请核对原始记录。"));
+              }}>打开{event.sessions!.length>1?(i===0?"原始":"跟进"):"关联"}会话</Button>)}
+            </div>
+          </li>)}
+        </ol>
+      </details>;
+    })}
+    {page&&(offset>0||page.nextOffset!==null)&&<div className="flex gap-2">
+      <Button size="sm" variant="outline" disabled={!offset} onClick={()=>move(Math.max(0,offset-30))}>上页记录</Button>
+      <Button size="sm" variant="outline" disabled={page.nextOffset===null} onClick={()=>move(page.nextOffset!)}>下页记录</Button>
+    </div>}
+  </section>;
+}
 export interface AttentionListPosition {
   kind: TaskAttentionItem["kind"] | "";
   offset: number;
@@ -34,6 +92,7 @@ function matches(item: TaskAttentionItem, original: TaskAttentionItem) {
 }
 
 export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpenSession, onOpenTask, onPending, onPersonal, personalDue }: AttentionProps) {
+  const [tracking, showTracking] = useState(false);
   const [kind, setKind] = useState<AttentionListPosition["kind"]>(initialPosition?.kind ?? "");
   const [offset, setOffset] = useState(initialPosition?.offset ?? 0);
   const [selected, select] = useState(initialPosition ? undefined : initialItem);
@@ -150,6 +209,9 @@ export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpe
         <p>需要你确认的操作和未完成的结果。{page && <span className="attention-count">{page.total} 项</span>}</p>
       </div>
       <div className="resource-actions">
+        <Button size="sm" variant="outline" aria-expanded={tracking} onClick={()=>showTracking(!tracking)}>
+          <Inbox size={15}/>{tracking ? "收起跟进" : "事项跟进"}
+        </Button>
         {onPersonal && <Button size="sm" variant="secondary" onClick={onPersonal}><MessageCircleQuestion size={15}/>个人工作助手
           {!!personalDue && <span className="attention-count">{personalDue}</span>}</Button>}
         <Button ref={refresh} aria-label="刷新待处理" onClick={() => void resource.reload()} size="sm" variant="outline">
@@ -158,6 +220,7 @@ export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpe
       </div>
     </header>
     <div className="resource-content grid gap-4">
+      {tracking && <FollowupPanel onOpenTask={onOpenTask} onOpenSession={onOpenSession} onPersonal={onPersonal}/>}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="w-full sm:w-56">
           <TaskSelect label="待处理类型" value={kind} onChange={value => { setKind(value as AttentionListPosition["kind"]); setOffset(0); }}

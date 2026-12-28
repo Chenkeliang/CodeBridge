@@ -176,7 +176,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
     return () => { live = false; };
   }, [load]);
 
-  const agentCards = agents.filter((agent) => agent.setup_manifest);
+  const agentCards = agents.filter((agent) => agent.setup_manifest || agent.instance);
   const effectiveDefaultAgent = agents.find((agent) => agent.agent_id === effectiveDefaultAgentId) ?? null;
   const savedDefaultUnavailable = Boolean(defaultAgentId && defaultAgentId !== effectiveDefaultAgentId);
 
@@ -417,11 +417,24 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
           </span>
         </div>
       </div>
+      <details className="resource-disclosure">
+        <summary><span className="text-sm font-semibold text-ink">添加本机 ACP Agent</span><ChevronDown className="size-4"/></summary>
+        <div className="grid gap-3 text-sm leading-6 text-muted">
+          <p>可接入已安装、支持 ACP 标准输入输出的程序。先在目标项目的本机终端预览启动项。替换示例里的程序路径和参数。</p>
+          <code className="whitespace-pre-wrap break-all rounded-lg bg-surface-soft p-3 font-mono text-xs text-ink">codebridge-runner acp register acp-local --name "Local ACP" --cwd "$PWD" -- /absolute/path/to/agent acp</code>
+          <p>源码版可将开头的 codebridge-runner 换为本机编译的 Runner 入口。程序使用本机账号，可访问文件和网络。只登记可信程序。核对预览后在分隔符 <code>--</code> 前加入 <code>--approve</code> 和完整修订值，重新运行。</p>
+          <p>在这里刷新列表，再点新实例的「检测连接」进行协议握手。刷新列表不会启动新增程序。需要登录时请在该实例的专用环境中完成。</p>
+          <button type="button" disabled={agentAction !== null} onClick={()=>void detectAllAgents()} className="w-fit rounded-lg border border-line-strong px-3 py-2 text-ink hover:bg-surface-soft">刷新已登记实例</button>
+        </div>
+      </details>
       <div className="cb-agent-cards">
         {!agentCards.length && <p className="p-8 text-center text-sm text-muted">还没有可管理的 Agent。请检查 Runner 连接并重新检测。</p>}
         {agentCards.map((agent) => {
           const setup = agent.setup;
-          const manifest = agent.setup_manifest as AgentSetupManifest;
+          const manifest: AgentSetupManifest = agent.setup_manifest ?? {
+            agent_id:agent.agent_id, display_name:agent.display_name, adapter:"acp", install_strategies:[],
+            configuration_owner:"agent", supports_managed_configuration:false,
+          };
           const isSavedDefault = defaultAgentId === agent.agent_id;
           const isEffectiveDefault = effectiveDefaultAgentId === agent.agent_id;
           const busy = agentAction?.id === agent.agent_id;
@@ -433,6 +446,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
               <div className="min-w-0">
                 <div className={cn("flex flex-wrap items-center gap-2", "text-ink")}>
                   <span className="text-base font-semibold tracking-tight">{manifest.display_name}</span>
+                  {agent.instance && <Badge>本机 ACP</Badge>}
                   {isSavedDefault && !isEffectiveDefault && <Badge>默认不可用</Badge>}
                   {!isSavedDefault && isEffectiveDefault && <Badge>当前生效</Badge>}
                 </div>
@@ -447,11 +461,13 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
                 <span data-state={agent.status}>{agent.status === "needs_setup" ? "尚未就绪" : setupRuntimeLabel(setup)}</span>
               </div>
               <div className="resource-agent-actions">
-                <button className="agent-detect" disabled={agentAction !== null} onClick={() => void detectAgent(agent)}
+                {agent.instance && <button className="agent-default" type="button" disabled={!agent.instance.enabled || agentAction !== null}
+                  onClick={()=>void detectAgent(agent)}>检测连接</button>}
+                {!agent.instance && <button className="agent-detect" disabled={agentAction !== null} onClick={() => void detectAgent(agent)}
                   aria-label={"重新检测 "+agent.display_name} title={"重新检测 "+agent.display_name} type="button">
                   <RefreshCw size={14} className={cn(agentAction?.kind==="detect" && (busy||agentAction.id==="*") && "motion-safe:animate-spin")}/>
                   <span>重新检测</span>
-                </button>
+                </button>}
                 <button className="agent-default" aria-pressed={isSavedDefault} aria-label={agent.display_name+(isSavedDefault?" 已设为默认":" 设为默认")}
                   disabled={!setup?.can_select_default || !!agentAction || isSavedDefault} onClick={() => void setDefault(agent)} type="button">
                   {busy&&agentAction.kind==="default"?<LoaderCircle size={14} className="motion-safe:animate-spin"/>:isSavedDefault&&<Check size={14}/>}
@@ -461,9 +477,16 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
             </div>
 
             <details className="resource-disclosure" open={!!diagnostic || !!agentErrors[agent.agent_id] || setup?.installation === "missing"}>
-              <summary>安装与配置<ChevronDown className="size-3.5" /></summary>
+              <summary>{agent.instance ? "实例与能力" : "安装与配置"}<ChevronDown className="size-3.5" /></summary>
               <div className="grid gap-3">
               <div className="text-xs leading-5 text-muted">
+                {agent.instance && <div className="mb-2 grid gap-2">
+                  <span className="break-all">批准的项目 · {agent.instance.cwd}</span>
+                  <span>协议声明 · {agent.instance.features.join(" / ") || "尚未取得可选能力"}</span>
+                  <span>上次检测 · {agent.instance.checkedAt ? new Date(agent.instance.checkedAt).toLocaleString() : "尚未检测"}</span>
+                  <span>如需停用，请在本机运行</span>
+                  <code className="break-all font-mono">codebridge-runner acp disable {agent.agent_id} --revision {agent.instance.revision}</code>
+                </div>}
                 <div>{manifest.configuration_owner === "codebridge" ? "CodeBridge 管理该 Agent 的配置入口。" : manifest.documentation_url ? "打开官方文档完成配置。" : "该 Agent 由自身配置入口管理。"}</div>
                 {manifest.configuration_path && <div className="break-all font-mono">{manifest.configuration_path}</div>}
                 {primaryStrategy && setup?.installation === "missing" && (
