@@ -212,6 +212,70 @@ class Tests(unittest.TestCase):
             db.commit()
             self.d.require_runtime_readers(self.runtime_release())
 
+    def test_named_accounts_need_capable_bridge_and_runner_even_when_paused(self):
+        repo = Path(__file__).resolve().parents[1]
+        self.plist.write_bytes(plistlib.dumps({"WorkingDirectory":str(repo)}))
+        self.config["nodePath"] = shutil.which("node")
+        config = self.data / "config.yaml"
+        config.write_text("botAccounts:\n  - { id: desk, provider: weixin, agentId: acp-local, credentialRef: private-reference }\n")
+        self.assertEqual(self.d.required_runtime_features(), {m.PAIRED_BOTS,m.ACP_INSTANCE})
+        self.assertNotIn("private-reference", json.dumps(self.d.runtime_config()))
+        with self.assertRaisesRegex(m.DeployError, m.PAIRED_BOTS):
+            self.d.require_runtime_readers(self.runtime_release(m.ACP_INSTANCE,m.SLACK_DM))
+        self.runtime_release(m.ACP_INSTANCE,m.PAIRED_BOTS)
+        with self.assertRaisesRegex(m.DeployError, "Runner cannot restore"):
+            self.d.require_runtime_readers(self.source, self.root/"prior-runner")
+        config.write_text("botAccounts: [{id: desk, provider: weixin, agentId: codex}, {id: desk, provider: slack, agentId: codex}]")
+        with self.assertRaisesRegex(m.DeployError, "cannot verify"):
+            self.d.require_runtime_readers(self.source)
+
+    def test_named_receipts_do_not_block_drain_except_actual_network_writes(self):
+        self.add_source_tables()
+        self.config["drainTimeoutSec"] = 0
+        journal = self.data / "bot-weixin-desk.sqlite"
+        with contextlib.closing(sqlite3.connect(journal)) as db:
+            db.executescript("""
+                CREATE TABLE inbox (state TEXT);
+                CREATE TABLE parts (state TEXT);
+                CREATE TABLE pairing (id TEXT);
+                INSERT INTO inbox VALUES('unknown');
+            """)
+        self.assertEqual(self.d.required_runtime_features(), {m.PAIRED_BOTS})
+        self.runtime_release(m.SLACK_DM)
+        with self.assertRaisesRegex(m.DeployError, m.PAIRED_BOTS):
+            self.d.drain(self.job)
+        self.runtime_release(m.PAIRED_BOTS)
+        with contextlib.closing(sqlite3.connect(self.data / "orchestration.sqlite")) as db:
+            db.execute("INSERT INTO channel_turn_delivery VALUES('delivering','2099-01-01',NULL,'bot-weixin-desk')")
+            db.commit()
+        self.d.drain(self.job)
+        with contextlib.closing(sqlite3.connect(journal)) as db:
+            db.execute("UPDATE inbox SET state='sending'")
+            db.commit()
+        with self.assertRaisesRegex(m.DeployError, "drain timed out"):
+            self.d.drain(self.job)
+        (self.data / "bot-wecom-alias.sqlite").symlink_to(journal)
+        with self.assertRaisesRegex(m.DeployError, "cannot verify"):
+            self.d.require_runtime_readers(self.source)
+
+    def test_named_channel_health_requires_exact_distinct_verified_bindings(self):
+        cfg = {"bots":[{"channel":"bot-weixin-desk","enabled":True,"agentId":"codex"},
+                       {"channel":"bot-wecom-work","enabled":False,"agentId":"codex"}]}
+        summary = {"total":2,"enabled":1,"ready":1,"attention":0}
+        live = dict(cfg["bots"][0],connected=True,bindingStored=True,installationVerified=True,
+                    paired={"user":"owner","dm":"dm"})
+        paused = dict(cfg["bots"][1],connected=False)
+        with patch.object(self.d, "runtime_config", return_value=cfg), patch.object(self.fake, "http") as http:
+            with self.assertRaisesRegex(m.DeployError, "invalid bot readiness"):
+                self.d.check_bot_connections("http://localhost", "fixture", None)
+            http.return_value = {"accounts":[paused,live]}
+            self.d.check_bot_connections("http://localhost", "fixture", summary)
+            for rows in ([live], [live,live], [live,dict(paused,connected=True)], [paused,dict(live,paired=None)],
+                         [paused,dict(live,agentId="another")], [paused,dict(live,installationVerified=False)]):
+                http.return_value = {"accounts":rows}
+                with self.assertRaises(m.DeployError):
+                    self.d.check_bot_connections("http://localhost", "fixture", summary)
+
     def test_slack_outbox_handoff_requires_compatible_reader_but_live_post_must_drain(self):
         self.add_source_tables()
         self.config["drainTimeoutSec"] = 0
@@ -787,6 +851,38 @@ class Tests(unittest.TestCase):
             self.runtime_release()
             with self.assertRaisesRegex(m.DeployError, "initial checkout"):
                 self.d.compatible(dict(self.job, initialSlack=observed, commit="candidate"), old)
+
+    def test_mutable_bootstrap_checks_the_live_paired_accounts_reader_independently(self):
+        self.config["localEnabled"] = True
+        self.runtime_release(m.SLACK_DM, m.PAIRED_BOTS)
+        entry = self.source / "apps/bridge/dist/cli.js"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("fixture")
+        old = {"ProgramArguments": ["/usr/bin/node", str(entry), "start"]}
+        self.plist.write_bytes(plistlib.dumps(old))
+        response = {"channels":[{"channel":x,"configured":False,"enabled":False,"connected":False}
+                                for x in ("feishu","telegram","slack")]}
+
+        def http(url, token, data=None):
+            if url.endswith("/deploy/readiness"):
+                return {"ok":True,"releaseId":"bootstrap","commit":"bootstrap"}
+            return response if url.endswith("/connections") else {"ok":True}
+
+        with patch.object(self.fake, "http", side_effect=http), patch.object(self.d, "drain") as drain:
+            self.d.publish(self.job)
+            drain.assert_not_called()
+            self.assertEqual(self.job["state"], "failed")
+            self.assertIs(self.job["initialSlack"], True)
+            self.assertIs(self.job["initialBots"], False)
+            self.assertIn("initial checkout", self.job["error"])
+            response["bots"] = {"total":0,"enabled":0,"ready":0,"attention":0}
+            observed = {}
+            self.assertIs(self.d.verify(bootstrap=observed), True)
+            self.assertEqual(observed, {"initialBots":True})
+            self.d.check_initial_channels(dict(observed, initialSlack=True), old)
+            self.runtime_release(m.SLACK_DM)
+            with self.assertRaisesRegex(m.DeployError, "initial checkout"):
+                self.d.check_initial_channels(dict(observed, initialSlack=True), old)
 
     def test_health_accepts_the_compiled_bridge_directory_with_slack_off(self):
         # The producer and consumer used to pass separate tests with incompatible

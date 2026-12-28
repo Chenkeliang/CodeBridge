@@ -533,6 +533,20 @@ git diff --cached --check
 
 维护中，Slack 对已配对的可信输入先落盘，暂停创建运行和新的对外发送。已经发出的请求仍须完成凭据核对。换版后只交给能读懂记录的版本。已确认取消且没有运行与发送凭据的队列项单独收尾，不把它当作投递成功。
 
+### 第二次增量 · 本机多机器人与 ACP 预设
+
+本节更新 D05 及上文单账号首版的数量限制。主飞书、Telegram、Slack 的身份、入口和权限保留。新账号通过 `bot-<provider>-<id>` 复用原有渠道字段，平台和账号都参与会话绑定、来源、防重和认领。每个附加账号单独选择已就绪的 Agent 修订和获准的项目目录。用户操作见[接入指南](../zh-CN/agent-and-channel-extensions.md)。
+
+| 入口 | 已实现的范围 | 验证方式 |
+| --- | --- | --- |
+| 工作台 | 管理多机器人、发起和确认本人配对、查看来源和处理状态 | 本机管理 API、隔离浏览器、模拟密钥存储 |
+| Runner | 固定启动预设、显式核对登记、专属 `/runs/paired-v1` 执行接口 | 本机模拟 ACP 子进程、旧入口拒绝、绑定修订变化 |
+| 飞书、Telegram、Slack | 保留主连接。附加账号仅接受已配对的私聊文字 | 原入口回归、伪造事件与双账号同源编号测试 |
+| 微信、企业微信、钉钉、Discord | 微信 iLink、智能机器人长连接、Stream、Gateway。默认关闭 | 模拟平台事件、认证、回执、断线、重启，不代表真实平台验收 |
+| 发布器 | `paired-bots-v1` 保护已有配置、未决消息与回退读取能力 | 临时目录和模拟发布，独立控制器需另行安装 |
+
+新增账号不参与团队授权、部署、原业务审批、原告警和专用发布者。每个账号的本地日志独立。操作系统文件、登录态和网络由宿主管理，不能由个人配对推导出多租户隔离。
+
 ## 12. 一手资料与取舍
 
 - [ACP 初始化](https://agentclientprotocol.com/protocol/initialization)、[会话建立与加载](https://agentclientprotocol.com/protocol/session-setup)、[通信方式](https://agentclientprotocol.com/protocol/transports)、[Agent 目录](https://agentclientprotocol.com/get-started/agents)支撑能力协商、本机 stdio 和候选选择。具体实现按仓库锁定 SDK 与真实握手取交集。

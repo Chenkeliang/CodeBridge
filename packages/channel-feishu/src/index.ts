@@ -1,4 +1,5 @@
 export * from "./access-doctor.js";
+export { openPrivateFeishu } from "./private-bot.js";
 export { FeishuBridge, runDoctor } from "./bridge.js";
 export type { DecisionView } from "./decision-card.js";
 export type {

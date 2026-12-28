@@ -1,3 +1,4 @@
+import { isPairedChannel } from "@codebridge/core";
 import { localWorkbench } from "./workbench-library.js";
 import { instanceAvailable, type AcpInstances } from "./acp-instances.js";
 import type { CapabilityRegistry } from "@codebridge/policy";
@@ -57,9 +58,9 @@ export function registerSessionRuntimeCommandRoutes(
     }
     if (delivery && origin !== "channel") return c.json({error:"native_delivery_required"},403);
     const actorRef = origin === "channel" ? channelActorRef(body.actor_ref) : undefined;
-    if ((delivery?.channel === "slack" || actorRef?.channel === "slack") &&
-        (origin !== "channel" || actorRef?.channel !== "slack" || delivery?.channel !== "slack"))
-      return c.json({error:"slack_origin_required"},403);
+    if ((isPairedChannel(delivery?.channel) || isPairedChannel(actorRef?.channel)) &&
+        (origin !== "channel" || delivery?.channel !== actorRef?.channel))
+      return c.json({error:delivery?.channel==="slack" ? "slack_origin_required" : "paired_origin_required"},403);
     const instance = options.instances?.get(session.agentId);
     if (instance && origin === "web" && !localWorkbench(c.req.raw)) return c.json({error:"local_management_only"},403);
     if (instance && (!instanceAvailable(instance, session.cwd) || origin === "channel" && (!actorRef || actorRef.id === "unknown")))
@@ -429,7 +430,7 @@ function channelActorRef(value: unknown): ChannelActorRef | undefined {
   if (!value || typeof value !== "object") return undefined;
   const actor = value as Record<string, unknown>;
   if (
-    (actor.channel !== "feishu" && actor.channel !== "telegram" && actor.channel !== "slack")
+    (actor.channel !== "feishu" && actor.channel !== "telegram" && !isPairedChannel(actor.channel))
     || typeof actor.id !== "string"
     || !actor.id.trim()
   ) {

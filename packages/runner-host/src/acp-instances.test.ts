@@ -248,6 +248,37 @@ it("the built Runner CLI previews, registers and disables without executing the 
   expect(calls()).toHaveLength(0);
 }, 30_000);
 
+it("pins each named bot to the paired wire protocol, actor and approved Agent without exposing controls",async()=>{
+  const { register, run, calls, app, runner, root, config, command }=fixture(false);
+  const { request, revision, probe }=await register("ask");
+  await probe();
+  const personalBot={channel:"bot-wecom-office" as const,actorId:"operator",agentRevision:revision};
+  const scoped={...request,personalBot,acpInstance:{...request.acpInstance!,actor:"bot-wecom-office:operator"}};
+  const raw=(url:string,body:unknown)=>app.request(url,{method:"POST",headers:{authorization:"Bearer test-only"},body:JSON.stringify(body)});
+  for (const [url,body] of [
+    ["/runs",scoped],["/runs/scoped-v1",scoped],["/runs/paired-v1",request],
+    ["/runs/paired-v1",{...scoped,personalBot:null}],["/runs/scoped-v1",{...scoped,personalBot:undefined}],
+    ["/runs/paired-v1",{...scoped,personalBot:{...personalBot,channel:"bot-telegram-other"}}],
+    ["/runs/paired-v1",{...scoped,personalBot:{...personalBot,actorId:"another"}}],
+    ["/runs/paired-v1",{...scoped,slackPersonal:true}],["/runs/paired-v1",{...scoped,delegated:true}],
+  ] as const) expect((await raw(url,body)).status).toBe(400);
+  expect((await run(scoped,{personalBot:{...personalBot,agentRevision:"0".repeat(64)}})).code).toBe(1);
+  expect((await run(scoped,{additionalDirectories:[root]})).code).toBe(1);
+  expect(calls()).toHaveLength(1);
+  expect((await run(scoped)).text).toBe("cancelled");
+  fs.symlinkSync(command,path.join(root,"opencode"));
+  vi.stubEnv("PATH",root);
+  const builtin={...scoped,acpInstance:undefined,sessionKey:{...request.sessionKey,backendId:"opencode"},
+    personalBot:{...personalBot,agentRevision:createHash("sha256").update(JSON.stringify(["opencode",config.backends.opencode])).digest("hex")}};
+  expect((await run(builtin)).text).toBe("cancelled");
+  expect(calls().every(c=>!c.controls.length && !(c.tools??0))).toBe(true);
+  expect(await runner.listPendingPermissions()).toHaveLength(0);
+  const routes:string[]=[];
+  vi.stubGlobal("fetch",async (url:string)=>{routes.push(String(url));return new Response(null,{status:404});});
+  await expect(run(scoped)).rejects.toThrow();
+  expect(routes).toEqual(["http://local.invalid/runs/paired-v1"]);
+},20000);
+
 it("never retries a scoped request at the old /runs route or retries a denied approval on the next request", async () => {
   const { runner, register, host, run, calls } = fixture();
   const wrong = await register("wrong");

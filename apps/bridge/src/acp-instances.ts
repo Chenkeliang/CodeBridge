@@ -1,3 +1,4 @@
+import { isBotChannel } from "@codebridge/core";
 import type { SessionTurnMessage } from "@codebridge/work-items";
 import type { AcpInstanceInfo, AppConfig, RunRequest } from "@codebridge/core";
 import type { AgentProfile } from "@codebridge/session-catalog";
@@ -102,7 +103,7 @@ export function resolveAcpRequest(input: {
       break;
     }
     case "slack": break; // Native binding and fresh membership are revalidated by SlackService.
-    default: throw Error("未知请求来源");
+    default: if (!isBotChannel(actor.channel)) throw Error("未知请求来源");
   }
   return {revision:instance.revision,actor:actor.channel+":"+actor.id,sessionId};
 }

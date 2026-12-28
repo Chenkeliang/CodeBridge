@@ -7,6 +7,10 @@ export type SlackMessage = {
   dm: string;
   user: string;
   ts: string;
+  /** Other transports keep the native message ID in ts and supply this separately. */
+  createdAt?: number;
+  /** Private reply handle. Never use for session selection or forward to a model. */
+  replyToken?: string;
   thread?: string;
   text: string;
 };
@@ -139,7 +143,8 @@ export async function postSlackText(fetchImpl: typeof fetch, token: string, dm: 
   }
 }
 
-export function slackReply(events: ChannelSessionEvent[], runId: string, secrets: string[]) {
+export function slackReply(events: ChannelSessionEvent[], runId: string, secrets: string[],
+  format: "slack" | "text" | "discord" | "wecom" | "weixin" = "slack") {
   const projector = createChannelStreamProjector({showThinking:false,emptyFinalText:"本次运行没有可显示的回复。"});
   for (const event of events) {
     if (event.runId !== runId) continue;
@@ -153,10 +158,14 @@ export function slackReply(events: ChannelSessionEvent[], runId: string, secrets
       }
       const parts: string[] = [];
       let part = "";
-      // Escape Slack's special entities even when parsing and rich text are disabled.
+      const max = format === "discord" || format === "weixin" ? 1900 : 3500;
+      let size = 0;
       for (const ch of text) {
-        const piece = ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : ch;
-        if (part.length + piece.length > 3500) {parts.push(part);part = "";}
+        const piece = format !== "slack" ? ch
+          : ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : ch;
+        const cost = format === "wecom" || format === "weixin" ? Buffer.byteLength(piece) : piece.length;
+        if (size + cost > max) { parts.push(part); part = ""; size = 0; }
+        size += cost;
         part += piece;
       }
       if (part) parts.push(part);

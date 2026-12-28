@@ -1,6 +1,11 @@
-import { Globe } from "@/components/icons";
+import { Globe, Boxes, MessageSquare, Zap, Radio, MessagesSquare } from "@/components/icons";
 
-export function ChannelIcon({ channel: id, size = 20 }: { channel: "feishu" | "telegram" | "web" | "slack"; size?: number }) {
+export function ChannelIcon({ channel: id, size = 20 }: { channel: "feishu" | "telegram" | "web" | "slack" | "bots" | "wecom" | "dingtalk" | "discord" | "weixin"; size?: number }) {
+  if (id === "bots") return <Boxes size={size}/>;
+  if (id === "weixin") return <MessagesSquare size={size}/>;
+  if (id === "wecom") return <MessageSquare size={size}/>;
+  if (id === "dingtalk") return <Zap size={size}/>;
+  if (id === "discord") return <Radio size={size}/>;
   if (id === "web") return <Globe size={size} color="var(--agnet-muted)" />;
   if (id === "slack") return (
     <svg aria-hidden="true" viewBox="0 0 24 24" width={size} height={size} fill="currentColor">

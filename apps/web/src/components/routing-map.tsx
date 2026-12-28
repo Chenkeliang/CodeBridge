@@ -143,7 +143,7 @@ export function RoutingMap({ left, right, onNode, theme, activeRun, paused, paus
                   onMouseEnter={() => highlight(key)}
                   onMouseLeave={() => highlight("")}
                 >
-                  {side === "channel" && (id === "feishu" || id === "telegram" || id === "slack" || id === "web") ? (
+                  {side === "channel" && (id === "feishu" || id === "telegram" || id === "slack" || id === "web" || id === "bots") ? (
                     <ChannelIcon channel={id} size={18} />
                   ) : (
                     <BrandAgentIcon agentId={id} className="size-[17px]" />

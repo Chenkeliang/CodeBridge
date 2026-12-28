@@ -34,14 +34,14 @@ export class ConnectionDirectory {
     if (!/^[a-z][a-z0-9-]*$/.test(id) || this.entries.has(id)) throw Error("渠道 ID 无效或重复");
     this.entries.set(id,entry);
   }
-  mount(app:Hono, revision:()=>string, snapshot:()=>unknown) {
+  mount(app:Hono, revision:()=>string, snapshot:()=>unknown, bots?:()=>import("@codebridge/core").BotSummary) {
     const entry=(name:string)=>{
       const channel=this.entries.get(name);
       if (!channel) throw new HTTPException(404,{message:"未知渠道"});
       return channel;
     };
     const root="/v1/management/connections";
-    app.get(root,c=>c.json({channels:[...this.entries].map(([channel,v])=>({channel,...v.metadata()}))}));
+    app.get(root,c=>c.json({channels:[...this.entries].map(([channel,v])=>({channel,...v.metadata()})),bots:bots?.()}));
     app.get(root+"/:channel",c=>c.json({ ...entry(c.req.param("channel")!).metadata(),revision:revision() }));
     app.on(["PUT","POST"],[root+"/:channel",root+"/:channel/:command"],async c=>{
       if(c.req.header("x-codebridge-run-id")) throw new HTTPException(403,{message:"请在本机管理页操作"});
@@ -163,6 +163,8 @@ export class SlackControl implements ChannelEntry {
     validate();
     const {appId,teamId,botId,appToken,botToken}=await this.verify(body);
     validate();
+    if (this.opts.store.get().botAccounts?.some(b=>b.provider==="slack" && b.appId===appId))
+      throw Error("该 Slack 应用已登记为附加机器人，请先移除对应账号。");
     const save=(field:"appToken"|"botToken",value:string)=>{
       if(before && !String(body[field]??"").trim()) return before[`${field}Ref`];
       // Stage in the inactive slot. Until config commits, both active references are untouched.

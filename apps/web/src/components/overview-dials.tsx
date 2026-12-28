@@ -113,6 +113,7 @@ export function ChannelShare({ counts, showSlack }: { counts: WorkbenchActivity;
   if (showSlack || counts.slack !== undefined) entries.push({
     name: "Slack", count: counts.slack ?? 0, color: "color-mix(in srgb, var(--dial-blue), var(--dial-pink))",
   });
+  if (counts.bots) entries.push({name:"机器人",count:counts.bots,color:"var(--cb-signal)"});
   const total = entries.reduce((sum, item) => sum + item.count, 0);
   const narrow = entries.length > 3;
   const stroke = narrow ? 24 : 31;

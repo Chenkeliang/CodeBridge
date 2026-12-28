@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { AcpInstances, resolveAcpRequest } from "./acp-instances.js";
 import { SlackControl } from "./connection-directory.js";
+import { BotAccounts } from "./bot-accounts.js";
 import { SlackService } from "./slack.js";
 import { readAlertIncidents } from "./alert-incidents.js";
 import { AgentTaskStore } from "./agent-task-store.js";
@@ -21,7 +22,7 @@ import { TelegramBridge } from "@codebridge/channel-telegram";
 import {
   ConfigStore,
   DEFAULT_BACKEND_PROFILES,
-  isSupportedAgentId,
+  isSupportedAgentId, isPairedChannel, isBotChannel,
   canonicalWorkspaceKey,
   DEFAULT_DATA_DIR,
   VERSION,
@@ -266,6 +267,7 @@ program
       token: config.runner.token,
     });
     let slack: SlackService | undefined;
+    let bots: BotAccounts | undefined;
     let recoveryReady = false;
     const instances = new AcpInstances(runnerClient, () => store.get());
     const collaboration = new FeishuCollaboration({
@@ -436,22 +438,33 @@ program
         const instance = resolveAcpRequest({instances,config:store.get(),backendId,cwd,sessionId:run.sessionId,
           turn,isHostOwner,telegramConversation:actor?.channel==="telegram" && turn?.acpRevision
             ? workItemStore.listDeliveries("telegram").find(row=>row.turnId===run.turnId)?.conversationId : undefined});
-        const personalSlack = actor?.channel === "slack";
-        if (personalSlack) {
-          const target=workItemStore.listDeliveries("slack").find(row=>row.turnId===run.turnId && row.runId===run.id);
-          if (!target || store.get().backends[backendId]?.type==="pi-sdk" || !await slack?.authorizeRun({
-            actorId:actor.id,agentId:backendId,cwd,conversationId:target.conversationId,replyToMessageId:target.replyToMessageId
-          })) throw Error("Slack 私聊绑定已失效或身份无法确认");
+        const paired = isPairedChannel(actor?.channel);
+        let personalBot:import("@codebridge/core").RunRequest["personalBot"];
+        if (actor && isPairedChannel(actor.channel)) {
+          const channel=actor.channel;
+          const service=channel==="slack" ? slack : bots?.get(channel);
+          const target=workItemStore.getTurnDelivery(run.turnId!);
+          if (!target || target.channel!==channel || target.runId!==run.id || target.sessionId!==run.sessionId ||
+              store.get().backends[backendId]?.type==="pi-sdk" || !await service?.authorizeRun({
+                actorId:actor.id,agentId:backendId,cwd,conversationId:target.conversationId,
+                replyToMessageId:target.replyToMessageId,text:turn?.text,
+              })) throw Error("私聊绑定已失效或身份无法确认");
+          if (isBotChannel(channel)) {
+            const agentRevision=bots?.revision(channel);
+            if (!agentRevision) throw Error("机器人绑定已失效");
+            personalBot={channel,actorId:actor.id,agentRevision};
+          }
         }
         const basePrompt =
           typeof latestMessage === "string" ? latestMessage : workItem.title;
-        const deploymentGuidance = temporary || personalSlack || instance ? "" : deployment.guidanceForRun(run.id, workItemStore);
+        const deploymentGuidance = temporary || paired || instance ? "" : deployment.guidanceForRun(run.id, workItemStore);
         const guidedPrompt = deploymentGuidance ? `${basePrompt}\n\n${deploymentGuidance}` : basePrompt;
         const prompt = guidedPrompt;
         const request = {
           runId: run.id,
           ...(temporary ? { delegated: true as const } : {}),
-          ...(personalSlack ? {slackPersonal:true,slackAgentRevision:store.get().slack?.agentRevision} : {}),
+          ...(actor?.channel==="slack" ? {slackPersonal:true,slackAgentRevision:store.get().slack?.agentRevision} : {}),
+          ...(personalBot ? {personalBot} : {}),
           ...(instance ? {acpInstance:instance} : {}),
           sessionKey: {
             chatId: workItem.conversationId,
@@ -468,7 +481,7 @@ program
         };
         if (temporary) return { ...request, prompt: turn!.text, additionalDirectories: undefined };
         const prepared = tasks ? await tasks.prepareRunRequest(run, request) : request;
-        if (personalSlack || instance) {
+        if (paired || instance) {
           return {...prepared,prompt:prepared===request ? turn!.text : prepared.prompt,
             mode:undefined,acpConfig:undefined,additionalDirectories:undefined};
         }
@@ -492,6 +505,10 @@ program
           coordinator: sessionCoordinator,
           execute: (runId) => {
             const run = workItemStore.getRun(runId);
+            // A named connection can still be handshaking on restart. Leave
+            // that run queued for the next scan, without delaying other channels.
+            const channel=run?.turnId && workItemStore.getTurn(run.turnId)?.message.actorRef?.channel;
+            if (isBotChannel(channel) && !bots?.get(channel)) return;
             const scheduled = run?.sessionId ? taskStore.forSession(run.sessionId) : undefined;
             if (scheduled && (!scheduled.runId || scheduled.runId === runId)) return;
             void runExecutor.execute(runId).catch(() => {});
@@ -655,7 +672,7 @@ program
         relatedTasks: () => taskStore.sessionLinks(),
         catalog: sessionCatalog,
         agents: () => registry.list(),
-        agentRegistry: registry, instances, slack:()=>slack,
+        agentRegistry: registry, instances, slack:()=>slack, bot:channel=>bots?.get(channel),
         configStore: store,
         workItems: workItemStore,
         isMaintenance: () => deployment.isMaintenance(),
@@ -703,21 +720,21 @@ program
     });
     channelSessionIngress.localAgents=()=>instances.list().filter(a=>a.status==="healthy").map(a=>a.agentId);
     const ingress = connections.bindIngress(channelSessionIngress);
-    slack = new SlackService({
-      dataDir,ingress,config:()=>slackControl.config(),isMaintenance:()=>deployment.isMaintenance(),
-      queueCancelled:(row,revoke)=>{
-        if(row.channel!=="slack" || row.status!=="pending" || row.runId || row.surfaceMessageId) return false;
+    const pairedRuntime = {
+      dataDir,ingress,isMaintenance:()=>deployment.isMaintenance(),
+      queueCancelled:(row:import("@codebridge/core").ChannelDeliveryRow,revoke:boolean)=>{
+        if(!isPairedChannel(row.channel) || row.status!=="pending" || row.runId || row.surfaceMessageId) return false;
         const turn=workItemStore.getTurn(row.turnId);
-        if(!turn || turn.sessionId!==row.sessionId || turn.dispatchedRunId || turn.message.actorRef?.channel!=="slack")return false;
+        if(!turn || turn.sessionId!==row.sessionId || turn.dispatchedRunId || turn.message.actorRef?.channel!==row.channel)return false;
         if(turn.status==="cancelled")return true;
         if(!revoke || turn.status!=="queued")return false;
         return sessionCoordinator.cancelQueuedTurn({sessionId:row.sessionId,turnId:row.turnId,expectedVersion:turn.version,
-          idempotencyKey:"slack-revoke:"+row.turnId}).turn.status==="cancelled";
+          idempotencyKey:row.channel+"-revoke:"+row.turnId}).turn.status==="cancelled";
       },
-    });
-    const slackControl:SlackControl = new SlackControl({
-      dataDir,store,service:slack,agents:registeredAgents,
-      agentRevision: id=>{
+    };
+    const pairedAgents = {
+      store,dataDir,agents:registeredAgents,
+      agentRevision: (id:string)=>{
         const custom=instances.get(id);
         if (custom) return custom.enabled && custom.status==="ready" ? custom.revision : undefined;
         if(!isSupportedAgentId(id) || id==="pi") return undefined;
@@ -726,15 +743,20 @@ program
           JSON.stringify(profile.acpArgs)!==JSON.stringify(original.acpArgs)) return undefined;
         return createHash("sha256").update(JSON.stringify([id,profile])).digest("hex");
       },
-      directories:id=>{
+      directories:(id:string)=>{
         const item=instances.get(id);
         if(item)return [item.cwd];
         const ws=store.get().workspaces;
         return [...new Set([ws?.default,ws?.root,...Object.values(ws?.named??{})].filter((v):v is string=>!!v && path.isAbsolute(v)).map(v=>canonicalWorkspaceKey(v).key))];
       },
-      busy:()=>workItemStore.listDeliveries("slack").some(d=>!!d.runId && !d.runTerminalAt && d.status!=="completed"),
+    };
+    const busy=(channel:string)=>workItemStore.listDeliveries(channel).some(d=>!!d.runId && !d.runTerminalAt && d.status!=="completed");
+    slack = new SlackService({...pairedRuntime,config:()=>slackControl.config()});
+    const slackControl:SlackControl = new SlackControl({
+      ...pairedAgents,service:slack,busy:()=>busy("slack"),
     });
-    const refreshInstances=setInterval(()=>void syncInstances().then(()=>slackControl.start()),30_000);
+    bots = new BotAccounts({...pairedRuntime,...pairedAgents,busy,activePrimary:channel=>connections!.activeConfig(channel)});
+    const refreshInstances=setInterval(()=>void syncInstances().then(()=>Promise.all([slackControl.start(),bots?.start()])),30_000);
     refreshInstances.unref();
     store.onChange(() => connections!.syncConfig());
 
@@ -836,6 +858,7 @@ program
     }) : undefined;
     const shutdown = async () => {
       clearInterval(refreshInstances);
+      await bots?.close();
       await slack?.close();
       personal?.close();
       questions.cancelAll();
@@ -870,6 +893,7 @@ program
     catch { connections.noteStartupFailure("telegram"); console.error("Telegram启动连接失败；管理页面继续可用，可更新凭据后重试"); }
 
     await slackControl.start();
+    void bots.start().catch(()=>console.warn("部分私聊机器人未能恢复，请核对连接状态。"));
     recoveryReady=true;
     reclaimQueued();
     const apiPort = config.bridge?.apiPort ?? 19790;
@@ -951,7 +975,7 @@ skillApp,
       groups, isHostOwner, personal,
       store, dataDir, token: config.runner.token,
       local: new LocalTaskManager({ dataDir }), runbooks: new ManagedRunbooks(dataDir),
-      connections, slack:slackControl, tasks, attention,
+      connections, slack:slackControl, bots, tasks, attention,
       runtime: { agents: registeredAgents, runner: runnerClient, mcpRegistry },
       incidents: (chatId) => readAlertIncidents(alertMonitor, workItemStore, sessionCatalog, chatId),
       members: (chatId) => bridge ? bridge.listManagedChatMembers(chatId) : Promise.reject(new Error("飞书尚未连接")),

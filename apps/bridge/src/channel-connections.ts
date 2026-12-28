@@ -150,6 +150,9 @@ export class ChannelConnections {
     if (this.isApplying()) throw new Error("连接正在更新，请完成后再保存凭据");
     if (this.environmentManaged(channel)) throw new Error("凭据由启动环境变量管理；请在服务环境中更新，网页不会写入无效覆盖");
     const candidate = this.candidate(channel, body), verified = await this.verify(channel, candidate);
+    if (candidate.botAccounts?.some(b=>b.provider===channel &&
+        b.appId===(channel==="feishu" ? candidate.feishu.appId : candidate.telegram?.botToken.split(":")[0])))
+      throw new Error("该应用已登记为附加机器人，请先移除对应账号。");
     checkRevision();
     if (this.isApplying()) throw new Error("连接正在更新，请完成后再保存凭据");
     try { this.options.store.update((current) => channel === "feishu"

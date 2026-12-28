@@ -44,6 +44,15 @@ class DeployError(Exception):
 
 ACP_INSTANCE = "acp-instance-v1"
 SLACK_DM = "slack-dm-v1"
+PAIRED_BOTS = "paired-bots-v1"
+BOT_CHANNEL = re.compile(r"bot-(?:feishu|telegram|slack|wecom|dingtalk|discord|weixin)-[a-z][a-z0-9-]{0,30}")
+
+
+def bot_journals(root):
+    for file in root.glob("bot-*.sqlite"):
+        if not BOT_CHANNEL.fullmatch(file.stem) or file.is_symlink() or not file.is_file():
+            raise DeployError("unrecognized bot journal")
+        yield file
 
 
 def launch_directory(plist, component):
@@ -468,16 +477,22 @@ class Deployer:
             with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
                 running = db.execute("SELECT count(*) FROM runs WHERE status = ?", ("running",)).fetchone()[0]
                 placeholders = ",".join("?" for _ in active_ids) or "NULL"
-                # Slack's durable outbox pauses in maintenance. A compatible reader
-                # resumes it. Never wait for an unknown POST to be sent again.
-                skip_slack = "AND channel IS NOT 'slack'" if "channel" in columns(db, "channel_turn_delivery") else ""
+                # Paired outboxes pause in maintenance. Only actual sends block the
+                # drain, and only known journals qualify for this exception.
+                journals = list(bot_journals(self.data))
+                paired = ["slack", *(file.stem for file in journals)]
+                if "channel" not in columns(db, "channel_turn_delivery"):
+                    paired = []
+                skip_paired = " ".join("AND channel IS NOT ?" for _ in paired)
                 pending = db.execute(f"""SELECT count(*) FROM channel_turn_delivery
-                    WHERE status != ? {skip_slack}
+                    WHERE status != ? {skip_paired}
                       AND (run_id IN (SELECT id FROM runs WHERE status NOT IN (?, ?)) OR status = ?)
                       AND (created_at >= ? OR run_id IN ({placeholders}))""",
-                    ("completed", "queued", "pending", "delivering", since, *active_ids)).fetchone()[0]
-            journal = self.data / "slack.sqlite"
-            if journal.exists():
+                    ("completed", *paired, "queued", "pending", "delivering", since, *active_ids)).fetchone()[0]
+            slack = self.data / "slack.sqlite"
+            if slack.exists() or slack.is_symlink():
+                journals.append(slack)
+            for journal in journals:
                 with read_state(journal) as db:
                     pending += bool(db.execute("SELECT 1 FROM inbox WHERE state='sending' LIMIT 1").fetchone())
             if running == 0 and pending == 0:
@@ -518,7 +533,53 @@ class Deployer:
             self.a.sleep(0.2)
         self.a.command(["/bin/launchctl", "bootstrap", "gui/" + str(os.getuid()), self.c[kind + "Plist"]], timeout=30)
 
-    def health(self, release_id=None, commit=None):
+    def check_bot_connections(self, base, token, summary):
+        # Require an exact account set. A count alone cannot distinguish two
+        # installations or a paused connection that came online unexpectedly.
+        try:
+            expected = self.runtime_config().get("bots", [])
+        except Exception:
+            raise DeployError("cannot verify bot configuration") from None
+        # A pre-account registry may omit the optional summary only if the
+        # independent disk view also shows that no accounts could be missed.
+        if summary is None and not expected:
+            return
+        if not isinstance(summary, dict) or not all(type(summary.get(key)) is int and summary[key] >= 0
+                                                    for key in ("total", "enabled", "ready", "attention")):
+            raise DeployError("invalid bot readiness response")
+        if summary["total"] != len(expected) or summary["enabled"] != sum(b["enabled"] for b in expected):
+            raise DeployError("bot configuration mismatch")
+        if not expected:
+            if summary["ready"] or summary["attention"]:
+                raise DeployError("invalid bot counts")
+            return
+        response = self.a.http(base + "/v1/management/bots", token)
+        rows = response.get("accounts") if isinstance(response, dict) else None
+        if not isinstance(rows, list) or len(rows) != len(expected):
+            raise DeployError("invalid bot account list")
+        pending = {b["channel"]: b for b in expected}
+        ready = 0
+        for item in rows:
+            if not isinstance(item, dict) or not isinstance(item.get("channel"), str):
+                raise DeployError("invalid bot account")
+            account = pending.pop(item["channel"], None)
+            if (account is None or item.get("enabled") is not account["enabled"] or
+                    item.get("agentId") != account["agentId"] or item.get("connected") is not account["enabled"]):
+                raise DeployError("bot account disconnected or mismatched")
+            if not account["enabled"]:
+                continue
+            bound = item.get("bindingStored")
+            peer = item.get("paired")
+            if (not isinstance(bound, bool) or not isinstance(item.get("installationVerified"), bool)
+                    or (not bound and peer is not None) or
+                    (bound and (not item["installationVerified"] or not isinstance(peer, dict)
+                                or not all(isinstance(peer.get(k), str) and peer[k] for k in ("user", "dm"))))):
+                raise DeployError("bot pairing not ready")
+            ready += int(bound)
+        if pending or summary["ready"] != ready:
+            raise DeployError("bot readiness mismatch")
+
+    def health(self, release_id=None, commit=None, *, bootstrap=None):
         base = "http://127.0.0.1:" + str(self.c.get("apiPort", 19790))
         token = self.secret(self.c["runnerToken"])
         result = self.a.http(base + "/deploy/readiness", token)
@@ -548,6 +609,8 @@ class Deployer:
             if ("WorkingDirectory" not in plist and not release_id
                     and result.get("releaseId") == result.get("commit") == "bootstrap"):
                 initial_slack = "slack" in reported
+                if bootstrap is not None:
+                    bootstrap["initialBots"] = "bots" in response
                 has_slack = initial_slack
             else:
                 has_slack = SLACK_DM in runtime_readers(app)
@@ -555,6 +618,8 @@ class Deployer:
                 expected.add("slack")
             if len(channels) != len(expected) or reported != expected:
                 raise DeployError("invalid channel readiness response")
+            if "bots" in response or (initial_slack is None and PAIRED_BOTS in runtime_readers(app)):
+                self.check_bot_connections(base, token, response.get("bots"))
             for channel in channels:
                 if channel["channel"] == "slack":
                     # Saving credentials and enabling a Socket are distinct actions.
@@ -588,21 +653,24 @@ class Deployer:
             raise DeployError("Runner not ready")
         return initial_slack
 
-    def verify(self, release_id=None, commit=None):
+    def verify(self, release_id=None, commit=None, *, bootstrap=None):
         deadline = time.monotonic() + self.c.get("readinessTimeoutSec", 90)
         stable_since, previous_pid = None, None
         last_error = "no successful health sample"
         while time.monotonic() < deadline:
             try:
-                initial_slack = self.health(release_id, commit)
+                observed = {}
+                initial_slack = self.health(release_id, commit, bootstrap=observed)
                 bridge_pid = self.pid()
                 runner_pid = self.pid("runner")
-                pid = (bridge_pid, runner_pid, initial_slack)
+                pid = (bridge_pid, runner_pid, initial_slack, observed.get("initialBots"))
                 if not bridge_pid or not runner_pid:
                     raise DeployError("Bridge PID missing")
                 if pid != previous_pid:
                     stable_since, previous_pid = time.monotonic(), pid
                 if time.monotonic() - stable_since >= self.c.get("stabilitySec", 10):
+                    if bootstrap is not None:
+                        bootstrap.update(observed)
                     return initial_slack
                 last_error = "processes did not remain stable for " + str(self.c.get("stabilitySec", 10)) + " seconds"
             except DeployError as error:
@@ -660,15 +728,26 @@ class Deployer:
           if (typeof doc !== 'object' || Array.isArray(doc) ||
               (doc.slack !== undefined && typeof doc.slack?.enabled !== 'boolean' && doc.slack?.enabled !== undefined))
             throw Error('unknown config');
+          const bots = (doc.botAccounts === undefined ? [] : doc.botAccounts).map(b=>{
+            if (!b || typeof b.id !== 'string' || !/^[a-z][a-z0-9-]{0,30}$/.test(b.id) ||
+                typeof b.provider !== 'string' || typeof b.agentId !== 'string' || !b.agentId ||
+                b.enabled !== undefined && typeof b.enabled !== 'boolean') throw Error('invalid bot');
+            return {channel:'bot-'+b.provider+'-'+b.id, agentId:b.agentId, enabled:b.enabled===true};
+          });
           process.stdout.write(JSON.stringify({
-            legacy:Object.keys(doc.backends ?? {}), defaultAgent:doc.defaultAgent,
+            bots, legacy:Object.keys(doc.backends ?? {}), defaultAgent:doc.defaultAgent,
             slack:doc.slack?.enabled === true, slackAgent:doc.slack?.agentId
           }));
         """
         result = subprocess.run([self.c["nodePath"], "-e", script, str(parser), str(file)],
                                 cwd=self.root, env={"PATH": "/usr/bin:/bin"},
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10)
-        return json.loads(result.stdout)
+        config = json.loads(result.stdout)
+        bots = config.get("bots", [])
+        if (len(bots) > 32 or any(not BOT_CHANNEL.fullmatch(b["channel"]) for b in bots)
+                or len({b["channel"].split("-", 2)[2] for b in bots}) != len(bots)):
+            raise DeployError("invalid bot addresses")
+        return config
 
     def required_runtime_features(self):
         required = set()
@@ -684,6 +763,10 @@ class Deployer:
                 required.add(ACP_INSTANCE)
             agent(task.get("agentId"))
 
+        for bot in config.get("bots", []):
+            # A pre-feature writer can strip even a paused account on the next save.
+            required.add(PAIRED_BOTS)
+            agent(bot["agentId"])
         agent(config.get("defaultAgent"))
         if config.get("slack"):
             required.add(SLACK_DM)
@@ -717,6 +800,8 @@ class Deployer:
                     actor = turn.get("actorRef") or {}
                     if actor.get("channel") == "slack":
                         required.add(SLACK_DM)
+                    elif BOT_CHANNEL.fullmatch(actor.get("channel") or ""):
+                        required.add(PAIRED_BOTS)
                     elif actor.get("channel") not in (None, "web", "feishu", "telegram"):
                         raise DeployError("unknown pending turn source")
             if "channel" in columns(db, "channel_turn_delivery"):
@@ -725,16 +810,25 @@ class Deployer:
                 exclude = ""
                 if ({"turn_id", "session_id", "run_id", "surface_message_id"} <= columns(db, "channel_turn_delivery")
                         and {"turn_id", "session_id", "status", "dispatched_run_id"} <= columns(db, "session_turns")):
-                    exclude = """ AND NOT (d.channel IS 'slack' AND d.status IS 'pending' AND d.run_id IS NULL
+                    db.create_function("paired_bot", 1, lambda name: int(bool(BOT_CHANNEL.fullmatch(name or ""))))
+                    exclude = """ AND NOT ((d.channel IS 'slack' OR paired_bot(d.channel)) AND d.status IS 'pending' AND d.run_id IS NULL
                         AND d.surface_message_id IS NULL AND EXISTS (
                           SELECT 1 FROM session_turns t WHERE t.turn_id=d.turn_id AND t.session_id=d.session_id
                           AND t.status='cancelled' AND t.dispatched_run_id IS NULL))"""
                 for (source,) in db.execute("SELECT DISTINCT d.channel FROM channel_turn_delivery d WHERE d.status IS NOT 'completed'" + exclude):
                     if source == "slack":
                         required.add(SLACK_DM)
+                    elif BOT_CHANNEL.fullmatch(source or ""):
+                        required.add(PAIRED_BOTS)
                     elif source not in ("feishu", "telegram", "web"):
                         raise DeployError("unknown pending delivery source")
 
+        for journal in bot_journals(self.data):
+            with read_state(journal) as db:
+                if (db.execute("SELECT 1 FROM pairing LIMIT 1").fetchone()
+                        or db.execute("SELECT 1 FROM inbox WHERE state NOT IN ('complete','rejected','revoked','cancelled') LIMIT 1").fetchone()
+                        or db.execute("SELECT 1 FROM parts WHERE state IN ('unknown','sending') LIMIT 1").fetchone()):
+                    required.add(PAIRED_BOTS)
         journal = self.data / "slack.sqlite"
         if journal.exists() or journal.is_symlink():
             with read_state(journal) as db:
@@ -801,8 +895,10 @@ class Deployer:
         if "initialSlack" not in job:
             return
         directory = launch_directory(plist, "bridge")
+        readers = runtime_readers(directory)
         if (not directory or "WorkingDirectory" in plist or
-                (SLACK_DM in runtime_readers(directory)) != job["initialSlack"]):
+                (SLACK_DM in readers) != job["initialSlack"] or
+                (PAIRED_BOTS in readers) != job.get("initialBots", False)):
             raise DeployError("initial checkout no longer matches the running Bridge; restore it and use a separate release source")
 
     def compatible(self, job, old):
@@ -938,9 +1034,10 @@ class Deployer:
                             raise DeployError("candidate loses a verified ACP compaction profile")
             if not job.get("manualRollback"):
                 current = self.state["jobs"].get(self.state["current"], {})
-                initial_slack = self.verify(current.get("id"), current.get("commit"))
+                observed = {}
+                initial_slack = self.verify(current.get("id"), current.get("commit"), bootstrap=observed)
                 if isinstance(initial_slack, bool):
-                    job["initialSlack"] = initial_slack
+                    job.update(observed, initialSlack=initial_slack)
                     self.check_initial_channels(job, plistlib.loads(Path(self.c["bridgePlist"]).read_bytes()))
             self.drain(job)
             with self.mutex:

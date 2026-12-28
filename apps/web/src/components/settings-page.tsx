@@ -1,3 +1,4 @@
+import { AcpPresetPicker } from "./acp-preset-picker";
 import { useDecision } from "./decision-dialog";
 import "./resource-pages.css";
 import "./agent-distribution.css";
@@ -417,16 +418,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
           </span>
         </div>
       </div>
-      <details className="resource-disclosure">
-        <summary><span className="text-sm font-semibold text-ink">添加本机 ACP Agent</span><ChevronDown className="size-4"/></summary>
-        <div className="grid gap-3 text-sm leading-6 text-muted">
-          <p>可接入已安装、支持 ACP 标准输入输出的程序。先在目标项目的本机终端预览启动项。替换示例里的程序路径和参数。</p>
-          <code className="whitespace-pre-wrap break-all rounded-lg bg-surface-soft p-3 font-mono text-xs text-ink">codebridge-runner acp register acp-local --name "Local ACP" --cwd "$PWD" -- /absolute/path/to/agent acp</code>
-          <p>源码版可将开头的 codebridge-runner 换为本机编译的 Runner 入口。程序使用本机账号，可访问文件和网络。只登记可信程序。核对预览后在分隔符 <code>--</code> 前加入 <code>--approve</code> 和完整修订值，重新运行。</p>
-          <p>在这里刷新列表，再点新实例的「检测连接」进行协议握手。刷新列表不会启动新增程序。需要登录时请在该实例的专用环境中完成。</p>
-          <button type="button" disabled={agentAction !== null} onClick={()=>void detectAllAgents()} className="w-fit rounded-lg border border-line-strong px-3 py-2 text-ink hover:bg-surface-soft">刷新已登记实例</button>
-        </div>
-      </details>
+      <AcpPresetPicker busy={agentAction !== null} refresh={() => void detectAllAgents()}/>
       <div className="cb-agent-cards">
         {!agentCards.length && <p className="p-8 text-center text-sm text-muted">还没有可管理的 Agent。请检查 Runner 连接并重新检测。</p>}
         {agentCards.map((agent) => {

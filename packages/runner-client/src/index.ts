@@ -165,6 +165,10 @@ export class RunnerClient {
     return this.requestSetup<AgentSetupListResponse>("/agents/setup");
   }
 
+  async listAcpPresets(): Promise<import("@codebridge/core").AcpPreset[]> {
+    return this.requestSetup<import("@codebridge/core").AcpPreset[]>("/acp-presets");
+  }
+
   async listAcpInstances(): Promise<AcpInstanceInfo[]> {
     return this.requestSetup<AcpInstanceInfo[]>("/acp-instances");
   }
@@ -563,7 +567,7 @@ export class RunnerClient {
       try {
         // Older Runners ignore unknown flags on /runs. Scoped requests must fail closed there.
         const scoped = request.acpInstance !== undefined || request.slackPersonal || request.slackAgentRevision !== undefined;
-        res = await this.fetch(scoped ? "/runs/scoped-v1" : "/runs", {
+        res = await this.fetch(request.personalBot !== undefined ? "/runs/paired-v1" : scoped ? "/runs/scoped-v1" : "/runs", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(request),

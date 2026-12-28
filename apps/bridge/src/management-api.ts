@@ -45,6 +45,7 @@ export interface ManagementOptions {
   store: ConfigStore; dataDir: string; token: string; local: LocalTaskManager; runbooks: ManagedRunbooks;
   connections?: ChannelConnections;
   slack?: SlackControl;
+  bots?: import("./bot-accounts.js").BotAccounts;
   tasks?: AgentTaskService;
   attention?: TaskAttentionService;
   incidents?: (chatId: string) => AlertIncidentView[] | Promise<AlertIncidentView[]>;
@@ -186,7 +187,8 @@ export function createManagementApp(options: ManagementOptions): Hono {
   });
   const directory = new ConnectionDirectory(connections);
   if (options.slack) directory.register("slack",options.slack);
-  directory.mount(app, revision, snapshot);
+  options.bots?.mount(app,revision);
+  directory.mount(app, revision, snapshot, options.bots && (()=>options.bots!.summary()));
   app.patch("/v1/management/channels/:channel", async (c) => {
     const channel = c.req.param("channel"), body = record(await c.req.json());
     checkRevision(c.req.header("if-match"));

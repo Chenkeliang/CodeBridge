@@ -115,5 +115,6 @@ export interface WorkbenchSidebar {
   problem?: string;
   states: Record<string, "running" | "paused" | "queued">;
 }
-/** Older Bridges omit Slack. Keep the historical shape for periods without Slack turns. */
-export type WorkbenchActivity = Record<"web" | "feishu" | "telegram" | "other", number> & { slack?: number };
+export interface BotSummary { total: number; enabled: number; ready: number; attention: number; }
+/** Keep the historical shape for periods without Slack or named bot turns. */
+export type WorkbenchActivity = Record<"web" | "feishu" | "telegram" | "other", number> & { slack?: number; bots?: number };

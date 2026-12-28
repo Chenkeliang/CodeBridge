@@ -2,6 +2,7 @@ import "./resource-pages.css";
 import { ChannelIcon } from "./channel-icon";
 import { useDecision } from "./decision-dialog";
 import { AlertIncidentsPanel } from "./alert-incidents-panel";
+import { BotAccountsPanel } from "./bot-accounts-panel";
 import { SlackConnection } from "./slack-connection";
 import { ChannelConnectionForm } from "./channel-connection-form";
 import { channelConnectionLabel } from "./workbench-shared";
@@ -62,14 +63,15 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
   navigation?: ReactNode;
   onHost?: () => void; startAtIndex?: boolean;
   onCollaboration?: () => void;
-  initialChannel?: ManagedChannel["channel"] | "slack"; initialSection?: ChannelSection; area: "channels" | "tasks";
+  initialChannel?: ManagedChannel["channel"] | "slack" | "bots"; initialSection?: ChannelSection; area: "channels" | "tasks";
   onNotify: (text: string, kind?: "info" | "error") => void; onOpenSession?: (id: string) => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [data, setData] = useState<ManagementSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [channel, setChannel] = useState<ManagedChannel["channel"] | "slack">(initialChannel);
+  const [channel, setChannel] = useState<ManagedChannel["channel"] | "slack" | "bots">(initialChannel);
+  const [bots, setBots] = useState<import("@codebridge/core").BotSummary>();
   const [slack, setSlack] = useState<{configured:boolean;connected:boolean|null;paired?:unknown} | null>(null);
   const [atIndex, setAtIndex] = useState(!!startAtIndex);
   const [section, setSection] = useState<ChannelSection>(initialChannel === "telegram" && (initialSection === "replies" || initialSection === "grants") ? "connect" : initialSection);
@@ -82,7 +84,7 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
   const [ask, decision] = useDecision();
   const discard = async (action: string) => !dirty.current || (await ask({
     title: `放弃修改并${action}？`,
-    detail: `${channel === "feishu" ? "飞书" : channel==="slack" ? "Slack" : "Telegram"} 有未保存的修改。继续后，未保存的设置和凭据输入都会丢失。`,
+    detail: `${channel === "feishu" ? "飞书" : channel==="slack" ? "Slack" : channel==="bots" ? "机器人设置" : "Telegram"} 有未保存的修改。继续后，未保存的设置和凭据输入都会丢失。`,
     confirmLabel: "放弃修改并继续", cancelLabel: "继续编辑", danger: true,
   })) !== null;
   const [selected, setSelected] = useState<string | null>(null);
@@ -107,6 +109,7 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
       if (document.hidden) return;
       void api.channelConnections().then((result) => {
         if (!current) return;
+        setBots(result.bots);
         setSlack(result.channels.find(item=>item.channel==="slack") ?? null);
         // Status-only updates never replace the config revision or an unsaved form draft.
         setData((previous) => previous ? { ...previous, channels: previous.channels.map((item) => {
@@ -183,6 +186,7 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
             return <button type="button" aria-pressed={!atIndex && channel === item.channel} key={item.channel} disabled={busy}
               onClick={async () => {
                 if ((!atIndex && item.channel === channel) || !await discard(item.channel === "feishu" ? "切换到飞书" : "切换到 Telegram")) return;
+                markDirty(false);
                 setAtIndex(false);
                 setChannel(item.channel);
                 setSection("connect");
@@ -209,6 +213,18 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
             </span>
             {atIndex && <span className="cb-card-hint">连接设置 <ArrowRight size={14}/></span>}
           </button>}
+          {bots && <button type="button" aria-pressed={!atIndex && channel==="bots"} disabled={busy}
+            onClick={async()=>{
+              if ((!atIndex && channel==="bots") || !await discard("管理机器人")) return;
+              markDirty(false); setAtIndex(false); setChannel("bots");
+            }}>
+            <span className="resource-icon" aria-hidden="true"><ChannelIcon channel="bots" size={25}/></span>
+            <span className="min-w-0"><strong>多机器人</strong><span className="block text-xs text-muted">微信、企微、钉钉等 · 本人私聊</span></span>
+            <span className="resource-state" data-state={bots.attention ? "pending" : bots.ready ? "connected" : "unconfigured"}>
+              {bots.total ? bots.ready + "/" + bots.total + " 可用" : "可添加"}
+            </span>
+            {atIndex && <span className="cb-card-hint">管理机器人 <ArrowRight size={14}/></span>}
+          </button>}
           {atIndex && onHost && <button type="button" onClick={onHost} disabled={busy}>
             <span className="resource-icon"><Globe size={23}/></span>
             <span><strong>Web</strong><span className="block text-xs text-muted">本机工作台</span></span>
@@ -216,6 +232,8 @@ export function ManagementPage({ area, navigation, startAtIndex, onHost, onColla
             <span className="cb-card-hint">主机与安全 <ArrowRight size={14}/></span>
           </button>}
         </div>
+        {!atIndex && channel==="bots" && <BotAccountsPanel key={reload} onDirty={markDirty} onNotify={onNotify}
+          onSummary={setBots}/>}
         {!atIndex && channel==="slack" && <SlackConnection onDirty={markDirty} onSaved={load} onNotify={onNotify}/>}
         {!atIndex && data.channels.filter((item) => item.channel === channel).map((item) => <ChannelForm onCollaboration={onCollaboration} separate={!!onCollaboration} busy={busy} change={change} key={`${item.channel}:${data.revision}:${reload}`} revision={data.revision} value={item} section={item.configured ? section : "connect"} onSection={setSection} onDirty={markDirty} />)}
       </> : selected === "new-alert" ? <>

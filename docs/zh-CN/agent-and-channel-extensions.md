@@ -1,6 +1,8 @@
-# 接入本机 ACP Agent 与 Slack 私聊
+# 接入本机 ACP Agent 与多机器人
 
-本文对应包含扩展接口的源码版本。发布归档请先核对[交付状态](../release-status.md)。原有五个 Agent、飞书和 Telegram 可独立使用。未登记新实例或配置 Slack 时无需迁移配置。
+这里介绍源码版的扩展入口。原有五个 Agent、飞书和 Telegram 主连接、Slack 本人私聊仍可独立使用。未添加账号时无需迁移旧配置。发布归档请先核对[交付状态](../release-status.md)。
+
+想在同一个平台接两个机器人时，分别创建两个平台应用，再在 **管理 → 消息渠道 → 多机器人** 各登记一次。例如把一个飞书机器人绑定到代码项目和 Codex，另一个绑定到文档目录和已登记的 Kimi。两边的会话、配对、队列和回信独立。**只绑定你本人。** 这些机器人与本机 Agent 共用宿主身份。目录选择和 ACP 权限拒绝都不提供操作系统级隔离。
 
 ## 再接一个 Agent
 
@@ -24,6 +26,64 @@ codebridge-runner acp list
 - 本机定时任务可选择就绪实例，先检查和预览，再保持暂停运行一次。定时结果按原计划投递。新实例不注入宿主控制工具，不支持后台专项只读跟进或权限覆盖。
 - 首版专注文本对话。协议声明与实际验证分开展示。没有厂商专用模型设置、原生审查、任意历史导入或自动 Skill 安装承诺。手动许可无法做到仅批准一次时会拒绝。
 - 停用时使用 `codebridge-runner acp disable acp-local --revision "<当前完整 revision>"`。替换程序前先停用。再次登记后重新检测，核对依赖该实例的计划和配对。原排队请求不能自动换用同名新版。
+
+### 用预设登记
+
+工作台 **Agent 与模型 → 添加本机 ACP Agent** 和 `codebridge-runner acp presets` 都只查找程序。它们不会安装或启动第三方软件。Runner 的搜索路径可能和本机终端不同。找到程序后仍须核对预览、批准登记、完成必要登录，再检测连接。
+
+```sh
+codebridge-runner acp presets
+codebridge-runner acp register acp-kimi --preset kimi --cwd "$PWD"
+# 先核对上面打印的程序、固定参数、目录和修订，再单独运行下行。
+codebridge-runner acp register acp-kimi --preset kimi --cwd "$PWD" --approve "<完整 revision>"
+```
+
+可用 `--program` 明确指定已安装的可执行文件绝对路径，用 `--name` 指定名称。给同一个程序登记不同项目时，每个项目用不同的实例 ID。预设参数固定。需要其他参数时使用上面的自定义命令格式。
+
+| 预设 ID | 程序 | 启动参数 |
+| --- | --- | --- |
+| `gemini` | Gemini CLI | `gemini --acp` |
+| `kimi` | Kimi CLI | `kimi acp` |
+| `qwen` | Qwen Code | `qwen --acp` |
+| `goose` | Goose | `goose acp` |
+| `copilot` | GitHub Copilot CLI | `copilot --acp --stdio` |
+| `hermes` | Hermes Agent | `hermes acp` |
+| `kiro` | Kiro CLI | `kiro-cli acp` |
+| `openhands` | OpenHands | `openhands acp` |
+| `openclaw` | OpenClaw Gateway | `openclaw acp` |
+| `vibe` | Mistral Vibe | `vibe-acp` |
+| `qoder` | Qoder CLI | `qoder --acp` |
+| `auggie` | Augment Code | `auggie --acp` |
+| `junie` | JetBrains Junie | `junie --acp true` |
+
+启动形式参考 [ACP Agent 列表](https://agentclientprotocol.com/get-started/agents)、[Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/developers/architecture/) 和 [Goose CLI](https://github.com/aaif-goose/goose/blob/main/documentation/docs/guides/goose-cli-commands.md)。各程序的登录、能力和恢复支持取决于本机版本。网关转接类程序还需单独核对其下游账号和会话策略。
+
+## 在工作台添加机器人
+
+1. 先让一个本机 ACP 实例通过检测，确认工作空间已登记。内置 ACP 需使用受支持的启动配置。Pi SDK、任意脚本和未就绪实例不在此入口的可选范围内。
+2. 在 **管理 → 消息渠道 → 多机器人** 点击平台名，填一个便于辨认的名称，选择 Agent 和项目。已经用于主连接的机器人不能再作为附加账号使用。每个账号使用各自的平台应用。一个安装最多配置 32 个附加账号。
+3. 微信使用单独的扫码授权。其他平台填写下表中的身份和凭据。点 **保存机器人** 后保持暂停。本机系统凭据库保存长期密钥，配置文件只保存引用。仅在本机受信工作台操作。
+4. 点击 **启用连接**。核实平台连接后点 **发起本人配对**，用本人账号在目标机器人的私聊里发送一次性配对码。五分钟内回到工作台，逐项核对账号、会话、Agent 和目录，再点 **核对并绑定**。不要把配对码发到群里。
+5. 发一句不需要访问业务数据的简单问题，再追问一句。检查原私聊、工作台 **最近会话** 和投递状态。多个机器人应分开续聊。测试时只向获准的专用测试会话发送。
+6. **暂停**保留绑定。**解除绑定**阻止原账号继续发起和收取结果，并尝试取消未完成的工作。已经执行的动作不会被撤销。修改 Agent、目录或凭据前先解除绑定并暂停。**移除**只移除连接设置，保留本机历史、凭据库条目和投递证据。
+
+| 平台 | 准备工作 | 范围和限制 |
+| --- | --- | --- |
+| 飞书 | 独立应用 ID、App Secret、长连接、接收消息事件、读取原消息和发送私聊权限 | 使用飞书国内版。核对原生发送人和原消息。群审批与告警留在原主连接 |
+| [Telegram](https://core.telegram.org/bots/api) | 数字机器人 ID 和 Bot Token，独占长轮询 | 保留已有 Webhook 并拒绝冲突连接。拒绝群、转发和代发 |
+| Slack | 应用 ID、工作区 ID、Bot Token、App Token，权限见下节 | Socket Mode，本人私聊和原线程 |
+| [微信](https://github.com/Tencent/openclaw-weixin) | 选 **微信 → 获取微信二维码**，用本人微信核对并授权，必要时在本机工作台输入手机显示的数字 | 使用 iLink 机器人通道，仅接收发给机器人的单人文本。不会同步好友聊天。仅接受当前支持的固定服务域，跨区重定向等未支持的状态会停止绑定 |
+| [企业微信](https://github.com/WecomTeam/aibot-node-sdk) | 智能机器人长连接 Bot ID 和 Secret，允许单聊收发 | 以回调的原生用户 ID 配对，缺少有效时间戳的消息不受理。回复使用平台的 Markdown 通道 |
+| [钉钉](https://github.com/open-dingtalk/dingtalk-stream-sdk-go) | 企业内部应用 Client ID 和 Client Secret，开启 Stream 模式和机器人单聊发送权限 | 仅接收同企业的员工消息，回信走官方机器人接口，忽略消息附带的 Webhook |
+| [Discord](https://docs.discord.com/developers/events/gateway) | Application ID、Bot Token 和允许接收私信的机器人 | 校验 Gateway 身份和一对一会话，关闭群组、服务器消息及自动提及 |
+
+### 看到异常时
+
+- **待配对** 表示连接已建立，尚未放行个人消息。微信扫码和本人配对分别验证平台凭据与本机使用权，缺一不可。
+- **需检查** 时先检查网络、平台事件订阅、使用人、Agent 状态和项目是否仍有效。企业微信与钉钉只核对已认证连接和原生标识，不会主动同步通讯录。换人、离职或账号变更请立即解绑。
+- **结果待核实** 时先看原会话和执行记录。没有明确回执时不会自动重发，也不允许直接移除有待核实记录的账号。平台受理和客户端阅读是两件事。离线期间的补发能力取决于平台。
+- 新增账号不启用附件、群命令、审批按钮、外发和部署工具。Agent 收到的 ACP 权限询问会自动拒绝。若另一个程序直接使用了主机已有的文件、凭据或网络权限，CodeBridge 无法用该选项实现沙箱。
+- 本机模拟覆盖了授权、断线、撤销、去重、投递与恢复。每个平台的真实账号、事件权限、消息送达和各版本 ACP 兼容性仍需分别验证。
 
 ## 启用 Slack
 

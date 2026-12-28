@@ -54,7 +54,7 @@ export interface SessionRuntime {
 }
 
 export type ChannelActorRef = {
-  channel: "web" | "feishu" | "telegram" | "slack";
+  channel: "web" | "feishu" | "telegram" | "slack" | import("@codebridge/core").BotChannel;
   id: string;
 };
 

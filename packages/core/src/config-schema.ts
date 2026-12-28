@@ -1,3 +1,4 @@
+import { BotAccountsSchema } from "./bot-accounts.js";
 import { groupAccess, validateGroupAccess } from "./group-policy.js";
 export * from "./group-policy.js";
 import { z } from "zod";
@@ -263,6 +264,7 @@ export const ConfigSchema = z.object({
       }).refine((group) => (group.approverOpenIds?.length ?? 0) > 0 || Boolean(group.ownerOpenId), "Alert group needs at least one approver")).min(1).refine((groups) => new Set(groups.map((group) => group.chatId)).size === groups.length, "Duplicate alert group"),
     }).optional(),
   }),
+  botAccounts: BotAccountsSchema.optional(),
   // References only. Resolve on the Bridge when this channel is explicitly applied.
   slack: z.object({
     enabled: z.boolean().default(false),

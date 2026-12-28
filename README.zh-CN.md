@@ -75,7 +75,7 @@ Bridge 处理通道和 API，Runner 启动本机 Agent。推荐两者运行在�
 
 ## 快速开始
 
-源码版支持[登记本机 ACP Agent 与配对 Slack 本人私聊](docs/zh-CN/agent-and-channel-extensions.md)。两项功能按需启用。首次登记请核对程序来源，只绑定自己的账号。
+源码版支持 [13 种 ACP 启动预设和多机器人](docs/zh-CN/agent-and-channel-extensions.md)。进入 **管理 → 消息渠道 → 多机器人**，可以给不同账号分别指定 Agent 和项目。飞书、Telegram、Slack、微信、企业微信、钉钉和 Discord 的附加账号只接受本人文字私聊。默认关闭，请逐个核对、启用并配对。
 
 ### 环境要求（源码安装）
 

@@ -1,6 +1,6 @@
 # Release availability / 交付状态
 
-本分支新增的 [ACP 实例、Slack 本人私聊与协作跟进](zh-CN/agent-and-channel-extensions.md) 仅在包含该实现的源码构建中提供。原 npm 0.1.0 归档不因此改变。以下历史版本对照保留原核验口径。
+本分支新增的 [ACP 启动预设、多机器人本人私聊与协作跟进](zh-CN/agent-and-channel-extensions.md) 仅在包含该实现的源码构建中提供。原 npm 0.1.0 归档不因此改变。以下历史版本对照保留原核验口径。
 
 Verified on 2026-10-15 / 核实日期：2026-10-15。
 

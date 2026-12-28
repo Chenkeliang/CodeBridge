@@ -221,7 +221,8 @@ export function Workbench() {
   const labeled = useMemo(() => sessions.map(s=>({...s,
     source_label:s.related_task?"定时任务 · "+s.related_task.name:s.channel_source?.channel==="feishu"?
       "飞书"+(chatNames[s.channel_source.chat]?" · "+chatNames[s.channel_source.chat]:""):
-      s.channel_source?.channel==="telegram"?"Telegram":s.channel_source?.channel==="slack"?"Slack":"本地会话",
+      s.channel_source?.channel==="telegram"?"Telegram":s.channel_source?.channel==="slack"?"Slack":
+      s.channel_source?.channel.startsWith("bot-")?"机器人 · "+(s.channel_source.botName??s.channel_source.channel.slice(4)):"本地会话",
   })), [sessions, chatNames]);
   const agentSessions = useMemo(
     () => orderSessions(labeled.filter(s=>s.agent_id === selectedAgentId &&
@@ -397,8 +398,11 @@ export function Workbench() {
   // The tree reflects other active sessions too. Updating it must not reopen
   // the selected one, reset the input or trigger provider history discovery.
   const supportsSidebar = !!workspace.sidebar;
+  const previousArea = useRef(area);
   useEffect(() => {
-    if (area !== "agents" || !supportsSidebar) return;
+    const enteredOverview = area === "overview" && previousArea.current !== area;
+    previousArea.current = area;
+    if ((area !== "agents" && area !== "overview") || !supportsSidebar) return;
     let alive = true;
     let fetching = false;
     async function refreshTree() {
@@ -412,14 +416,15 @@ export function Workbench() {
         receiveWorkspace(sidebar);
         setSessions(current => {
           const active = selectedSessionRef.current;
-          if (active && !rows.some(s=>s.session_id===active)) return current;
+          if (area==="agents" && active && !rows.some(s=>s.session_id===active)) return current;
           return rows;
         });
       } catch { if (alive) notify("目录刷新失败，已保留上一次的状态", "error"); }
       finally { fetching = false; }
     }
-    // A task run may have created its session while the tree was unmounted.
-    if (selectedSessionRef.current) void refreshTree();
+    // A channel can create a session while the tree is unmounted. Reuse
+    // the read-only list rather than resetting the active workspace.
+    if (enteredOverview || area==="agents" && selectedSessionRef.current) void refreshTree();
     const timer = window.setInterval(refreshTree, 30000);
     document.addEventListener("visibilitychange", refreshTree);
     return () => { alive = false; window.clearInterval(timer); document.removeEventListener("visibilitychange", refreshTree); };

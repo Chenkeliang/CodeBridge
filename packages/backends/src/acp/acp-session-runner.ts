@@ -446,7 +446,7 @@ export function buildSessionMatchKeys(ctx: RunContext): {
     .map((server) => JSON.stringify(server))
     .sort();
   return {
-    spawnKey: JSON.stringify([profile.command, profile.args, ctx.acpInstance, !!ctx.slackPersonal]),
+    spawnKey: JSON.stringify([profile.command, profile.args, ctx.acpInstance, ctx.pairedChannel ?? !!ctx.slackPersonal]),
     envKey: createHash("sha256").update(JSON.stringify(Object.entries(ctx.extraEnv ?? {}).sort())).digest("hex"),
     additionalDirectoriesKey: JSON.stringify(ctx.additionalDirectories ?? []),
     mcpServersKey: `sha256:${createHash("sha256")
@@ -500,7 +500,7 @@ async function openAcpSessionResources(
   } = buildSessionMatchKeys(ctx);
   const child = spawn(spawnProfile.command, spawnProfile.args, {
     cwd: ctx.cwd,
-    env: ctx.acpInstance || ctx.slackPersonal ? { ...ctx.extraEnv } : { ...process.env, ...ctx.extraEnv },
+    env: ctx.acpInstance || ctx.slackPersonal || ctx.pairedChannel ? { ...ctx.extraEnv } : { ...process.env, ...ctx.extraEnv },
     stdio: ["pipe", "pipe", "pipe"],
     detached: true, // 自成进程组，killProcessTree 可 -pid 全组兜底（SIGKILL 不转发）
   });
@@ -589,13 +589,13 @@ async function openAcpSessionResources(
       supportsClose:
         initializeResponse.agentCapabilities?.sessionCapabilities?.close != null,
       configOptions: [...(active.newSessionResponse.configOptions ?? [])],
-      readStderr: () => ctx.acpInstance || ctx.slackPersonal ? "" : stderr,
+      readStderr: () => ctx.acpInstance || ctx.slackPersonal || ctx.pairedChannel ? "" : stderr,
       carrier: { pending: null },
       runtime,
     };
     return { resources };
   } catch (err) {
-    const message = ctx.acpInstance || ctx.slackPersonal
+    const message = ctx.acpInstance || ctx.slackPersonal || ctx.pairedChannel
       ? ctx.resumeSessionId
         ? "此 Agent 无法恢复原会话，请核实能力和登录状态，或明确选择新建会话。"
         : "无法启动此 Agent，请在本机核实协议、登录和项目授权。"

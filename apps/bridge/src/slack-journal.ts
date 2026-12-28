@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { ChannelDeliveryRow } from "@codebridge/core";
+import { isPairedChannel, type BotChannel, type ChannelDeliveryRow } from "@codebridge/core";
 import { privateDatabase } from "./catalog.js";
 import type { PostResult, SlackMessage } from "./slack-api.js";
 
@@ -31,8 +31,9 @@ interface Part { seq:number; text:string; ts:string|null; state:"ready"|"sending
 
 export class SlackJournal {
   private readonly db;
-  constructor(root:string) {
-    this.db=privateDatabase(root,"slack.sqlite");
+  constructor(root:string,private readonly channel:"slack"|BotChannel="slack") {
+    if (!isPairedChannel(channel)) throw Error("invalid_bot_channel");
+    this.db=privateDatabase(root,channel+".sqlite");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS pairing (
         slot INTEGER PRIMARY KEY CHECK(slot=1), id TEXT NOT NULL, scope TEXT NOT NULL,
@@ -50,6 +51,25 @@ export class SlackJournal {
         attempt TEXT, ts TEXT, PRIMARY KEY(turn,seq)
       );
     `);
+    if (channel.startsWith("bot-weixin-")) this.db.exec(`
+      CREATE TABLE IF NOT EXISTS private_reply (source TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS clear_private_reply AFTER UPDATE OF state ON inbox
+        WHEN NEW.state NOT IN ('received','submitted','sending')
+        BEGIN DELETE FROM private_reply WHERE source=NEW.source; END;
+    `);
+  }
+  replyTarget(r:SlackReceipt) {
+    if (!this.channel.startsWith("bot-weixin-")) return r.thread??undefined;
+    const target=this.db.prepare("SELECT value FROM private_reply WHERE source=?").get(r.source)?.value;
+    return typeof target==="string"?target:undefined;
+  }
+  // Only cursor-based accounts create this table. This does not migrate slack.sqlite.
+  cursor(installation:string,value?:string) {
+    if (!this.channel.startsWith("bot-weixin-")) throw Error("unexpected_bot_cursor");
+    this.db.exec("CREATE TABLE IF NOT EXISTS sync_position(slot INTEGER PRIMARY KEY CHECK(slot=1), installation TEXT NOT NULL, position TEXT NOT NULL)");
+    if (value!==undefined) this.db.prepare("INSERT OR REPLACE INTO sync_position VALUES(1,?,?)").run(installation,value);
+    const row=this.db.prepare("SELECT position FROM sync_position WHERE slot=1 AND installation=?").get(installation);
+    return String(row?.position??"");
   }
   close() { this.db.close(); }
   private transaction<T>(job:()=>T) {
@@ -94,10 +114,18 @@ export class SlackJournal {
     // The source keys deliberately omit binding, workspace, profile and socket generation.
     const source=slackKey(installation,msg.dm,msg.ts);
     const event=slackKey(installation,msg.event);
-    const conversation="slack:v1:"+slackKey(binding.id,binding.scope,msg.user,msg.dm,msg.thread??"");
-    const recorded=this.db.prepare(`INSERT OR IGNORE INTO inbox (source,event,binding,conversation,ts,thread,prompt,state)
+    const conversation=this.channel+":v1:"+slackKey(binding.id,binding.scope,msg.user,msg.dm,msg.thread??"");
+    const insert=()=>this.db.prepare(`INSERT OR IGNORE INTO inbox (source,event,binding,conversation,ts,thread,prompt,state)
       SELECT ?,?,?,?,?,?,?,'received' FROM pairing WHERE slot=1 AND id=?`)
       .run(source,event,binding.id,conversation,msg.ts,msg.thread??null,msg.text,binding.id);
+    // Only an accepted, original Weixin event may pin a reply token. A duplicate
+    // may neither replace it nor recreate one deleted by the terminal trigger.
+    const recorded=this.channel.startsWith("bot-weixin-")?this.transaction(()=>{
+      if (!msg.replyToken) throw Error("weixin_missing_context");
+      const result=insert();
+      if (result.changes) this.db.prepare("INSERT INTO private_reply VALUES(?,?)").run(source,msg.replyToken);
+      return result;
+    }):insert();
     if (!recorded.changes && !this.db.prepare("SELECT 1 FROM inbox WHERE source=? OR event=?").get(source,event)) {
       throw Error("Slack 来源记录未能持久化。");
     }

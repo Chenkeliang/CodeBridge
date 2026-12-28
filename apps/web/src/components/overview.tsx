@@ -61,6 +61,7 @@ export function Overview({
   loading: boolean;
 }) {
   const [channels, setChannels] = useState<Channels | null>(null);
+  const [bots, setBots] = useState<import("@codebridge/core").BotSummary>();
   const [pending, setPending] = useState<Pending | null>(null);
   const [failed, setFailed] = useState(false);
   const [days, period] = useState(1);
@@ -106,6 +107,7 @@ export function Overview({
         if (!alive) return;
         setScheduled(plans.status === "fulfilled" && Array.isArray(plans.value?.tasks) ? plans.value : undefined);
         setChannels(links.status === "fulfilled" ? links.value.channels : null);
+        setBots(links.status === "fulfilled" ? links.value.bots : undefined);
         onPending(queue.status === "fulfilled" ? queue.value.total : null);
         setPending(queue.status === "fulfilled" ? queue.value : null);
         setFailed(links.status === "rejected" || queue.status === "rejected");
@@ -155,6 +157,10 @@ export function Overview({
     value: !slack.configured ? "未配置" : !slack.enabled ? "已暂停" : !slack.connected ? "断开"
       : !slack.paired ? "待配对" : !slack.installationVerified ? "待核实" : "已绑定",
   });
+  if (bots?.total) sources.push({
+    id:"bots", label:"机器人", online:bots.ready>0 && !bots.attention,
+    value: bots.enabled ? bots.ready + "/" + bots.enabled + " 可用" : "已暂停",
+  });
   sources.push({ id: "web", label: "Web", online: true, value: "本机" });
   const targets = agents.map((a) => ({
     id: a.agent_id,
@@ -168,7 +174,7 @@ export function Overview({
     !ready.length ||
     ready.length !== agents.length ||
     channels?.some((x) => x.channel === "slack" ? x.enabled && !slackReady : x.configured && !x.connected) ||
-    !!pending?.issues.length;
+    !!bots?.attention || !!pending?.issues.length;
   const nav = (side: "channel" | "agent" | "bridge", id: string) => {
     if (side === "agent") {
       if (id) onAgent(id);
@@ -176,7 +182,7 @@ export function Overview({
       return;
     }
     if (side === "bridge" || id === "web") onArea("system", { config: "host" });
-    else if (id === "feishu" || id === "telegram" || id === "slack") onArea("channels", { channel: id });
+    else if (id === "feishu" || id === "telegram" || id === "slack" || id === "bots") onArea("channels", { channel: id });
   };
   const more = (p: PanelArea) => (
     <button className="textbtn" type="button" onClick={() => onArea(p)}>

@@ -73,7 +73,7 @@ You can also run `npx @graychennpm/codebridge@0.1.0 init`. For local distributio
 
 ## Quick start
 
-Source builds also support [registering a local ACP agent and pairing a Slack direct message](docs/zh-CN/agent-and-channel-extensions.md). Both are opt-in. Verify the local program before approving it. Only pair your own account.
+In this source build, [register a local ACP agent or add a personal bot](docs/zh-CN/agent-and-channel-extensions.md). Pick from 13 launch presets or enter a custom command. **Channels → Multiple bots** can run several accounts per platform, each paired to your own direct messages, one agent and one project. Connections start disabled. Test your specific agent version and platform before relying on them.
 
 ### Requirements for source installation
 

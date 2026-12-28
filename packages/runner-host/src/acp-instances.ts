@@ -4,6 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import { probeRegisteredAcp } from "@codebridge/backends";
 import type { AcpInstanceInfo, BackendProfile, RunRequest } from "@codebridge/core";
+import { acpPresets } from "./acp-presets.js";
 import { SessionLeaseStore } from "./session-lease.js";
 
 const idFormat = /^acp-[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -69,7 +70,7 @@ async function verifyFiles(item: Definition) {
 function startup(item: Definition, dir: string) {
   const home = privateDirectory(path.join(dir, "home-" + digest(item)));
   const profile: BackendProfile = { type: "generic-spawn", acpCommand: item.command, acpArgs: item.args, strictModel: true };
-  return { profile, env: { HOME: home, PATH: [path.dirname(item.command), "/usr/bin", "/bin"].join(path.delimiter),
+  return { profile, env: { HOME: home, PATH: [...new Set([path.dirname(item.command), path.dirname(process.execPath), "/usr/bin", "/bin"])].join(path.delimiter),
     LANG: "en_US.UTF-8", XDG_CONFIG_HOME: path.join(home, ".config"), XDG_DATA_HOME: path.join(home, ".local", "share") } };
 }
 
@@ -126,7 +127,7 @@ export class AcpInstances {
     });
   }
 
-  async register(id: string, name: string, cwd: string, argv: string[], approve?: string) {
+  async register(id: string, name: string, cwd: string, argv: string[], approve?: string, presetId?: string) {
     const dir = this.location(id);
     if (!path.isAbsolute(cwd) || !argv[0] || !path.isAbsolute(argv[0])) throw Error("acp_absolute_path_required");
     const current = fs.existsSync(dir) ? this.read(id).info : undefined;
@@ -137,9 +138,12 @@ export class AcpInstances {
       throw Error("acp_use_native_authentication");
     }
     const files = [command];
-    // Explicit file arguments (including interpreter scripts) are dependencies, not just strings.
+    // Only the exact built-in recipe may treat its fixed subcommand as a literal
+    // when a project happens to contain a same-named file or directory.
+    const preset = presetId && acpPresets.find(item => item.id===presetId);
+    const fixed = preset && JSON.stringify(preset.args) === JSON.stringify(args);
     for (const value of args) {
-      if (!path.isAbsolute(value) && fs.existsSync(path.join(cwd, value))) throw Error("acp_use_absolute_dependency");
+      if (!fixed && !path.isAbsolute(value) && fs.existsSync(path.join(cwd, value))) throw Error("acp_use_absolute_dependency");
       if (path.isAbsolute(value)) files.push(value);
     }
     const item = definition.parse({ agentId: id, displayName: name, cwd: fs.realpathSync(cwd), command,

@@ -1,3 +1,4 @@
+import type { BotChannel } from "./bot-accounts.js";
 import { readFileSync } from "node:fs";
 
 /** 唯一标识一次「飞书对话面」 */
@@ -21,6 +22,14 @@ export interface RunAttachment {
   dataBase64: string;
 }
 
+export interface AcpPreset {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  found: boolean;
+}
+
 /** Public metadata only. Launch commands and environment stay on Runner. */
 export interface AcpInstanceInfo {
   agentId: string;
@@ -40,6 +49,7 @@ export interface RunRequest {
   acpInstance?: { revision: string; actor: string; sessionId: string };
   slackPersonal?: boolean;
   slackAgentRevision?: string;
+  personalBot?: { channel: BotChannel; actorId: string; agentRevision: string };
   /** Never supply the host control plane to a delegated Feishu run. */
   delegated?: true;
   scheduledTask?: true;
@@ -221,7 +231,7 @@ export interface ChannelSessionMessage {
   effort?: string;
   permissionMode?: string;
   inputs?: Record<string, unknown>;
-  actorRef?: { channel: "feishu" | "telegram" | "slack"; id: string };
+  actorRef?: { channel: "feishu" | "telegram" | "slack" | BotChannel; id: string };
   replyContext?: ChannelReplyContext;
   attachments?: RunAttachment[];
   idempotencyKey?: string;
@@ -404,6 +414,7 @@ export interface RunContext {
   runId: string;
   acpInstance?: NonNullable<RunRequest["acpInstance"]> & { agentId: string };
   slackPersonal?: boolean;
+  pairedChannel?: BotChannel;
   cwd: string;
   prompt: string;
   attachments?: LocalMediaPath[];

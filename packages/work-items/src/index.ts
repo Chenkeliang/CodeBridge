@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import type { AgentEvent } from "@codebridge/core";
+import { isBotChannel, type AgentEvent } from "@codebridge/core";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { initializeSessionRuntimeSchema } from "./session-schema.js";
 import { projectSessionEvent } from "./session-projector.js";
@@ -635,6 +635,10 @@ export class SqliteEventStore {
         )
       GROUP BY channel`).all(since, since, until);
     for (const { channel, total } of rows) {
+      if (isBotChannel(channel)) {
+        result.bots = (result.bots ?? 0) + Number(total);
+        continue;
+      }
       if (channel === "slack") {
         result.slack = Number(total);
         continue;

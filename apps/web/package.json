@@ -27,6 +27,7 @@
     "clsx": "^2.1.1",
     "katex": "^0.18.4",
     "mermaid": "^11.16.1",
+    "qrcode.react": "4.2.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-markdown": "^10.1.0",

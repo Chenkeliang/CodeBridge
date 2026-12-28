@@ -1,3 +1,4 @@
+import { botChannel, isBotChannel, isPairedChannel, type BotChannel } from "@codebridge/core";
 import { instanceAvailable, type AcpInstances } from "./acp-instances.js";
 import type { SlackService } from "./slack.js";
 import { AgentRegistry, cloneSetupManifest, projectAgentStatus, projectSetupState } from "@codebridge/agent-registry";
@@ -29,6 +30,7 @@ export interface SessionApiOptions {
   agentRegistry?: AgentRegistry;
   instances?: AcpInstances;
   slack?: () => Pick<SlackService, "isCurrentRequest" | "canComplete"> | undefined;
+  bot?: (channel: BotChannel) => Pick<SlackService, "isCurrentRequest" | "canComplete"> | undefined;
   configStore?: ConfigStore;
   workItems: SqliteEventStore;
   executor?: RunExecutor;
@@ -111,6 +113,18 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
   }
 
   app.get("/v1/agents", (c) => c.json(agentListPayload()));
+
+  app.get("/v1/acp/presets", async (c) => {
+    if (!localWorkbench(c.req.raw)) return c.json({error:"local_management_only"},403);
+    if (!options.runner?.listAcpPresets) return c.json({error:"runner_unavailable"},503);
+    try {
+      const presets=await options.runner.listAcpPresets();
+      c.header("Cache-Control","no-store");
+      return c.json({presets});
+    } catch {
+      return c.json({error:"presets_unavailable",message:"请核对 Runner 版本与连接。"},503);
+    }
+  });
 
   app.get("/v1/agents/:agent_id", (c) => {
     const agent = currentProfiles().get(c.req.param("agent_id"));
@@ -264,6 +278,8 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     }
     const agentId = c.req.query("agent_id");
     const trashDates=trash?.read(),links=options.relatedTasks?.(),sources=options.catalog.sessionSources();
+    const botNames=new Map<string,string>(localWorkbench(c.req.raw) ?
+      options.configStore?.get().botAccounts?.map(b=>[botChannel(b.provider,b.id),b.name]) : []);
     const profiles = currentProfiles();
     let workbench: import("@codebridge/core").WorkbenchSidebar | undefined;
     if (library && c.req.query("workbench") === "true" && localWorkbench(c.req.raw)) {
@@ -278,7 +294,9 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
       }).map((session) => ({
         ...toApiSession(session),
         ...(session.archivedAt && trashDates?.[session.id]===session.archivedAt?{trashed:true}:{}),
-        ...(sources.has(session.id)?{channel_source:sources.get(session.id)}:{}),
+        ...(sources.has(session.id)?{channel_source:{
+          ...sources.get(session.id),botName:botNames.get(sources.get(session.id)!.channel),
+        }}:{}),
         ...(links?.has(session.id)?{related_task:links.get(session.id)}:{}),
         agent: profiles.get(session.agentId)?.displayName ?? session.agentId,
       })),
@@ -399,9 +417,11 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     }
     const channel = c.req.param("channel");
     const conversationId = c.req.param("conversation_id");
-    if (!["feishu","telegram","slack"].includes(channel)) return c.json({error:"unknown_channel"},404);
+    if (channel !== "feishu" && channel !== "telegram" && !isPairedChannel(channel))
+      return c.json({error:"unknown_channel"},404);
     const native = isNativeChannelRequest(c.req.raw);
-    if (channel === "slack" && (!native || !options.slack?.() || !options.coordinator))
+    const paired = isBotChannel(channel) ? options.bot?.(channel) : channel === "slack" ? options.slack?.() : undefined;
+    if (isPairedChannel(channel) && (!native || !paired || !options.coordinator))
       return c.json({error:"untrusted_channel"},403);
     const agent = body.agent_id === undefined ? currentAgents().find(candidate => candidate.status === "healthy")
       : typeof body.agent_id === "string" ? currentProfiles().get(body.agent_id) : undefined;
@@ -439,7 +459,7 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     const rawActorRef = body.actor_ref && typeof body.actor_ref === "object"
       ? body.actor_ref as Record<string, unknown>
       : null;
-    const actorRef = native && (channel === "feishu" || channel === "telegram" || channel === "slack")
+    const actorRef = native
       ? {
           channel,
           id: rawActorRef?.channel === channel && typeof rawActorRef.id === "string" && rawActorRef.id.trim()
@@ -450,10 +470,10 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     const custom = options.instances?.get(agent.agentId);
     if (custom && (!instanceAvailable(custom, cwd) || !actorRef || actorRef.id === "unknown" || body.reply_context))
       return c.json({error:"acp_scope_invalid"},403);
-    if (channel === "slack" && (!actorRef || !hasReplyToMessageId || !cwd || !body.agent_id ||
-        body.attachments || body.reply_context || agent.status !== "healthy" || !options.slack?.()?.isCurrentRequest({
+    if (isPairedChannel(channel) && (!actorRef || !hasReplyToMessageId || !cwd || !body.agent_id ||
+        body.attachments || body.reply_context || body.show_thinking !== false || agent.status !== "healthy" || !paired?.isCurrentRequest({
           actorId:actorRef.id, conversationId, replyToMessageId:String(body.reply_to_message_id), agentId:agent.agentId,cwd
-        }))) return c.json({error:"slack_binding_invalid"},403);
+        }))) return c.json({error:channel==="slack" ? "slack_binding_invalid" : "bot_binding_invalid"},403);
     const temporary = (body.reply_context as { temporary?: { grantId?: unknown } } | undefined)?.temporary;
     if (temporary !== undefined && (actorRef?.channel !== "feishu" || !temporary ||
         typeof temporary.grantId !== "string" || !/^[a-f0-9]{24}$/.test(temporary.grantId)))
@@ -1202,18 +1222,20 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
   app.use("/v1/deliveries/:turn_id/*", async (c,next) => {
     if (!isNativeChannelRequest(c.req.raw)) return c.json({error:"untrusted_channel"},403);
     const id = c.req.param("turn_id");
-    if (options.workItems.getTurn(id)?.message.actorRef?.channel === "slack") {
+    const channel = options.workItems.getTurn(id)?.message.actorRef?.channel;
+    if (isPairedChannel(channel)) {
+      const paired = channel === "slack" ? options.slack?.() : options.bot?.(channel);
       if (c.req.path.endsWith("/complete")) {
         const body = await readJson(c);
-        if (typeof body?.owner !== "string" || !options.slack?.()?.canComplete(id,body.owner))
-          return c.json({error:"slack_delivery_pending"},409);
+        if (typeof body?.owner !== "string" || !paired?.canComplete(id,body.owner))
+          return c.json({error:channel==="slack" ? "slack_delivery_pending" : "bot_delivery_pending"},409);
       }
     }
     await next();
   });
 
   app.get("/v1/deliveries", (c) => {
-    if (c.req.query("channel")==="slack" && !isNativeChannelRequest(c.req.raw))
+    if (isPairedChannel(c.req.query("channel")) && !isNativeChannelRequest(c.req.raw))
       return c.json({error:"untrusted_channel"},403);
     const channel = c.req.query("channel");
     if (!channel) return c.json({ error: "channel_required" }, 400);
@@ -1462,7 +1484,7 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     }
     const run=options.workItems.getRun(c.req.param("run_id"));
     const source=run?.turnId ? options.workItems.getTurn(run.turnId)?.message : undefined;
-    if(source?.actorRef?.channel==="slack" || (source?.acpRevision &&
+    if(isPairedChannel(source?.actorRef?.channel) || (source?.acpRevision &&
         (!localWorkbench(c.req.raw) || !body.request_id))) return c.json({resolved:false,error:"permission_scope_invalid"},403);
     const resolved = await options.runner.resolvePermission(
       c.req.param("run_id"),
@@ -1483,7 +1505,7 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
     }
     const run=options.workItems.getRun(c.req.param("run_id"));
     const message=run?.turnId ? options.workItems.getTurn(run.turnId)?.message : undefined;
-    if (message?.actorRef?.channel==="slack" || message?.acpRevision) {
+    if (isPairedChannel(message?.actorRef?.channel) || message?.acpRevision) {
       return c.json({ok:false,error:"steer_unsupported",message:"这个会话不支持运行中补充，请等本轮结束后再发。"},409);
     }
     // Register before forwarding. Timeout or rejected ACK never resurrects the previous source.

@@ -2,6 +2,7 @@
 
 ## Unreleased — source after npm 0.1.0
 
+- Add 13 local ACP launch presets and an opt-in private bot manager for Feishu, Telegram, Slack, Weixin, WeCom, DingTalk and Discord. Use separate account bindings, queues and delivery receipts. Show named sessions on the dashboard and require compatible readers before switching releases. Platform delivery still needs live verification.
 - Add locally approved ACP instances, optional Slack Socket Mode for a single paired user, and per-instance scheduling checks. Keep credential and permission decisions local.
 - Show related follow-ups and reviewed operations. Require native channel provenance for delivery and support explicit processing requests before private approval.
 

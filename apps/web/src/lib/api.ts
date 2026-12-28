@@ -243,7 +243,7 @@ export const api = {
   },
   management: () => request<ManagementSnapshot>("/v1/management"),
   changeManagement: (url: string, method: string, revision: string, body: unknown) => request<ManagementSnapshot>(`/v1/management${url}`, { method, headers: { "If-Match": revision }, body: JSON.stringify(body) }),
-  channelConnections: () => request<{ channels: Array<Pick<ManagedChannel, "channel" | "configured" | "connected" | "connection"> |
+  channelConnections: () => request<{ bots?:import("@codebridge/core").BotSummary; channels: Array<Pick<ManagedChannel, "channel" | "configured" | "connected" | "connection"> |
     { channel: "slack"; configured:boolean; connected:boolean; enabled:boolean; installationVerified:boolean;
       paired?: {name:string;user:string;dm:string}; connection?: never }> }>("/v1/management/connections"),
   testChannelConnection: (channel: ManagedChannel["channel"], revision: string, body: unknown) => request<ChannelVerification>(`/v1/management/connections/${channel}/test`, { method: "POST", headers: { "If-Match": revision }, body: JSON.stringify(body) }),
