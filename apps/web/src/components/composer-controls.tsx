@@ -103,10 +103,10 @@ export function ModelControls({ configOverrides, effort, model, modelOption, onC
         <Boxes className="size-3.5 shrink-0"/><span className="truncate">{modelLabel}</span>{intensity && <span className="cb-intensity"><Gauge size={13}/> {intensity}</span>}<ChevronDown className="size-3 opacity-60" />
       </Button>
     </PopoverTrigger>
-    <PopoverContent align="end" className="grid w-80 gap-4 border-line-strong text-ink-soft shadow-panel" side="top" surface="frosted">
+    <PopoverContent align="end" className="grid w-80 grid-cols-1 gap-4 border-line-strong text-ink-soft shadow-panel" side="top" surface="frosted">
       {modelOption && <ControlGroup label="Model">
         {modelOption.fixed
-          ? <span className="break-words text-xs text-muted">{modelLabel} · 主机已固定模型</span>
+          ? <span className="[overflow-wrap:anywhere] text-xs text-muted">{modelLabel} · 主机已固定模型</span>
           : <SessionConfigSelect ariaLabel={modelOption.name} label={defaultModelLabel(modelOption)} onValue={onModel} option={modelOption} value={model} wide />}
       </ControlGroup>}
       {thoughtLevelOption && <ReasoningLevelControl onValue={onEffort} option={thoughtLevelOption} value={effort} />}
@@ -123,7 +123,7 @@ export function ModelControls({ configOverrides, effort, model, modelOption, onC
 }
 
 function ControlGroup({ children, label }: { children: ReactNode; label: string }) {
-  return <div className="grid gap-1.5">
+  return <div className="grid min-w-0 grid-cols-1 gap-1.5">
     <span className="text-xs font-medium text-ink">{label}</span>
     {children}
   </div>;
@@ -156,9 +156,9 @@ function ReasoningLevelSlider({ committedIndex, levels, onValue, value }: {
 }) {
   const [previewIndex, setPreviewIndex] = useState(committedIndex);
   const active = levels[previewIndex] ?? levels[0]!;
-  return <div className="grid gap-3">
+  return <div className="grid min-w-0 grid-cols-1 gap-3">
     <div className="flex items-center justify-between gap-3">
-      <span className="text-xs font-medium text-ink">推理强度</span>
+      <span className="shrink-0 text-xs font-medium text-ink">推理强度</span>
       <span className="flex min-w-0 items-center gap-2">
         {value && <button className="text-xs text-muted underline underline-offset-2" onClick={() => onValue("")} type="button">恢复默认</button>}
         <span className="truncate text-xs text-muted">{active.name || active.value}</span>
@@ -231,7 +231,7 @@ function SessionConfigSelect({ ariaLabel, label, onValue, option, value, wide = 
       aria-label={ariaLabel}
       className={cn(
         "h-8 gap-1 border-line bg-surface-soft px-2 py-0 text-xs shadow-none focus-visible:ring-1",
-        wide ? "w-full" : "max-w-44",
+        wide ? "w-full min-w-0" : "max-w-44",
         value ? "text-ink-soft" : "text-muted",
       )}
       title={selected?.description ?? triggerLabel}
@@ -239,7 +239,7 @@ function SessionConfigSelect({ ariaLabel, label, onValue, option, value, wide = 
       {ariaLabel === "Permission" && <ShieldCheck size={14}/>}
       <SelectValue>{triggerLabel}</SelectValue>
     </SelectTrigger>
-    <SelectContent className="max-w-80 border-line-strong text-ink-soft shadow-panel" surface="frosted">
+    <SelectContent side={wide ? "bottom" : "top"} className="cb-option-list border-line-strong text-ink-soft shadow-panel" surface="frosted">
       {!selected && <SelectItem className="data-[highlighted]:bg-surface-soft" value={DEFAULT_SELECT_VALUE}>{label}</SelectItem>}
       {option.values.map((candidate) => <SelectItem className="data-[highlighted]:bg-surface-soft" key={candidate.value} textValue={candidate.name || candidate.value} value={candidate.value}>
         <span className="grid gap-0.5 py-0.5">

@@ -3,7 +3,7 @@
   scrollbar-width: thin;
   scrollbar-color: var(--agnet-line-strong) transparent;
 }
-.cb-shell :is(.resource-heading,.resource-content:not(.resource-editor),.sys-wrap,.sys-dock) {
+.cb-shell :is(.resource-heading,.resource-content,.sys-wrap,.sys-dock) {
   width: var(--page);
   max-width: none;
   padding-inline: 0;
@@ -16,7 +16,7 @@
   justify-content: space-between;
   align-items: center;
   gap: 16px;
-  padding-block: clamp(26px,4.2vw,58px) 28px;
+  padding-block: clamp(24px,2.5vw,36px) 24px;
   margin-block: 0;
 }
 .cb-shell .resource-heading > div:first-child,
@@ -490,7 +490,7 @@
 }
 .cb-shell .agent-overview {
   padding: 13px 19px;
-  margin: 0 0 15px;
+  margin: 0;
 }
 .cb-shell .cb-agent-cards .resource-agent-row {
   display: grid;
@@ -918,7 +918,7 @@
     box-shadow: none;
     color: var(--agnet-muted);
   }
-  .cb-plan-row .cb-plan-more { width: 40px; height: 40px; margin-right: -6px; }
+  .cb-plan-row .cb-plan-more { width: 40px; height: 40px; }
   .cb-shell .resource-skill-grid .resource-skill {
     grid-template-columns: 36px minmax(0,1fr) auto 14px;
     gap: 6px 10px;
@@ -954,9 +954,41 @@
   }
   .cb-shell .cb-agent-cards .resource-agent,
   .cb-shell .resource-channels[data-index=true] > :is(button,.cb-channel-placeholder) {
-    padding: 18px;
+    padding: 16px;
     border-radius: 18px;
-    min-height: 152px;
+  }
+  .cb-shell .cb-agent-cards .resource-agent-row,
+  .cb-shell .resource-channels[data-index=true] > :is(button,.cb-channel-placeholder) {
+    grid-template-columns: 40px minmax(0,1fr) auto;
+    gap: 12px;
+    min-height: 0;
+  }
+  .cb-shell .cb-agent-cards .resource-icon,
+  .cb-shell .resource-channels[data-index=true] .resource-icon,
+  .cb-channel-placeholder > i {
+    width: 40px;
+    height: 40px;
+    border-radius: 13px;
+  }
+  .cb-shell .cb-agent-cards .agent-readout,
+  .cb-shell .resource-channels[data-index=true] .resource-state,
+  .cb-channel-placeholder > span:nth-child(2) {
+    grid-column: 3;
+    grid-row: 1;
+    align-self: center;
+  }
+  .cb-shell .cb-agent-cards .resource-agent-row > div:nth-child(2),
+  .cb-shell .resource-channels[data-index=true] > button > span:nth-child(2),
+  .cb-channel-placeholder > span:nth-child(3) {
+    grid-column: 2;
+    grid-row: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .cb-shell .resource-channels[data-index=true] .cb-card-hint,
+  .cb-channel-placeholder > span:last-child {
+    grid-column: 2/-1;
+    grid-row: 2;
   }
   .cb-shell .sys-layout[data-index=true] .sys-segments {
     grid-template-columns: minmax(0,1fr)!important;

@@ -497,6 +497,10 @@
   height: 39px;
   border-radius: 12px;
 }
+@media (max-height: 520px) {
+  .cb-rail { overflow-y: auto; padding-block: 8px; gap: 4px; scrollbar-width: thin; }
+  .cb-rail > div { flex: none; overflow: visible; padding-block: 6px; }
+}
 .cb-rail button:nth-child(2):not(.cb-rail>div *) {
   background: var(--agnet-surface);
   border: 1px solid var(--agnet-line);
@@ -533,7 +537,9 @@
   margin: auto;
   inset: 0;
   width: min(420px,calc(100vw - 28px));
-  max-height: calc(100dvh - 40px);
+  max-height: calc(100dvh - 28px);
+  max-width: calc(100vw - 24px);
+  overflow: hidden;
   background: var(--agnet-surface);
   border-radius: 22px;
   padding: 0;
@@ -542,17 +548,36 @@
   border: 1px solid var(--agnet-line);
 }
 .cb-edit form {
-  display: grid;
-  gap: 16px;
-  min-width: 0;
-  padding: 22px;
+  --edit-inset: clamp(14px, 5vw, 22px);
+  display: flex;
+  flex-direction: column;
+  max-height: inherit;
+  padding-block: min(4dvh, 18px);
 }
 .cb-edit form > * {
   min-width: 0;
+  padding-inline: var(--edit-inset);
+}
+.cb-edit-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding-block: 10px 16px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.cb-edit-body fieldset { min-width: 0; }
+.cb-edit-body p { text-wrap: pretty; }
+@media (max-height: 500px) {
+  .cb-edit-body .cb-choices { max-height: none; overflow: visible; }
+  .cb-edit-body { gap: 10px; grid-auto-rows: max-content; }
 }
 .cb-edit header,
 .cb-edit footer {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
 }
@@ -564,6 +589,8 @@
   font-weight: 640;
 }
 .cb-edit footer {
+  padding-top: 10px;
+  border-top: 1px solid var(--agnet-line);
   justify-content: flex-end;
   flex-wrap: wrap;
 }
@@ -575,6 +602,7 @@
 }
 .cb-path-picker button {
   display: flex;
+  min-height: 32px;
   gap: 5px;
   align-items: center;
   font-size: 12px;
@@ -613,6 +641,7 @@
   overflow-wrap: anywhere;
 }
 .cb-edit .cb-edit-path {
+  overflow-wrap: anywhere;
   display: flex;
   gap: 9px;
   align-items: center;
@@ -635,7 +664,7 @@
   padding: 4px;
   border-radius: 14px;
   border: 1px solid var(--agnet-line);
-  max-height: min(250px,40vh);
+  max-height: min(250px,40dvh);
   overflow-y: auto;
   gap: 3px;
 }

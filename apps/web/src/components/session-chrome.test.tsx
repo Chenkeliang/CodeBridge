@@ -245,6 +245,59 @@ describe("SessionPanel menus", () => {
     host.remove();
   });
 
+  it.each(["rename", "delete"] as const)("returns from header %s to actions on Escape", async menuView => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const onMenu = vi.fn(), onMenuView = vi.fn(), onUpdate = vi.fn(), onDelete = vi.fn();
+    try {
+      await act(async () => root.render(<SessionHeader agent={agent} session={session} menuOpen
+        menuView={menuView} panelOpen={false} renameDraft="标题" runState="idle"
+        onMenu={onMenu} onMenuView={onMenuView} onRenameDraft={vi.fn()}
+        onTogglePanel={vi.fn()} onUpdate={onUpdate} onDelete={onDelete}/>));
+      const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      await act(async () => { document.activeElement!.dispatchEvent(escape); });
+      expect(escape.defaultPrevented).toBe(true);
+      expect(onMenuView).toHaveBeenCalledWith("actions");
+      expect(onMenu).not.toHaveBeenCalled();
+      expect(onUpdate).not.toHaveBeenCalled();
+      expect(onDelete).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+    }
+  });
+
+  it("keeps the row actions inside the session dialog but outside its scroller", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const props = panelProps();
+    try {
+      await act(async () => root.render(<SessionPanel {...props} />));
+      const dialog = host.querySelector("dialog")!;
+      const row = dialog.querySelector(`button[aria-label="管理 ${session.title}"]`)!;
+      await act(async () => { row.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+      const rename = [...dialog.querySelectorAll("button")].find(el => el.textContent === "重命名")!;
+      expect(rename).toBeDefined();
+      expect(dialog.querySelector("#workbench-session-panel")!.contains(rename)).toBe(false);
+      await act(async () => {
+        rename.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+        rename.click();
+      });
+      const name = dialog.querySelector<HTMLInputElement>(`#session-name-${session.session_id}`)!;
+      expect(name.value).toBe(session.title);
+      const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      await act(async () => { name.dispatchEvent(escape); });
+      expect(escape.defaultPrevented).toBe(true);
+      expect(row.getAttribute("aria-expanded")).toBe("false");
+      expect(props.onClose).not.toHaveBeenCalled();
+      expect(props.onUpdateSession).not.toHaveBeenCalled();
+      expect(props.onSession).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+    }
+  });
+
   it("closes a Session row menu after clicking elsewhere", () => {
     const host = document.body.appendChild(document.createElement("div"));
     const root = createRoot(host);

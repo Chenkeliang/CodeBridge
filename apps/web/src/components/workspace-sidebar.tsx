@@ -2,6 +2,7 @@ import type { WorkbenchProject, WorkbenchSpace } from "@codebridge/core";
 import type { AgentSession } from "@/lib/types";
 import { orderSessions } from "@/lib/workbench-logic";
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { type WorkspaceAction, type WorkspaceActions, WorkspaceEditor } from "./workspace-editor";
 import {
   Archive,
@@ -67,9 +68,9 @@ const filters: Record<FilterState, string> = {
 function RowMenu({ label, children }: { label: string; children: ReactNode }) {
   const button = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
-  const [opened, setOpened] = useState(false);
-  useEffect(() => {
-    if (!opened || !menu.current || !button.current) return;
+  const [menuHost, setMenuHost] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (!menuHost || !menu.current || !button.current) return;
     const panel = menu.current;
     const trigger = button.current;
     const box = trigger.getBoundingClientRect();
@@ -81,7 +82,7 @@ function RowMenu({ label, children }: { label: string; children: ReactNode }) {
       : Math.max(6, box.top - panel.offsetHeight - 6)) + "px";
     panel.querySelector<HTMLElement>("button:not(:disabled)")?.focus({ preventScroll: true });
     function close() {
-      setOpened(false);
+      setMenuHost(null);
     }
     function outside(e: Event) {
       if (!panel.contains(e.target as Node) && !trigger.contains(e.target as Node)) {
@@ -107,32 +108,37 @@ function RowMenu({ label, children }: { label: string; children: ReactNode }) {
       document.removeEventListener("scroll", outside, true);
       window.removeEventListener("resize", close);
     };
-  }, [opened]);
+  }, [menuHost]);
   return (
     <>
       <button
         type="button"
         className="cb-tiny"
         ref={button}
-        aria-expanded={opened}
+        aria-expanded={!!menuHost}
         aria-label={label}
         title="更多操作"
-        onClick={() => setOpened((v) => !v)}
+        onClick={event => {
+          // Escape the scrolling tree, but stay in the native drawer's top layer.
+          const host = event.currentTarget.closest<HTMLElement>("dialog, .cb-shell") ?? document.body;
+          setMenuHost(current => current ? null : host);
+        }}
       >
         <MoreHorizontal size={17} />
       </button>
-      {opened && (
+      {menuHost && createPortal(
         <div
           className="cb-tree-menu"
           role="group"
           aria-label={label}
           ref={menu}
           onClick={(e) => {
-            if ((e.target as Element).closest("button")) setOpened(false);
+            if ((e.target as Element).closest("button")) setMenuHost(null);
           }}
         >
           {children}
-        </div>
+        </div>,
+        menuHost,
       )}
     </>
   );

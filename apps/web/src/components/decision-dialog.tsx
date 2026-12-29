@@ -101,19 +101,21 @@ function DecisionDialog({ prompt, decide }: { prompt: Decision; decide: (value: 
             <X size={17} />
           </button>
         </header>
-        <p id={id + "-detail"}>{prompt.detail}</p>
-        {prompt.inputLabel && (
-          <label>
-            {prompt.inputLabel}
-            <input
-              data-initial
-              value={answer}
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(e) => setAnswer(e.target.value)}
-            />
-          </label>
-        )}
+        <div className="decision-body">
+          <p id={id + "-detail"}>{prompt.detail}</p>
+          {prompt.inputLabel && (
+            <label>
+              {prompt.inputLabel}
+              <input
+                data-initial
+                value={answer}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(e) => setAnswer(e.target.value)}
+              />
+            </label>
+          )}
+        </div>
         <footer>
           <Button
             type="button"

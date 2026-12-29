@@ -1,10 +1,12 @@
 .co-page h2{font-size:16px;font-weight:600}
 .co-page p,.co-page small{display:block;color:var(--agnet-muted);line-height:1.7;overflow-wrap:anywhere}
-.co-page p{font-size:14px}
+.co-page p{font-size:14px;text-wrap:pretty}
 .co-page small{font-size:12px}
 .co-bar,.co-row,.co-link,.co-mark{display:flex;align-items:center;gap:12px}
 .co-bar{justify-content:space-between;flex-wrap:wrap}
 .co-bar input{max-width:28rem}
+.sandbox > .co-bar {display:grid;grid-template-columns:minmax(0,1fr) auto}
+.sandbox > .co-bar small {text-wrap:pretty}
 .co-find {flex-wrap:nowrap;gap:8px}
 .co-find input {min-width:0;flex:1}
 .co-find button {flex:none}
@@ -32,4 +34,3 @@
 .co-page strong{font-size:15px;font-weight:600}
 .co-row small{margin-top:4px}
 .co-row .co-link{background:var(--agnet-accent-soft);padding:5px 10px;border-radius:8px;font-size:13px}
-.co-page .resource-panel-body .co-bar{align-items:flex-start}

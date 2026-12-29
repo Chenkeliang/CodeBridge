@@ -660,65 +660,66 @@ function ProviderEditor({ draft, originalId, saveError, saving, testing, testRes
 
   return <dialog ref={dialog} className="resource-provider-dialog" aria-label={originalId ? "编辑模型供应商" : "添加模型供应商"}
     onCancel={event => { event.preventDefault(); if (!saving && !testing) onClose(); }}>
-    <div className="p-5">
-      <div className="flex items-center justify-between">
+    <div className="provider-layout">
+      <div className="flex items-center justify-between gap-2">
         <h3 className="break-all text-base font-semibold text-ink">{originalId ? `编辑模型供应商 · ${originalId}` : "添加模型供应商"}</h3>
         <button aria-label="关闭" className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:bg-surface-soft" disabled={saving || testing} onClick={onClose} type="button"><X className="size-4" /></button>
       </div>
 
-      <fieldset className="mt-4 grid min-w-0 gap-4" disabled={saving || testing}>
-        <Field label="ID(小写字母/数字/连字符/下划线)">
-          <input aria-invalid={Boolean(idIssue)} className={cn(inputCls(), idIssue && "border-danger")} disabled={Boolean(originalId)} onChange={(e) => patch({ id: e.target.value.trim() })} placeholder="deepseek" value={draft.id} />
-          {idIssue && <span className={cn("text-[11px]", "text-danger")}>{idIssue}</span>}
-        </Field>
-        <Field label="Base URL">
-          <input className={inputCls()} onChange={(e) => patch({ baseUrl: e.target.value.trim() })} placeholder="https://api.deepseek.com/v1" value={draft.baseUrl} />
-        </Field>
-        <Field label="API 协议">
-          <select className={inputCls()} onChange={(e) => patch({ api: e.target.value })} value={draft.api}>
-            {API_PROTOCOLS.map((protocol) => <option key={protocol} value={protocol}>{protocol}</option>)}
-          </select>
-        </Field>
-        <Field label="API Key(明文保存在本机 models.json)">
-          <input type="password" autoComplete="off" spellCheck={false} className={inputCls()} onChange={(e) => patch({ apiKey: e.target.value })} placeholder="sk-…" value={draft.apiKey} />
-        </Field>
-        <label className={cn("flex items-center gap-2 text-xs", "text-ink-soft")}>
-          <input checked={draft.authHeader} onChange={(e) => patch({ authHeader: e.target.checked })} type="checkbox" />
-          使用 Authorization: Bearer 头(关闭则发 x-api-key)
-        </label>
+      <div className="provider-fields">
+        <fieldset className="grid min-w-0 gap-4" disabled={saving || testing}>
+          <Field label="ID(小写字母/数字/连字符/下划线)">
+            <input aria-invalid={Boolean(idIssue)} className={cn(inputCls(), idIssue && "border-danger")} disabled={Boolean(originalId)} onChange={(e) => patch({ id: e.target.value.trim() })} placeholder="deepseek" value={draft.id} />
+            {idIssue && <span className={cn("text-[11px]", "text-danger")}>{idIssue}</span>}
+          </Field>
+          <Field label="Base URL">
+            <input className={inputCls()} onChange={(e) => patch({ baseUrl: e.target.value.trim() })} placeholder="https://api.deepseek.com/v1" value={draft.baseUrl} />
+          </Field>
+          <Field label="API 协议">
+            <select className={inputCls()} onChange={(e) => patch({ api: e.target.value })} value={draft.api}>
+              {API_PROTOCOLS.map((protocol) => <option key={protocol} value={protocol}>{protocol}</option>)}
+            </select>
+          </Field>
+          <Field label="API Key(明文保存在本机 models.json)">
+            <input type="password" autoComplete="off" spellCheck={false} className={inputCls()} onChange={(e) => patch({ apiKey: e.target.value })} placeholder="sk-…" value={draft.apiKey} />
+          </Field>
+          <label className={cn("flex items-center gap-2 text-xs", "text-ink-soft")}>
+            <input checked={draft.authHeader} onChange={(e) => patch({ authHeader: e.target.checked })} type="checkbox" />
+            使用 Authorization: Bearer 头(关闭则发 x-api-key)
+          </label>
 
-        <div className="mt-1 flex items-center justify-between">
-          <span className={cn("font-brand text-xs font-normal uppercase tracking-[0.08em]", "text-faint")}>模型({draft.models.length})</span>
-          <button className={cn("flex items-center gap-1 rounded-md border px-2 py-1 text-xs", "text-ink-soft", "border-line", "hover:bg-surface-soft")} onClick={() => patch({ models: [...draft.models, { id: "", reasoning: false, input: ["text"] }] })} type="button"><Plus className="size-3" />添加模型</button>
-        </div>
-        {draft.models.map((model, index) => (
-          <div className={cn("grid gap-2 rounded-lg border p-3", "bg-surface-tint", "border-line")} key={index}>
-            <div className="flex gap-2">
-              <input aria-label="模型 id" className={cn(inputCls(), "flex-1")} onChange={(e) => patchModel(index, { id: e.target.value.trim() })} placeholder="模型 id,如 glm-4.6" value={model.id} />
-              <button aria-label="移除模型" className={cn("grid size-8 shrink-0 place-items-center rounded-md", "text-muted", "hover:bg-surface-soft")} onClick={() => patch({ models: draft.models.filter((_, i) => i !== index) })} type="button"><Trash2 className="size-3.5" /></button>
-            </div>
-            <input aria-label="显示名" className={inputCls()} onChange={(e) => patchModel(index, { name: e.target.value })} placeholder="显示名(可选)" value={model.name ?? ""} />
-            <div className="flex flex-wrap items-center gap-4 text-xs">
-              <label className={cn("flex items-center gap-1.5", "text-ink-soft")}>
-                <input checked={model.reasoning ?? false} onChange={(e) => patchModel(index, e.target.checked ? { reasoning: true, thinkingLevelMap: model.thinkingLevelMap ?? { ...DEFAULT_LEVEL_MAP } } : { reasoning: false, thinkingLevelMap: undefined })} type="checkbox" />
-                支持推理(思考等级)
-              </label>
-              <label className={cn("flex items-center gap-1.5", "text-ink-soft")}>
-                上下文
-                <select className={cn(inputCls(), "w-28")} onChange={(e) => patchModel(index, { contextWindow: e.target.value === "custom" ? (model.contextWindow ?? 128000) : Number(e.target.value) || undefined })} value={CONTEXT_PRESETS.some(([, v]) => v === model.contextWindow) ? String(model.contextWindow) : model.contextWindow ? "custom" : "128000"}>
-                  {CONTEXT_PRESETS.map(([label, value]) => <option key={value} value={value}>{label}</option>)}
-                  {model.contextWindow && !CONTEXT_PRESETS.some(([, v]) => v === model.contextWindow) && <option value="custom">{Math.round(model.contextWindow / 1000)}K(自定义)</option>}
-                </select>
-              </label>
-            </div>
+          <div className="mt-1 flex items-center justify-between">
+            <span className={cn("font-brand text-xs font-normal uppercase tracking-[0.08em]", "text-faint")}>模型({draft.models.length})</span>
+            <button className={cn("flex items-center gap-1 rounded-md border px-2 py-1 text-xs", "text-ink-soft", "border-line", "hover:bg-surface-soft")} onClick={() => patch({ models: [...draft.models, { id: "", reasoning: false, input: ["text"] }] })} type="button"><Plus className="size-3" />添加模型</button>
           </div>
-        ))}
-      </fieldset>
+          {draft.models.map((model, index) => (
+            <div className={cn("grid gap-2 rounded-lg border p-3", "bg-surface-tint", "border-line")} key={index}>
+              <div className="flex gap-2">
+                <input aria-label="模型 id" className={cn(inputCls(), "flex-1")} onChange={(e) => patchModel(index, { id: e.target.value.trim() })} placeholder="模型 id,如 glm-4.6" value={model.id} />
+                <button aria-label="移除模型" className={cn("grid size-8 shrink-0 place-items-center rounded-md", "text-muted", "hover:bg-surface-soft")} onClick={() => patch({ models: draft.models.filter((_, i) => i !== index) })} type="button"><Trash2 className="size-3.5" /></button>
+              </div>
+              <input aria-label="显示名" className={inputCls()} onChange={(e) => patchModel(index, { name: e.target.value })} placeholder="显示名(可选)" value={model.name ?? ""} />
+              <div className="flex flex-wrap items-center gap-4 text-xs">
+                <label className={cn("flex items-center gap-1.5", "text-ink-soft")}>
+                  <input checked={model.reasoning ?? false} onChange={(e) => patchModel(index, e.target.checked ? { reasoning: true, thinkingLevelMap: model.thinkingLevelMap ?? { ...DEFAULT_LEVEL_MAP } } : { reasoning: false, thinkingLevelMap: undefined })} type="checkbox" />
+                  支持推理(思考等级)
+                </label>
+                <label className={cn("flex items-center gap-1.5", "text-ink-soft")}>
+                  上下文
+                  <select className={cn(inputCls(), "w-28")} onChange={(e) => patchModel(index, { contextWindow: e.target.value === "custom" ? (model.contextWindow ?? 128000) : Number(e.target.value) || undefined })} value={CONTEXT_PRESETS.some(([, v]) => v === model.contextWindow) ? String(model.contextWindow) : model.contextWindow ? "custom" : "128000"}>
+                    {CONTEXT_PRESETS.map(([label, value]) => <option key={value} value={value}>{label}</option>)}
+                    {model.contextWindow && !CONTEXT_PRESETS.some(([, v]) => v === model.contextWindow) && <option value="custom">{Math.round(model.contextWindow / 1000)}K(自定义)</option>}
+                  </select>
+                </label>
+              </div>
+            </div>
+          ))}
+        </fieldset>
 
-      {testResult && <p className={cn("mt-4 break-words text-sm", testResult.ok ? "text-success" : "text-danger")} role={testResult.ok ? "status" : "alert"}>{testResult.detail}</p>}
-      {saveError && <div className={cn("mt-4 flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs", "bg-danger-soft", "text-danger", "border-line-strong")} role="alert"><X className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 flex-1 break-words">{saveError}</span></div>}
-
-      <div className="mt-5 flex flex-wrap items-center gap-2">
+        {testResult && <p className={cn("mt-4 break-words text-sm", testResult.ok ? "text-success" : "text-danger")} role={testResult.ok ? "status" : "alert"}>{testResult.detail}</p>}
+        {saveError && <div className={cn("mt-4 flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs", "bg-danger-soft", "text-danger", "border-line-strong")} role="alert"><X className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 flex-1 break-words">{saveError}</span></div>}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
         <button className={cn("flex h-8 items-center gap-1.5 rounded-md border px-3 text-xs", "bg-accent", "text-accent-ink", "border-line-strong", (!canSave || saving) && "opacity-40")} disabled={!canSave || saving || testing} onClick={onSave} type="button">
           {saving ? <LoaderCircle className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}保存
         </button>

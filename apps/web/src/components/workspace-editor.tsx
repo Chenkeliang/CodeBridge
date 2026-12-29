@@ -192,109 +192,111 @@ export function WorkspaceEditor(
             <X />
           </Button>
         </header>
-        {!kind.startsWith("rename") && kind !== "addSpace" && (
-          <p className="cb-edit-path">
-            {kind === "addProject" ? <LayerStack /> : <Folder />}
-            <span>{title}{"project" in action && action.project.cwd && <small>{action.project.cwd}</small>}</span>
-          </p>
-        )}
-        {named && (
-          <label>
-            {kind === "start" ? "会话标题（可选）" : "名称"}
-            <input
-              disabled={busy}
-              autoComplete="off"
-              maxLength={kind.includes("Session") || kind === "start" ? 160 : 80}
-              placeholder={kind === "start" ? "未命名会话" : "输入名称"}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
-          </label>
-        )}
-        {kind === "addProject" && (
-          <>
-            <div className="cb-path-picker">
-              <label htmlFor="project-path">项目路径</label>
-              <button type="button" disabled={busy} onClick={() => void selectDirectory()}>
-                <Folder size={15} />选择目录
-              </button>
+        <div className="cb-edit-body">
+          {!kind.startsWith("rename") && kind !== "addSpace" && (
+            <p className="cb-edit-path">
+              {kind === "addProject" ? <LayerStack /> : <Folder />}
+              <span>{title}{"project" in action && action.project.cwd && <small>{action.project.cwd}</small>}</span>
+            </p>
+          )}
+          {named && (
+            <label>
+              {kind === "start" ? "会话标题（可选）" : "名称"}
               <input
-                id="project-path"
-                spellCheck={false}
-                required
-                placeholder="/workspace/project"
                 disabled={busy}
                 autoComplete="off"
-                value={cwd}
-                onChange={(e) => setCwd(e.target.value)}
+                maxLength={kind.includes("Session") || kind === "start" ? 160 : 80}
+                placeholder={kind === "start" ? "未命名会话" : "输入名称"}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
               />
-            </div>
-            <p>使用已有目录的绝对路径。保存前会检查访问权限。</p>
-          </>
-        )}
-        {kind === "start" && (
-          <fieldset disabled={busy}>
-            <legend>使用 Agent</legend>
-            <div className="cb-choices">
-              {agents.map((a) => (
-                <button
-                  key={a.agent_id}
-                  type="button"
-                  disabled={a.status !== "healthy"}
-                  aria-pressed={a.agent_id === agent}
-                  onClick={() => setAgent(a.agent_id)}
-                >
-                  <BrandAgentIcon agentId={a.agent_id} className="size-4" />
-                  <span>{a.display_name}</span>
-                  {a.status !== "healthy"
-                    ? <small>{statusLabel[a.status] ?? "未就绪"}</small>
-                    : a.agent_id === agent && <Check />}
+            </label>
+          )}
+          {kind === "addProject" && (
+            <>
+              <div className="cb-path-picker">
+                <label htmlFor="project-path">项目路径</label>
+                <button type="button" disabled={busy} onClick={() => void selectDirectory()}>
+                  <Folder size={15} />选择目录
                 </button>
-              ))}
-            </div>
-          </fieldset>
-        )}
-        {move && (
-          <>
-            <p>
-              {kind === "moveProject"
-                ? "整个目录随会话一起移动，磁盘文件保持原位。"
-                : "只整理列表分组，运行目录和历史保持不变。"}
-            </p>
-            <div className="cb-choices">
-              {choices.map((choice) => (
-                <button
-                  key={choice.id}
-                  type="button"
-                  onClick={() => setTarget(choice.id)}
-                  aria-pressed={target === choice.id}
+                <input
+                  id="project-path"
+                  spellCheck={false}
+                  required
+                  placeholder="/workspace/project"
                   disabled={busy}
-                >
-                  {"spaceId" in choice ? <Folder /> : <LayerStack />}
-                  <span>
-                    {choice.name}
-                    {"spaceId" in choice && (
-                      <small>
-                        {view.spaces.find((s) => s.id === choice.spaceId)?.name} · {(choice as WorkbenchProject).cwd}
-                      </small>
-                    )}
-                  </span>
-                  {target === choice.id && <Check />}
-                </button>
-              ))}
-              {!choices.length && <p>{kind === "moveProject" ? "请先新建另一个工作空间。" : "请先添加另一个目录。"}</p>}
-            </div>
-          </>
-        )}
-        {trash && (
-          <p>
-            {session
-              ? "回收站中的会话可恢复。要永久删除，需在回收站单独确认。"
-              : "仅移入工作台回收站，磁盘文件保留。请先移走其中的项目和会话。"}
-          </p>
-        )}
-        {kind === "archiveSession" && <p>会话将从当前列表隐藏，可在「已归档」中恢复。</p>}
-        {problem && <p role="alert">{problem}</p>}
+                  autoComplete="off"
+                  value={cwd}
+                  onChange={(e) => setCwd(e.target.value)}
+                />
+              </div>
+              <p>使用已有目录的绝对路径。保存前会检查访问权限。</p>
+            </>
+          )}
+          {kind === "start" && (
+            <fieldset disabled={busy}>
+              <legend>使用 Agent</legend>
+              <div className="cb-choices">
+                {agents.map((a) => (
+                  <button
+                    key={a.agent_id}
+                    type="button"
+                    disabled={a.status !== "healthy"}
+                    aria-pressed={a.agent_id === agent}
+                    onClick={() => setAgent(a.agent_id)}
+                  >
+                    <BrandAgentIcon agentId={a.agent_id} className="size-4" />
+                    <span>{a.display_name}</span>
+                    {a.status !== "healthy"
+                      ? <small>{statusLabel[a.status] ?? "未就绪"}</small>
+                      : a.agent_id === agent && <Check />}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
+          )}
+          {move && (
+            <>
+              <p>
+                {kind === "moveProject"
+                  ? "整个目录随会话一起移动，磁盘文件保持原位。"
+                  : "只整理列表分组，运行目录和历史保持不变。"}
+              </p>
+              <div className="cb-choices">
+                {choices.map((choice) => (
+                  <button
+                    key={choice.id}
+                    type="button"
+                    onClick={() => setTarget(choice.id)}
+                    aria-pressed={target === choice.id}
+                    disabled={busy}
+                  >
+                    {"spaceId" in choice ? <Folder /> : <LayerStack />}
+                    <span>
+                      {choice.name}
+                      {"spaceId" in choice && (
+                        <small>
+                          {view.spaces.find((s) => s.id === choice.spaceId)?.name} · {(choice as WorkbenchProject).cwd}
+                        </small>
+                      )}
+                    </span>
+                    {target === choice.id && <Check />}
+                  </button>
+                ))}
+                {!choices.length && <p>{kind === "moveProject" ? "请先新建另一个工作空间。" : "请先添加另一个目录。"}</p>}
+              </div>
+            </>
+          )}
+          {trash && (
+            <p>
+              {session
+                ? "回收站中的会话可恢复。要永久删除，需在回收站单独确认。"
+                : "仅移入工作台回收站，磁盘文件保留。请先移走其中的项目和会话。"}
+            </p>
+          )}
+          {kind === "archiveSession" && <p>会话将从当前列表隐藏，可在「已归档」中恢复。</p>}
+          {problem && <p role="alert">{problem}</p>}
+        </div>
         <footer>
           <Button disabled={busy} type="button" variant="ghost" onClick={onClose}>取消</Button>
           {kind === "start" && (

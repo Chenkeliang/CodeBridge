@@ -43,7 +43,7 @@
 .pa-actions,.pa-bar,.pa-remind,.pa-meta { flex-wrap:wrap }
 .pa-bar,.pa-line {justify-content:space-between}
 .pa-body button { transition:background-color .17s,color .17s,box-shadow .18s,transform .24s var(--cb-spring) }
-.pa-body button:not(:disabled):active {transform: scale(.985)}
+.pa-body button:not(:disabled, [role=combobox]):active {transform: scale(.985)}
 .pa .pa-body button:focus-visible {outline-offset:-3px}
 .pa-note,.pa-explain,.pa-local p,.pa .resource-empty p {font-size:13px;color:var(--pa-muted)}
 .pa-note { margin-bottom:-5px }
@@ -130,6 +130,8 @@ button.pa-item:not(:disabled):hover {background:var(--pa-soft)}
   width:100%;background:var(--agnet-surface-tint);border-radius:12px;line-height:1.68;padding:12px 14px;border:var(--pa-rule);resize:vertical;
 }
 .pa-settings {width:min(100%,740px);margin:0 auto}
+.pa-settings label:has(> input[type=checkbox]) {line-height:1.6;text-wrap:pretty}
+.pa-settings label > input[type=checkbox] {flex:none;align-self:flex-start;margin-top:.3em}
 .pa-settings-group,.pa-rules[open],.pa-rule {display:grid;gap:12px;min-width:0;overflow-wrap:anywhere}
 .pa-settings-group {border-top:var(--pa-rule);padding-top:18px}
 .pa-settings-group label {display:flex;align-items:center;gap:10px}
@@ -192,7 +194,7 @@ button.pa-item:not(:disabled):hover {background:var(--pa-soft)}
   .pa-art>span:nth-child(4) {bottom:9%}
   .pa-list {position:static;max-height:none}
   .pa[data-detail=true] .pa-list,.pa[data-detail=false] .pa-detail {display:none}
-  .pa-back {display:flex;gap:3px;align-items:center}
+  .pa-back {display:flex;gap:5px;align-items:center;min-height:36px;padding-inline:6px}
   .pa-bar nav {width:100%;justify-content:space-between}
   .pa-bar button {flex:1 1 auto;min-width:0;padding:0 5px;gap:5px;font-size:12px}
   .pa .pa-body :is(input:not([type=checkbox]),textarea) {font-size:16px}

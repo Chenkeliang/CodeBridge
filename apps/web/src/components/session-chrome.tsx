@@ -1,3 +1,4 @@
+import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import { useDecision } from "./decision-dialog";
 import { BrandAgentIcon } from "@/components/brand-agent-icon";
 import { WorkspaceIcon } from "./workspace-icon";
@@ -28,16 +29,16 @@ import {
 } from "@/components/icons";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
-function useDismissOnOutside(open: boolean, onDismiss: () => void) {
+function useDismissOnOutside(open: boolean, onDismiss: () => void, panel?: React.RefObject<HTMLDivElement | null>) {
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
     function onPointerDown(event: PointerEvent) {
-      if (rootRef.current?.contains(event.target as Node)) return;
+      if (rootRef.current?.contains(event.target as Node) || panel?.current?.contains(event.target as Node)) return;
       onDismiss();
     }
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") onDismiss();
+      if (event.key === "Escape" && !event.defaultPrevented) onDismiss();
     }
     document.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
@@ -45,7 +46,7 @@ function useDismissOnOutside(open: boolean, onDismiss: () => void) {
       document.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, onDismiss]);
+  }, [open, onDismiss, panel]);
   return rootRef;
 }
 
@@ -168,7 +169,9 @@ function SessionRow({ session, selected, selection, onSession, onUpdateSession, 
     setMenuView("actions");
   }
 
-  const menuRef = useDismissOnOutside(menuOpen, closeMenu);
+  const panel = useRef<HTMLDivElement>(null);
+  const menuRef = useDismissOnOutside(menuOpen, closeMenu, panel);
+  const [boundary, setBoundary] = useState<HTMLDialogElement | null>(null);
 
   const description = <>
       <span className="truncate text-xs font-medium">{title}</span>
@@ -184,12 +187,23 @@ function SessionRow({ session, selected, selection, onSession, onUpdateSession, 
     <button aria-current={selected ? "page" : undefined} className={cn("grid w-full gap-1 rounded-md border border-transparent px-3 py-2.5 pr-10 text-left transition-colors hover:opacity-80", "text-ink", selected && cn("bg-surface", "border-line", "shadow-card"))} onClick={() => { closeMenu(); onSession(session); }} title={title} type="button">
       {description}
     </button>
-    <Button aria-label={`管理 ${title}`} className={cn("absolute right-1.5 top-2.5 size-8 px-0", "text-muted", menuOpen ? cn("bg-surface-soft", "text-ink") : "")} onClick={(event) => { event.stopPropagation(); setMenuOpen((current) => !current); setMenuView("actions"); }} size="icon" variant="ghost"><MoreHorizontal className="size-3.5" /></Button>
-    {menuOpen && <div className={cn("cb-menu absolute right-1.5 top-10 z-40 w-48 rounded-lg border p-1", "bg-surface", "border-line-strong", "shadow-panel")} onClick={(event) => event.stopPropagation()}>
-      {menuView === "rename" ? <div className="space-y-2 p-2"><label className={cn("text-xs", "text-muted")} htmlFor={`session-name-${session.session_id}`}>会话名称</label><input autoFocus className={cn("h-8 w-full rounded-md border bg-transparent px-2 text-xs outline-none", "text-ink", "border-line-strong", "focus:border-muted focus-visible:ring-line-strong")} id={`session-name-${session.session_id}`} onChange={(event) => setRenameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && renameDraft.trim()) { void onUpdateSession(session, { title: renameDraft.trim() }); closeMenu(); } if (event.key === "Escape") closeMenu(); }} value={renameDraft} /><div className="flex justify-end gap-1"><MenuButton onClick={closeMenu}>取消</MenuButton><MenuButton disabled={!renameDraft.trim()} onClick={() => { void onUpdateSession(session, { title: renameDraft.trim() }); closeMenu(); }}>保存</MenuButton></div></div>
-        : menuView === "delete" ? <div className="space-y-3 p-2"><strong className="block truncate text-xs">{title}</strong><p className={cn("text-xs leading-5", "text-muted")}>{session.trashed?"永久删除可能同时清除本机 Agent 记录，无法恢复。":"将移到回收站，可以恢复。"}</p><div className="flex justify-end gap-1"><MenuButton onClick={() => setMenuView("actions")}>取消</MenuButton><MenuButton danger onClick={() => { void onDeleteSession(session); closeMenu(); }}>{session.trashed?"下一步":"移到回收站"}</MenuButton></div></div>
-          : <><MenuButton onClick={() => { void onUpdateSession(session, { pinned: !session.pinned_at }); closeMenu(); }}><Pin className="size-3.5" />{session.pinned_at ? "取消置顶" : "置顶"}</MenuButton><MenuButton onClick={() => { setRenameDraft(title); setMenuView("rename"); }}><Pencil className="size-3.5" />重命名</MenuButton><MenuButton onClick={() => { void onUpdateSession(session, { archived: !session.archived_at }); closeMenu(); }}><Archive className="size-3.5" />{session.archived_at ? "恢复会话" : "归档"}</MenuButton><MenuButton danger onClick={() => setMenuView("delete")}><Trash2 className="size-3.5" />{session.trashed?"永久删除":"删除"}</MenuButton></>}
-    </div>}
+    <Popover open={menuOpen} onOpenChange={next => next ? setMenuOpen(true) : closeMenu()}>
+      <PopoverTrigger asChild>
+        <Button aria-label={`管理 ${title}`} size="icon" variant="ghost"
+          className={cn("absolute right-1.5 top-2.5 size-8 px-0 text-muted", menuOpen && "bg-surface-soft text-ink")}
+          onClick={event => setBoundary(event.currentTarget.closest("dialog"))}>
+          <MoreHorizontal className="size-3.5" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent ref={panel} container={boundary} align="end" collisionBoundary={boundary} hideWhenDetached
+        onEscapeKeyDown={event => { event.preventDefault(); closeMenu(); }}
+        onCloseAutoFocus={event => { if (document.activeElement !== document.body) event.preventDefault(); }}
+        aria-label={`管理 ${title}`} className="cb-menu w-52 border-line-strong p-1 text-ink shadow-panel">
+        {menuView === "rename" ? <div className="space-y-2 p-2"><label className={cn("text-xs", "text-muted")} htmlFor={`session-name-${session.session_id}`}>会话名称</label><input autoFocus className={cn("h-8 w-full rounded-md border bg-transparent px-2 text-xs outline-none", "text-ink", "border-line-strong", "focus:border-muted focus-visible:ring-line-strong")} id={`session-name-${session.session_id}`} onChange={(event) => setRenameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && renameDraft.trim()) { void onUpdateSession(session, { title: renameDraft.trim() }); closeMenu(); } }} value={renameDraft} /><div className="flex justify-end gap-1"><MenuButton onClick={closeMenu}>取消</MenuButton><MenuButton disabled={!renameDraft.trim()} onClick={() => { void onUpdateSession(session, { title: renameDraft.trim() }); closeMenu(); }}>保存</MenuButton></div></div>
+          : menuView === "delete" ? <div className="space-y-3 p-2"><strong className="block truncate text-xs">{title}</strong><p className={cn("text-xs leading-5", "text-muted")}>{session.trashed?"永久删除可能同时清除本机 Agent 记录，无法恢复。":"将移到回收站，可以恢复。"}</p><div className="flex justify-end gap-1"><MenuButton onClick={() => setMenuView("actions")}>取消</MenuButton><MenuButton danger onClick={() => { void onDeleteSession(session); closeMenu(); }}>{session.trashed?"下一步":"移到回收站"}</MenuButton></div></div>
+            : <><MenuButton onClick={() => { void onUpdateSession(session, { pinned: !session.pinned_at }); closeMenu(); }}><Pin className="size-3.5" />{session.pinned_at ? "取消置顶" : "置顶"}</MenuButton><MenuButton onClick={() => { setRenameDraft(title); setMenuView("rename"); }}><Pencil className="size-3.5" />重命名</MenuButton><MenuButton onClick={() => { void onUpdateSession(session, { archived: !session.archived_at }); closeMenu(); }}><Archive className="size-3.5" />{session.archived_at ? "恢复会话" : "归档"}</MenuButton><MenuButton danger onClick={() => setMenuView("delete")}><Trash2 className="size-3.5" />{session.trashed?"永久删除":"删除"}</MenuButton></>}
+      </PopoverContent>
+    </Popover>
   </div>;
 }
 
@@ -291,7 +305,7 @@ export function SessionPanel({ initialTrash=false, initialBatch=false, trashCoun
       setFailed(problems.length ? "未完成 " + problems.length + " 项，请刷新核对后再试。" + reason : "");
     }finally{setBusy(false);}
   }
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = drawer.current;
     dialog?.showModal?.();
     if (window.matchMedia?.("(pointer:fine)").matches) dialog?.querySelector("input")?.focus();
@@ -377,7 +391,8 @@ export function SessionHeader({ agent, session, projectControl, onNew, onDrawer,
   onTogglePanel: () => void;
   onUpdate: (update: Record<string, unknown>) => void;
 }) {
-  const menuRef = useDismissOnOutside(menuOpen, onMenu);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const actions = useRef<HTMLDivElement>(null);
   const title = session?.title || (session ? "未命名会话" : "新建会话");
   const activity = waiting ? "等待确认" : runState === "running" ? "运行中" : "已暂停";
   const workspace = session?.cwd?.split(/[\\/]/).filter(Boolean).at(-1) || session?.cwd;
@@ -425,17 +440,33 @@ export function SessionHeader({ agent, session, projectControl, onNew, onDrawer,
     {onNew && <Button type="button" className="cb-new-session shrink-0" aria-label="新建会话" title="新建会话" onClick={onNew} disabled={agent?.status!=="healthy"} variant="secondary">
       <SquarePen size={15}/><span>新建会话</span>
     </Button>}
-    {session && <div className="relative flex shrink-0 items-center gap-2" ref={menuRef}>
+    {session && <div className="relative flex shrink-0 items-center gap-2">
       {onFavorite ? <Button size="icon" variant="ghost" aria-label={favorite?"取消收藏":"收藏会话"} title={favorite?"取消收藏":"收藏会话"}
         aria-pressed={favorite} onClick={onFavorite}>{favorite?<StarFilled/>:<Star/>}</Button> :
-        <Button size="sm" variant="ghost" className="hidden md:flex" onClick={onMenu} title="重命名、归档或删除">管理会话</Button>}
-      <Button aria-label="Session 操作" className={cn("size-8 px-0", "text-muted")} onClick={onMenu} size="icon" variant="ghost"><MoreHorizontal className="size-4" /></Button>
-      {menuOpen && <div className={cn("cb-menu absolute right-0 top-11 z-30 w-56 rounded-lg border p-1", "bg-surface", "border-line-strong", "shadow-panel")}>{menuView === "rename" ? <div className="space-y-2 p-2"><label className={cn("text-xs", "text-muted")} htmlFor="session-name">会话名称</label><input autoFocus className={cn("h-9 w-full rounded-md border bg-transparent px-2.5 text-sm outline-none", "text-ink", "border-line-strong", "focus:border-muted focus-visible:ring-line-strong")} id="session-name" onChange={(event) => onRenameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && renameDraft.trim()) onUpdate({ title: renameDraft.trim() }); if (event.key === "Escape") onMenuView("actions"); }} value={renameDraft} /><div className="flex justify-end gap-1"><MenuButton onClick={() => onMenuView("actions")}>取消</MenuButton><MenuButton disabled={!renameDraft.trim()} onClick={() => onUpdate({ title: renameDraft.trim() })}>保存</MenuButton></div></div> : menuView === "delete" ? <div className="space-y-3 p-2"><strong className="block truncate text-xs">{title}</strong><p className={cn("text-xs leading-5", "text-muted")}>{session.trashed?"永久删除可能同时清除本机 Agent 记录，无法恢复。":"将移到回收站，可以恢复。"}</p><div className="flex justify-end gap-1"><MenuButton onClick={() => onMenuView("actions")}>取消</MenuButton><MenuButton danger onClick={onDelete}>{session.trashed?"永久删除":"删除"}</MenuButton></div></div> : <>
-        <MenuButton onClick={() => onUpdate({ pinned: !session.pinned_at })}><Pin className="size-3.5" />{session.pinned_at ? "取消置顶" : "置顶"}</MenuButton>
-        <MenuButton onClick={() => { onRenameDraft(session.title || ""); onMenuView("rename"); }}><Pencil className="size-3.5" />重命名</MenuButton>
-        <MenuButton onClick={() => onUpdate({ archived: !session.archived_at })}><Archive className="size-3.5" />{session.archived_at ? "恢复会话" : "归档"}</MenuButton>
-        <MenuButton danger onClick={() => onMenuView("delete")}><Trash2 className="size-3.5" />{session.trashed?"永久删除":"删除"}</MenuButton>
-      </>}</div>}
+        <Button ref={menuButton} size="sm" variant="ghost" className="hidden md:flex" onClick={onMenu} title="重命名、归档或删除">管理会话</Button>}
+      <Popover open={menuOpen} onOpenChange={next => { if (menuOpen !== next) onMenu(); }}>
+        <PopoverTrigger asChild>
+          <Button aria-label="Session 操作" className="size-8 px-0 text-muted" size="icon" variant="ghost">
+            <MoreHorizontal className="size-4" />
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent ref={actions} align="end" className="cb-menu w-60 border-line-strong p-1 text-ink shadow-panel"
+          aria-label="会话操作" hideWhenDetached
+          onEscapeKeyDown={event => {
+            if (menuView === "actions") return;
+            event.preventDefault();
+            onMenuView("actions");
+            actions.current?.focus({ preventScroll: true });
+          }}
+          onInteractOutside={event => { if (menuButton.current?.contains(event.target as Node)) event.preventDefault(); }}>
+          {menuView === "rename" ? <div className="space-y-2 p-2"><label className={cn("text-xs", "text-muted")} htmlFor="session-name">会话名称</label><input autoFocus className={cn("h-9 w-full rounded-md border bg-transparent px-2.5 text-sm outline-none", "text-ink", "border-line-strong", "focus:border-muted focus-visible:ring-line-strong")} id="session-name" onChange={(event) => onRenameDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && renameDraft.trim()) onUpdate({ title: renameDraft.trim() }); }} value={renameDraft} /><div className="flex justify-end gap-1"><MenuButton onClick={() => onMenuView("actions")}>取消</MenuButton><MenuButton disabled={!renameDraft.trim()} onClick={() => onUpdate({ title: renameDraft.trim() })}>保存</MenuButton></div></div> : menuView === "delete" ? <div className="space-y-3 p-2"><strong className="block truncate text-xs">{title}</strong><p className={cn("text-xs leading-5", "text-muted")}>{session.trashed?"永久删除可能同时清除本机 Agent 记录，无法恢复。":"将移到回收站，可以恢复。"}</p><div className="flex justify-end gap-1"><MenuButton onClick={() => onMenuView("actions")}>取消</MenuButton><MenuButton danger onClick={onDelete}>{session.trashed?"永久删除":"删除"}</MenuButton></div></div> : <>
+            <MenuButton onClick={() => onUpdate({ pinned: !session.pinned_at })}><Pin className="size-3.5" />{session.pinned_at ? "取消置顶" : "置顶"}</MenuButton>
+            <MenuButton onClick={() => { onRenameDraft(session.title || ""); onMenuView("rename"); }}><Pencil className="size-3.5" />重命名</MenuButton>
+            <MenuButton onClick={() => onUpdate({ archived: !session.archived_at })}><Archive className="size-3.5" />{session.archived_at ? "恢复会话" : "归档"}</MenuButton>
+            <MenuButton danger onClick={() => onMenuView("delete")}><Trash2 className="size-3.5" />{session.trashed?"永久删除":"删除"}</MenuButton>
+          </>}
+        </PopoverContent>
+      </Popover>
     </div>}
   </header>;
 }

@@ -288,8 +288,8 @@ function ContextPicker({ activeIndex, entries, listing, loading, onNavigate, onP
   onPick: (index: number) => void;
   onSelect: (index: number) => void;
 }) {
-  return <div className="cb-suggestions surface-frosted absolute bottom-[calc(100%+0.5rem)] left-3 z-30 w-[420px] overflow-hidden rounded-lg border border-line-strong shadow-panel">
-    <div className="flex h-9 items-center gap-2 border-b border-line px-2.5 text-xs text-muted">
+  return <div className="cb-suggestions cb-file-picker absolute bottom-[calc(100%+0.5rem)] left-3 z-30 flex w-[420px] flex-col overflow-hidden rounded-lg border border-line-strong shadow-panel">
+    <div className="flex h-9 shrink-0 items-center gap-2 border-b border-line px-2.5 text-xs text-muted">
       {listing?.relativePath && <button
         aria-label="返回上级目录"
         className="grid size-6 place-items-center rounded-md hover:opacity-70"
@@ -301,7 +301,7 @@ function ContextPicker({ activeIndex, entries, listing, loading, onNavigate, onP
       <FolderOpen className="size-3.5" />
       <span className="min-w-0 flex-1 truncate font-mono">{listing?.path}</span>
     </div>
-    <div className="max-h-72 overflow-y-auto p-1">
+    <div className="min-h-0 max-h-72 overflow-y-auto overscroll-contain p-1">
       {loading
         ? <div className="px-3 py-6 text-center text-xs text-muted">正在读取 Workspace…</div>
         : entries.length
@@ -321,7 +321,7 @@ function ContextPicker({ activeIndex, entries, listing, loading, onNavigate, onP
               ? <FolderOpen className="size-3.5 shrink-0 text-muted" />
               : <FileText className="size-3.5 shrink-0 text-muted" />}
             <span className="min-w-0 flex-1 truncate">{entry.name}</span>
-            <span className="max-w-48 truncate font-mono text-xs text-faint">{entry.absolutePath}</span>
+            <span className="cb-file-path max-w-48 truncate font-mono text-xs text-faint">{entry.absolutePath}</span>
             {entry.kind === "directory" && <ChevronRight className="size-3.5 shrink-0 text-faint" />}
           </button>)
           : <div className="px-3 py-6 text-center text-xs text-muted">没有匹配的文件或目录</div>}
@@ -337,11 +337,11 @@ function CommandPicker({ activeIndex, commands, diagnostics, catalogState, onPic
   onPick: (index: number) => void;
   onSelect: (index: number) => void;
 }) {
-  return <div className="cb-suggestions surface-frosted absolute bottom-[calc(100%+0.5rem)] left-3 z-30 max-h-72 w-[420px] overflow-y-auto rounded-lg border border-line-strong p-1 shadow-panel">
+  return <div className="cb-suggestions absolute bottom-[calc(100%+0.5rem)] left-3 z-30 max-h-72 w-[420px] overflow-y-auto overscroll-contain rounded-lg border border-line-strong p-1 shadow-panel">
     {commands.map((command, index) => <button
       aria-selected={index === activeIndex}
       className={cn(
-        "grid w-full gap-0.5 rounded-md px-3 py-2.5 text-left text-ink hover:opacity-80",
+        "grid w-full grid-cols-1 gap-0.5 rounded-md px-3 py-2.5 text-left text-ink hover:opacity-80",
         index === activeIndex && "bg-surface-soft",
       )}
       key={command.name}
@@ -350,7 +350,7 @@ function CommandPicker({ activeIndex, commands, diagnostics, catalogState, onPic
       ref={index === activeIndex ? (node) => node?.scrollIntoView?.({ block: "nearest" }) : undefined}
       type="button"
     >
-      <span className="font-mono text-xs">
+      <span className="truncate font-mono text-xs" title={`/${command.name}`}>
         {[`/${command.name}`, ...(SLASH_COMMAND_ALIASES[`/${command.name}`] ?? [])].join(" · ")}
       </span>
       <span className="truncate text-xs text-muted">{command.description}</span>
