@@ -88,7 +88,11 @@ export function directReview(port: Port) {
         (binding.confirm!=="owner" && binding.confirm!=="requester")) return "确认条件已变化，未执行。";
     const duplicate=conflict(row,binding.id,false);
     if (duplicate) return duplicate;
-    if (!row.reviewOwner && !privatePreview) {
+    // A single preview may restrict visibility, never relax the reviewed package.
+    if (result.privateOnly!==undefined && typeof result.privateOnly!=="boolean")
+      return "无法核实预览范围，未执行。";
+    const requirePrivate=privatePreview || result.privateOnly===true;
+    if (!row.reviewOwner && !requirePrivate) {
       if (binding.confirm!=="requester" ||
           dir.catalog.get(binding.id)?.manifest.processingRequest?.requesterDelivery!=="group" ||
           port.blocked(result.summary))
@@ -98,7 +102,7 @@ export function directReview(port: Port) {
     const who=row.reviewOwner??row.actor;
     const send=ctx.sendPrivateCard;
     const room=await ctx.chatName?.(row.chat);
-    const details=privatePreview || (row.reviewOwner && result.privatePreview !== undefined) ? result.privatePreview : result.summary;
+    const details=requirePrivate || (row.reviewOwner && result.privatePreview !== undefined) ? result.privatePreview : result.summary;
     if (!send || typeof details!=="string" || !details.trim() || Buffer.byteLength(details)>10000 ||
         !members.has(who) || !members.has(row.actor) ||
         p.deny?.users[who]?.some(id=>id==="*"||id===binding.id)) return "无法核实审批范围，未执行。";

@@ -3,7 +3,10 @@ import { hash, unsafe, type Line, type Source } from "./personal-sources.js";
 import type { PersonalInfer } from "./personal-draft.js";
 
 export type Progress = "following" | "waiting" | "handled";
-export type Assignment = "active"|"mine"|"other"|"closed";
+export type Assignment = "active"|"mine"|"other"|"closed"|"inspecting"|"requester"|"accessPrivate"|"access"|"approval"|"executing"|"verifying"|"unknown"|"delivery";
+export function needsDecision(state:Assignment) {
+  return state==="mine" || state==="access" || state==="accessPrivate" || state==="approval" || state==="unknown" || state==="delivery";
+}
 export function assignedCase(source:Source,owner:string,incidents:AlertIncidentView[],active:(chat:string,id:string)=>boolean):Assignment|undefined {
   const t=source.target;
   if(t.kind!=="im"||!t.group)return;
@@ -15,6 +18,15 @@ export function assignedCase(source:Source,owner:string,incidents:AlertIncidentV
   return item.responsibleOpenIds.includes(owner)?"mine":"other";
 }
 export const assignmentText:Record<Assignment,string>={
+  inspecting:"群助手正在核查，等待原话题结果。",
+  requester:"等待发起人确认操作。请勿另行提交。",
+  access:"等待你批准查询。请在原群打开权限申请卡，仅授权查询。",
+  accessPrivate:"等待你批准查询。请在机器人私聊核对权限申请卡，仅授权查询。",
+  approval:"等待你审批单笔操作。请在机器人私聊核对原审批卡。",
+  executing:"群助手正在执行，请等待原操作回执。",
+  verifying:"操作已提交，等待群助手回查。请勿重复提交。",
+  unknown:"执行结果不明。请在原话题核对操作回执，勿重新提交。",
+  delivery:"业务已经核实，群反馈仍待确认。请检查原话题，不要重复操作。",
   active:"原话题已有排查或跟进任务。助手只看进度，不重复查询和回复。",
   mine:"原任务正在等你决定。请在原话题核实并处理。",
   other:"原任务在等其他负责人处理，不重复提醒。",

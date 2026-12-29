@@ -1570,7 +1570,17 @@ it("assigns the exact linked issue to its group owner and projects closure witho
   await f.rt.handleCardAction(click(1));
   const restarted=new GroupPolicyRuntime(f.options);
   expect(restarted.caseAssignment(chat,[source.messageId])).toBe("closed");
-  expect(restarted.followups().find(row=>row.source?.message===source.messageId)?.event)
+  restarted.proposals.update(rows=>{
+    const info=Object.values(rows).find(row=>row.escalation)!.escalation!;
+    info.prior={source:"om_original",hash:"fixture"};
+    info.links=["om_link"];
+    return rows;
+  });
+  for(const id of ["om_original","om_link"]){
+    expect(restarted.caseAssignment(chat,[id])).toBe("closed");
+    expect(restarted.caseAssignment(chat,["om_new",id])).toBeUndefined();
+  }
+  expect(restarted.followups().find(row=>row.source?.message==="om_original")?.event)
     .toMatchObject({manualClosure:true, delivery:"仅结案，未发群消息"});
   f.config.feishu.appId="cli_other";
   expect(restarted.caseAssignment(chat,[source.messageId])).toBeUndefined();
@@ -2166,6 +2176,72 @@ function decisionFixture(mode:"read"|"requester"|"owner"="requester", extra={}) 
   return {...f,ask,access,decide,replies,notices,choices};
 }
 
+it("tracks the inspection window, then hands off to the persisted proposal",async()=>{
+  const f=decisionFixture(), m=f.ask();
+  const run=vi.mocked(fetch).getMockImplementation()!;
+  let observed=false;
+  vi.mocked(fetch).mockImplementationOnce(async(...args)=>{
+    expect(f.rt.caseAssignment(chat,[m.messageId])).toBe("inspecting");
+    expect(f.rt.caseAssignment("oc_other",[m.messageId])).toBeUndefined();
+    observed=true;
+    return run(...args);
+  });
+  await f.rt.answer(m,topic);
+  expect(observed).toBe(true);
+  expect(f.rt.caseAssignment(chat,[m.messageId])).toBe("requester");
+  const resumed=new GroupPolicyRuntime(f.options);
+  const row=Object.values(resumed.proposals.read())[0]!;
+  resumed.proposals.update(rows=>{
+    const live=Object.values(rows)[0]!;
+    live.binding={...live.binding!,confirm:"designated_approver",approvers:[owner]};
+    return rows;
+  });
+  expect(resumed.caseAssignment(chat,[row.source])).toBe("approval");
+  for(const [state,expected] of [["executing","executing"],["verify_pending","verifying"],["unknown","unknown"],
+    ["failed",undefined],["verified","closed"]] as const){
+    resumed.proposals.update(rows=>{Object.assign(Object.values(rows)[0]!,{state,receipt:"receipt"});return rows});
+    expect(resumed.caseAssignment(chat,[row.source])).toBe(expected);
+  }
+  expect(resumed.caseAssignment(chat,["om_next",row.source])).toBeUndefined();
+  resumed.proposals.update(rows=>{
+    Object.assign(Object.values(rows)[0]!,{state:"unknown",expires:Date.now()-1});
+    return rows;
+  });
+  expect(resumed.caseAssignment(chat,[row.source])).toBe("unknown");
+  expect(resumed.caseAssignment(chat,["om_new",topic])).toBeUndefined();
+});
+
+it.each(["private","missing","invalid","failed","blocked"] as const)("honors one tighter preview destination: %s",async mode=>{
+  const f=decisionFixture(),m=f.ask();
+  const run=vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async(...args)=>{
+    const result=await (await run(...args)).json() as Record<string,unknown>;
+    if(result.phase==="preview")Object.assign(result,{status:mode==="blocked"?"blocked":result.status,privateOnly:mode==="invalid"?"true":true,
+      privatePreview:mode==="missing"?undefined:"private-only",publicSummary:"预览不可回群"});
+    return Response.json(result);
+  });
+  if(mode==="failed")f.sendPrivateCard.mockRejectedValueOnce(Error("offline"));
+  const text=await f.rt.answer(m,topic);
+  expect(text).not.toMatch(/预览不可回群|private-only/);
+  expect(f.rt.buttons(m,text)).toBeUndefined();
+  expect(f.phases).toEqual(["inspect","preview"]);
+  if(mode!=="private"){
+    expect(Object.values(f.rt.proposals.read()).some(row=>row.state==="pending")).toBe(false);
+    return;
+  }
+  const [who,,btn]=f.sendPrivateCard.mock.calls[0]!;
+  expect(who).toBe(a);
+  expect(JSON.stringify(btn)).toContain("private-only");
+  const rt=new GroupPolicyRuntime(f.options);
+  const event=f.decide(btn,a,"oc_dm","om_private_"+a);
+  await rt.handleCardAction({...event,actor:b});
+  await rt.handleCardAction({...event,chatId:chat});
+  expect(f.phases).not.toContain("execute");
+  await rt.handleCardAction(event);
+  await rt.handleCardAction(event);
+  expect(f.phases).toEqual(["inspect","preview","execute","verify"]);
+});
+
 it("routes a direct request to one sanitized topic card with no DM or command fallback",async()=>{
   const f=decisionFixture();
   const m=f.ask(),text=await f.rt.answer(m,topic);
@@ -2190,6 +2266,7 @@ it.each(["owner","read"] as const)("routes %s to the owner DM, not the requester
   const f=decisionFixture(mode);
   const m=f.ask(),text=await f.rt.answer(m,topic);
   expect(text).toContain("已提交负责人审批");
+  expect(f.rt.caseAssignment(chat,[m.messageId])).toBe("approval");
   expect(text).not.toMatch(/private-only|审批参数|group-confirm/);
   expect(f.rt.buttons(m,text)).toBeUndefined();
   const [who,,btn]=f.sendPrivateCard.mock.calls[0]!;
@@ -2224,11 +2301,14 @@ it.each([0,1,2,3,4,5])("authorizes only requested reads and resumes the original
   expect(f.choices).toHaveLength(2);
   expect(f.access(index).chatId).toBe(chat);
   const rt=new GroupPolicyRuntime(f.options);
+  expect(rt.caseAssignment(chat,[m.messageId])).toBe("access");
+  expect(rt.caseAssignment(chat,["om_reply","om_access"])).toBe("access");
   const event=f.access(index);
   for(const wrong of [{actor:b},{chatId:"oc_dm"},{messageId:"om_fake"}]) await rt.handleCardAction({...event,...wrong});
   expect(f.phases).toEqual([]);
   await Promise.all([rt.handleCardAction(event),rt.handleCardAction(event)]);
   expect(f.phases).toEqual(index===3?[]:["inspect"]);
+  expect(rt.caseAssignment(chat,[m.messageId])).toBeUndefined();
   const grant=f.dir.grants.read(chat)!;
   const grantTo=()=>f.dir.effective(grant,b).get("repair");
   expect(f.replies).toEqual([index===3?"负责人未批准本次查询，未读取业务数据。":"公开结果\n已获准并完成查询，未执行修改。"]);

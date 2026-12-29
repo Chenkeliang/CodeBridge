@@ -33,6 +33,13 @@ describe("startup surfaces", () => {
     expect(resolveStartupSurfaces(config, { web: true }).web).toBe(true);
   });
 
+  it("keeps assistant scheduling independent from the Web management surface",()=>{
+    const source=readFileSync(new URL("./cli.ts",import.meta.url),"utf8");
+    expect(source).toContain("personal = new PersonalAssistant(");
+    expect(source).toContain("personal:surfaces.web ? personal : undefined");
+    expect(source).toContain("tasks.start(); personal?.schedule()");
+  });
+
   it("keeps OpenCode in the configurable Agent registry and forwards Session config", () => {
     expect(
       supportedAgentSetupManifests.some((manifest) => manifest.agentId === "opencode"),

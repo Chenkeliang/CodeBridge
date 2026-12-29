@@ -2,6 +2,8 @@
 
 ## Unreleased — source after npm 0.1.0
 
+- Track in-flight group checks and original approvals in the personal inbox. Verify quoted and multi-mention read requests separately from reply and operation permissions. Keep assistant scheduling independent of Web. Direct previews can require private confirmation for a single request.
+
 - Keep managed Web updates online, verify old and new assets, and reuse eligible test results from the previously published Web version. Recheck all backend tests for shared or security-sensitive changes and verify scoped results for eligible read-only Bridge updates.
 - Retain a verified Runner for compatible Bridge updates, wait for in-flight messages and tasks, and report service availability separately from final release verification. Preserve rollback timing and recovery checks.
 - Reduce repeated session migration work. Existing installations require independent controller installation and a reviewed session database upgrade. See the [deployment guide](docs/zh-CN/safe-deployment.md).

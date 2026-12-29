@@ -10,7 +10,7 @@ import { privateDatabase } from "./catalog.js";
 import { fileRevision } from "./management-files.js";
 import { PersonalSources, assistantOwner, contactPin, hash, unsafe, type Inspection, type Line, type PersonalTransport, type Source } from "./personal-sources.js";
 import { verifiedDraft, matchReply, type PersonalInfer } from "./personal-draft.js";
-import { assignmentText, classifyResponse, digest, due, progressText, relationKeys, replyProgress, responseState, type Assignment, type Progress } from "./personal-followup.js";
+import { needsDecision, assignmentText, classifyResponse, digest, due, progressText, relationKeys, replyProgress, responseState, type Assignment, type Progress } from "./personal-followup.js";
 import { PersonalNotices, quiet, type AssistantChannel, type AssistantClick } from "./personal-notices.js";
 import { CheckPaused, type PersonalChecks, type Finding } from "./personal-checks.js";
 import type { PersonalPlan } from "./personal-operations.js";
@@ -236,8 +236,8 @@ export class PersonalAssistant {
           event:{
             kind:"personal" as const,at:row.updatedAt??row.source.time,
             title:({direct:"私聊事项",mention:"群内提及",related:"群内相关消息",document:"文档评论",task:"本人任务"})[row.source.kind],
-            owner:row.assignment==="active"||row.assignment==="other"?"原话题负责人":"本人",
-            execution:uncertain?"操作结果不明":row.assignment?"已转原话题":row.tracking?"自动复查中":
+            owner:row.assignment && !needsDecision(row.assignment)?"原话题负责人":"本人",
+            execution:uncertain?"操作结果不明":row.assignment?assignmentText[row.assignment]:row.tracking?"自动复查中":
               row.status==="review"?"已拟稿":row.operation?.state==="executing"?"操作执行中":"个人助手",
             approval:operation?.state==="pending"?"待本人审批":row.preview?"待审核回复":undefined,
             verification:row.lateObservation?"结案后原文有更新，保留原决定":operation?.state==="verified"?"操作已回查":operation?.state==="verify_pending"?"已提交，等待回查":
@@ -428,11 +428,11 @@ export class PersonalAssistant {
     try {
       const rows=new Map(this.rows(scope).map(item=>[item.source.id,item]));
       for(const prior of rows.values()) {
-        if(!prior.assignment || prior.manual)continue;
+        if(prior.delivery || busyAction(prior) || (prior.manual && ["handled","dismissed"].includes(prior.status)))continue;
         const state=assignments.get(prior.source.id);
         if(state && prior.assignment!==state)rows.set(prior.source.id,this.put(scope,this.delegated(prior,state)));
-        if(!state && prior.assignment==="active"){
-          rows.set(prior.source.id,this.put(scope,{...this.delegated(prior,"mine"),
+        if(!state && prior.assignment && !prior.manual && prior.assignment!=="closed" && prior.assignment!=="mine" && prior.assignment!=="other"){
+          rows.set(prior.source.id,this.put(scope,{...this.delegated(prior,"mine"),assignment:undefined,manual:true,
             reason:"原跟进已停止，尚未核实业务结果。请核对原话题。"}));
         }
       }
@@ -532,7 +532,7 @@ export class PersonalAssistant {
 
   private delegated(row:RecordState,assignment:Assignment):RecordState {
     return {...fresh(row.source),revision:row.revision,history:row.history,assignment,reason:assignmentText[assignment],
-      status:assignment==="closed"?"handled":assignment==="mine"?"open":"watching"};
+      status:assignment==="closed"?"handled":needsDecision(assignment)?"open":"watching"};
   }
 
   private unclaimed(source:Source,owner:string) {
@@ -709,6 +709,7 @@ export class PersonalAssistant {
     const imminent=(r:RecordState)=>r.findings?.[0]?.deadline && r.findings[0].businessComplete!==true &&
       r.findings[0].deadline-now.getTime()<=30*60_000 && r.findings[0].deadline>now.getTime();
     const reminders=work.reviewCards ? rows.filter(r=> {
+      if(r.assignment==="delivery" && r.status==="open" && !r.manual)return true;
       if(imminent(r) && !r.assignment && (r.tracking || r.operation?.state==="pending"))return true;
       if(r.status==="sending")return !this.activeSends.has(r.source.id) && !!r.delivery && now.getTime()-r.delivery.at>300_000;
       if(!due(r,now.getTime()) || r.assignment && !r.nextCheck || r.tracking)return false;
@@ -1175,6 +1176,7 @@ export class PersonalAssistant {
       question:source.text, context, verifiedFacts:facts, edited:botCandidate?findings![0]!.text:request.edit,
     }).catch(()=>{ throw new PersonalProblem("助手模型暂不可用或返回格式不完整，未生成发送许可。",503); });
     active();
+    this.unclaimed(source,owner);
     const next: RecordState = {...row,preview:undefined,draft:undefined,evidence:undefined,factQuotes:undefined,remindAt:undefined,
       findings,botCandidate:false,preparingAt:undefined,manual:!request.background||row.manual,
       status:"open",reason:draft.reason};

@@ -279,7 +279,7 @@ function Item({item,clock,model,work,related,onRelated,onCard,onOperation,busy,r
   }
   async function review(mode:"inspect"|"draft"|"edit"|"investigate") {
     if(mode==="investigate" && await decision({title:"只读核查这条消息？",
-      detail:"将根据原消息选择你开启的查询。仅把本条原文里有依据的参数交给已审核能力。不会执行修复或发送回复。",
+      detail:"将根据原消息选择你开启的查询。只使用本条消息及核实过的直接引用中的参数。不会执行修复或发送回复。",
       confirmLabel:"开始核查"})===null)return;
     if (mode==="draft" && text && text!==item.draft && await decision({
       title:"重新拟稿？",detail:"当前手动编辑的文字会被新草稿替换。",confirmLabel:"重新拟稿",
@@ -322,7 +322,7 @@ function Item({item,clock,model,work,related,onRelated,onCard,onOperation,busy,r
     <div className="pa-meta">
       <button className="pa-back" onClick={onBack} disabled={!!busy}><ArrowLeft size={16}/>返回</button>
       <span>{labels[item.kind]}</span><time>{when(item.time)}</time>
-      {link && <a href={link} title={link} target="_blank" rel="noreferrer noopener">打开原文<ArrowUpRight size={14}/></a>}
+      {link && <a href={link} title={link} target="_blank" rel="noreferrer noopener">{item.delegated?"查看原话题":"打开原文"}<ArrowUpRight size={14}/></a>}
     </div>
     <h2>{item.title}</h2>
     <div className="pa-quote">
@@ -389,7 +389,7 @@ function Item({item,clock,model,work,related,onRelated,onCard,onOperation,busy,r
         !approval && item.cardStatus==="sent" ? "已发本人私聊审核。工作台重新核验后旧卡失效。" :
         !approval && item.cardStatus==="expired" ? "私聊卡已失效，请重新核验。" :
         !approval && item.cardStatus==="uncertain" ? "审核卡送达未确认，请先检查本人私聊。" :
-        view?.observation || item.reason)}</span>
+        item.delegated ? item.reason : view?.observation || item.reason)}</span>
     </div>
     {(item.cardStatus==="sent"||item.monitoring)&&!proposing&&!checking&&!approval&&<div className="pa-actions">
       <Button variant="ghost" size="sm" disabled={!!busy||!!facts||text!==(item.draft??"")} onClick={()=>void operation("refresh")}>
@@ -547,7 +547,7 @@ function Preferences({snapshot,busy,change,onBack,save}:{
       <p className="pa-explain">联系人不会得到你的工具权限。业务操作只发给本人逐单确认，发送回复另外审核。</p>
       <details className="pa-rules" onToggle={e=>{if(e.currentTarget.open&&!offers&&!loadingRules)void listChecks();}}>
         <summary>已审核的只读查询 · 已选 {work.checks.length}</summary>
-        <p className="pa-explain">先选查询，再按需选私聊联系人和配套操作。群内沿用提问人已有权限。版本或群授权变化后需重新选择。</p>
+        <p className="pa-explain">先选查询，再按需选私聊联系人和配套操作。群内沿用提问人已有权限。多人提及、引用和多编号仅供查证与拟稿。版本或群授权变化后需重新选择。</p>
         {ruleIssue && <p role="alert">{ruleIssue}</p>}
         {loadingRules ? <p>正在核对能力目录…</p> : offers?.length===0 && <p className="pa-explain">暂无适用能力。请先在协作管理中核对能力目录和群授权。</p>}
         {offers?.map(o=>{
@@ -606,7 +606,7 @@ function Preferences({snapshot,busy,change,onBack,save}:{
       </div>
       <p className="pa-explain">有授权和查询依据时，按跟进间隔只读复查，最长 24 小时。其他情况只提醒。免打扰仅影响主动通知，按主机时间，起止相同表示不静音。</p>
     </details>
-    <p className="pa-explain">本机需保持运行。同步受飞书权限、搜索索引和分页限制，中断后最多补查近 7 天。关闭后保留本机记录，清空查询选择并使原审核失效。</p>
+    <p className="pa-explain">关闭工作台不会暂停已启用的助手。本机需保持运行。同步受飞书权限、搜索索引和分页限制，中断后最多补查近 7 天。关闭后保留本机记录，清空查询选择并使原审核失效。</p>
     <div className="pa-actions">{snapshot.settings.enabled &&
       <Button variant="outline" disabled={busy} onClick={()=>void commit(false)}>关闭助手</Button>}
       <Button variant="secondary" disabled={busy||!snapshot.ownerConfigured} onClick={()=>void commit(true)}>

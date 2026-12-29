@@ -317,6 +317,7 @@ export class GroupPolicyRuntime {
   private readonly inspections = new Map<string, InspectionOffer>();
   readonly proposals: Pick<JsonMapStore<Pending>, "read" | "write" | "update">;
   private readonly history = new Map<string, { at: number; turns: string[] }>();
+  private readonly inspecting = new Map<string, Pick<Pending,"source"|"chat"|"topic">>();
   private readonly busy = new Set<string>();
   private readonly delivering = new Set<string>();
   constructor(private ctx: Context) {
@@ -660,15 +661,46 @@ export class GroupPolicyRuntime {
     if (!this.entries(p.chatId)) return this.access().groupCapabilities ?? {};
     return Object.fromEntries([...this.packages(p)].map(([k, v]) => [k, v.tool]));
   }
-  caseAssignment(chat:string, messageIds:string[]): "active" | "closed" | undefined {
+  caseAssignment(chat:string, messageIds:string[]): import("./personal-followup.js").Assignment | undefined {
     if (!this.dir || this.dir.grants.appId !== this.ctx.config().feishu.appId ||
         !this.permittedChat(chat) || !this.entries(chat)) return;
+    const primary=messageIds[0];
+    if (!primary) return;
     const anchors = new Set(messageIds.filter(Boolean));
-    const rows = Object.values(this.proposals.read()).filter(row=>row.chat===chat && row.escalation &&
-      (anchors.has(row.source) || anchors.has(row.escalation.prior?.source??"") ||
-        row.escalation.links?.some(id=>anchors.has(id))));
-    if (rows.some(row=>row.state==="pending" && row.expires>Date.now())) return "active";
-    if (rows.some(row=>row.state==="verified" && !row.experience)) return "closed";
+    const now=Date.now();
+    const states = new Set<import("./personal-followup.js").Assignment>();
+    for (const row of this.inspecting.values()) {
+      if (row.chat===chat && (anchors.has(row.source) || anchors.has(row.topic))) states.add("inspecting");
+    }
+    for (const row of Object.values(this.proposals.read())) {
+      if (row.chat!==chat || !(row.escalation || row.binding || row.accessReview)) continue;
+      const direct=anchors.has(row.source) || anchors.has(row.processing?.question??"") ||
+        anchors.has(row.escalation?.prior?.source??"") || row.escalation?.links?.some(id=>anchors.has(id));
+      const exact=primary===row.source || primary===row.processing?.question ||
+        primary===row.escalation?.prior?.source || row.escalation?.links?.includes(primary);
+      const card=anchors.has(row.postedId??"") || anchors.has(row.accessReview?.card?.messageId??"") ||
+        Object.keys(row.cards??{}).some(id=>anchors.has(id));
+      if (!direct && !anchors.has(row.topic) && !card) continue;
+      // A historical uncertainty still blocks its own source, not unrelated future turns.
+      if (!exact && !card && row.expires<=now && row.state!=="executing") continue;
+      if (row.state==="pending" && row.expires>now) {
+        if (row.escalation) states.add("active");
+        else if (row.accessReview) states.add(row.accessReview.dm?"accessPrivate":"access");
+        else if (row.binding?.confirm==="owner" ||
+          (row.binding?.confirm==="designated_approver" && row.binding.approvers?.some(id=>this.ctx.owner(id))))
+          states.add("approval");
+        else if (row.binding?.confirm==="requester") states.add("requester");
+        else states.add("other");
+      } else if (row.state==="executing") states.add(row.accessReview?"inspecting":"executing");
+      else if (row.state==="unknown" || row.processing?.countConflict) states.add("unknown");
+      else if (row.state==="verify_pending") states.add("verifying");
+      // A permission decision or another question in this thread cannot close this item.
+      else if (exact && row.state==="verified" && !row.accessReview && !row.caseId &&
+          ((row.escalation && !row.experience) || (row.binding && row.receipt)))
+        states.add(row.feedback && !row.feedbackDelivered?"delivery":"closed");
+    }
+    return (["unknown","approval","access","accessPrivate","delivery","verifying","executing","requester","other","active","inspecting","closed"] as const)
+      .find(state=>states.has(state));
   }
 
   followups(): FollowupRecord[] {
@@ -3004,6 +3036,7 @@ export class GroupPolicyRuntime {
     const scope = hash([this.ctx.config().feishu.appId, r.chat, r.topic, r.actor, r.version]);
     if (this.busy.has(scope) || this.busy.size >= 8) return "当前有请求正在处理，请稍后重试。";
     this.busy.add(scope);
+    this.inspecting.set(scope,{chat:r.chat,topic,source:r.source});
     try {
       const defs = this.tools(p);
       const packages = this.packages(p);
@@ -3085,7 +3118,7 @@ export class GroupPolicyRuntime {
         }
         const form = forms.find(x => x.manifest.id === intent.id);
         if (form && intent.phase === "request_access" && isRecord(intent.input))
-          return this.direct.requestReadAccess(m,r,form,intent.input);
+          return await this.direct.requestReadAccess(m,r,form,intent.input);
         const b = typeof intent.id === "string" && allowed.get(intent.id);
         if (!b || !isRecord(intent.input) || !tools.some((t) => t.id === b.id && t.phase === intent.phase))
           return "本群未授权此操作。";
@@ -3167,6 +3200,9 @@ export class GroupPolicyRuntime {
           continue;
           }
         }
+        if (result.privateOnly!==undefined && result.privateOnly!==false &&
+            (!request.processing?.direct || result.status!=="ready"))
+          return "无法确认本次私聊预览，未执行。";
         if (result.status !== "ready") return result.summary;
         if (
           typeof result.targetRef !== "string" ||
@@ -3190,7 +3226,7 @@ export class GroupPolicyRuntime {
         request.frozen = result.freezeHash;
         request.key = hash([p.environment, b.id, result.targetRef, result.freezeHash]);
         if (request.processing?.direct)
-          return this.direct.stageDirect(m,request,result,manifest!.displayName,!!defs[b.id]!.privatePreview,members);
+          return await this.direct.stageDirect(m,request,result,manifest!.displayName,!!defs[b.id]!.privatePreview,members);
         if (defs[b.id]!.privatePreview) {
           if (
             (!this.ctx.privatePreview && !this.ctx.sendPrivateCard) ||
@@ -3271,6 +3307,7 @@ export class GroupPolicyRuntime {
       }
       return "核查步骤超限，未执行写入。";
     } finally {
+      this.inspecting.delete(scope);
       this.busy.delete(scope);
     }
   }

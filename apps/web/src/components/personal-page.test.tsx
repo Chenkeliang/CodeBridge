@@ -42,6 +42,16 @@ afterEach(async()=>{
   vi.resetAllMocks();
 });
 
+it("directs a delegated decision to the existing thread without a second send path",async()=>{
+  const reason="等待你批准查询。请在原群打开权限申请卡。";
+  await open([{...question,delegated:true,canReply:false,reason,link:"https://applink.feishu.cn/client/chat/open?openChatId=oc_example"}]);
+  await click(question.title);
+  expect(rootNode.querySelector(".pa-summary")?.textContent).toContain(reason);
+  expect(rootNode.querySelector(".pa-meta a")?.textContent).toContain("查看原话题");
+  expect(button("帮我拟回复")).toBeUndefined();
+  expect(button("审核并发送")).toBeUndefined();
+});
+
 it("shows inbox placeholders on first read and exposes no sync or send action while loading",async()=>{
   document.body.append(rootNode);
   root=createRoot(rootNode);

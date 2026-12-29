@@ -12,7 +12,7 @@ import type {Source} from "./personal-sources.js";
 const owner="ou_owner", actor="ou_author", chat="oc_room";
 const close:Array<()=>void>=[];
 afterEach(()=>{while(close.length)close.pop()!();});
-function setup(enableGroupOperation=false,mcp?:"check"|"modify") {
+function setup(enableGroupOperation=false,mcp?:"check"|"modify",pair=false) {
   const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"personal-check-")));
   const cfg=defaultConfig();
   cfg.feishu.appId="cli_fixture";
@@ -25,7 +25,7 @@ function setup(enableGroupOperation=false,mcp?:"check"|"modify") {
     "#!"+process.execPath,
     "const fs=require('node:fs'), {envelope:e,input}=JSON.parse(fs.readFileSync(0,'utf8'));",
     "fs.appendFileSync('observed',JSON.stringify({phase:e.phase,actor:e.actorId,chat:e.chatId,input})+'\\n')",
-    "console.log(JSON.stringify({ok:true,requestId:e.requestId,phase:e.phase,status:'ready',verified:true,replyAllowed:true,publicSummary:input.ref==='R42'?'已确认可用。':'restricted',privatePreview:'private',auditDetail:'internal'}))",
+    "console.log(JSON.stringify({ok:true,requestId:e.requestId,phase:e.phase,status:'ready',verified:true,replyAllowed:true,publicSummary:input.ref==='R42'||(input.cancel==='R42'&&input.keep==='R43')?'已确认可用。':'restricted',privatePreview:'private',auditDetail:'internal'}))",
   ].join("\n"),{mode:0o700});
   const publish=(id:string,visibility:string,write=false)=>{
     const folder=path.join(root,id);
@@ -34,7 +34,8 @@ function setup(enableGroupOperation=false,mcp?:"check"|"modify") {
       risk:write?"production_write":"read_only",sideEffects:write,requirePrivatePreview:write,
       allowedConfirmations:write?["owner"]:["none"],defaultConfirmation:write?"owner":"none",
       supportedPhases:write?(enableGroupOperation?["preview","execute","verify"]:["inspect","preview","execute","verify"]):["inspect"],
-      inputSchema:{type:"object",properties:{ref:{type:"string"}},required:["ref"],additionalProperties:false},
+      inputSchema:pair ? {type:"object",properties:{cancel:{type:"string",title:"待注销"},keep:{type:"string",title:"待保留"}},
+        required:["cancel","keep"],additionalProperties:false} : {type:"object",properties:{ref:{type:"string"}},required:["ref"],additionalProperties:false},
       outputGate:{maxPublicSummaryChars:128,forbiddenPublicPatterns:[{pattern:"restricted",flags:"i"}]},
       adapter:id===mcp?{kind:"mcp",command:bin,tool:"reviewed"}:{kind:"cli",command:bin}};
     fs.writeFileSync(path.join(folder,"capability.yaml"),JSON.stringify(m),{mode:0o600});
@@ -78,6 +79,53 @@ function setup(enableGroupOperation=false,mcp?:"check"|"modify") {
     .trim().split("\n").map(s=>JSON.parse(s)):[];
   return {checks,item,priv,run,source,log,directory,channel,bin,native,cfg};
 }
+
+it("allows a verified multi-mention read without an automatic reply",async()=>{
+  const f=setup();
+  f.native.raw.mentions.push({id:actor});
+  const {results,settings}=await f.run();
+  expect(results[0]).toMatchObject({verified:true,publishable:false});
+  expect(f.log()).toHaveLength(1);
+  f.native.raw.mentions.pop();
+  await expect(f.checks.recheck(f.source,owner,results,settings)).rejects.toThrow();
+});
+
+it("pins a native quoted identifier through the last review",async()=>{
+  const f=setup();
+  Object.assign(f.native.raw,{parent_id:"om_parent",root_id:"om_parent",thread_id:"omt_t"});
+  f.source.text=f.native.content="帮忙看一下这个";
+  Object.assign(f.source.target,{parent:"om_parent",root:"om_parent",thread:"omt_t"});
+  const parent={...f.native,messageId:"om_parent",content:"编号 R42",raw:{msg_type:"text",thread_id:"omt_t",mentions:[]}};
+  f.channel.readAlertUserMessage.mockImplementation(async(id?:string)=>id==="om_parent"?parent:f.native);
+  const {results,settings}=await f.run();
+  expect(results[0]?.publishable).toBe(false);
+  expect(f.log()[0]?.input).toEqual({ref:"R42"});
+  await f.checks.recheck(f.source,owner,results,settings);
+  parent.content="编号 R43";
+  await expect(f.checks.recheck(f.source,owner,results,settings)).rejects.toThrow();
+  await expect(f.run()).rejects.toThrow();
+  parent.content="编号 R42";
+  f.native.content=f.source.text="看看 R43";
+  await expect(f.run()).rejects.toThrow();
+  f.native.content=f.source.text="帮忙看一下这个";
+  parent.chatId="oc_other";
+  await expect(f.run()).rejects.toThrow();
+  parent.chatId=chat;
+  parent.raw.thread_id="omt_other";
+  await expect(f.run()).rejects.toThrow();
+  expect(f.log()).toHaveLength(1);
+});
+
+it("binds multiple roles to distinct explicit schema labels",async()=>{
+  const f=setup(false,undefined,true);
+  const input={cancel:"R42",keep:"R43"};
+  f.source.text=f.native.content="待注销：R42，待保留：R43";
+  expect((await f.run(f.source,input)).results[0]?.publishable).toBe(false);
+  await expect(f.run(f.source,{cancel:"R43",keep:"R42"})).rejects.toThrow();
+  f.source.text=f.native.content="查 R42 和 R43";
+  await expect(f.run(f.source,input)).rejects.toThrow();
+  expect(f.log()).toHaveLength(1);
+});
 
 it("invokes a real pinned CLI once, in the native asker's scope, and returns only gated output",async()=>{
   const f=setup();

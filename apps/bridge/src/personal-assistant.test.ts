@@ -94,6 +94,31 @@ describe("Personal work inbox",()=>{
     await sync;
     expect(f.assistant.hasPendingWork).toBe(false);
   });
+  it("joins a later proposal outside the incremental search window, including after expiry",async()=>{
+    let state:Assignment|undefined;
+    const f=fixture(()=>state);
+    await f.enable();
+    f.personalPage.mockImplementation(async()=>({messages:[]}));
+    for(const next of ["approval",undefined,"requester","closed"] as const){
+      state=next;
+      await f.assistant.refresh();
+      expect(f.assistant.snapshot().items[0]).toMatchObject({delegated:!!next,
+        status:next==="requester"?"watching":next==="closed"?"handled":"open"});
+    }
+  });
+  it("follows the original approval and returns stopped work for manual review without auto drafting",async()=>{
+    let state:Assignment|undefined="inspecting";
+    const f=fixture(()=>state);
+    await f.enable({work:f.work});
+    for (const [next,status] of [["requester","watching"],["approval","open"],["access","open"],
+        ["executing","watching"],["unknown","open"],[undefined,"open"]] as const){
+      state=next;
+      await f.assistant.refresh();
+      expect(f.assistant.snapshot().items[0]).toMatchObject({status,delegated:!!next});
+    }
+    expect(f.infer).not.toHaveBeenCalled();
+    expect(f.personalReply).not.toHaveBeenCalled();
+  });
   it.each(["dismissed","handled"] as const)("keeps manual %s after a late version or assignment and restart",async action=>{
     let assigned=false;
     const f=fixture(()=>assigned?"active":undefined);

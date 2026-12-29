@@ -836,7 +836,7 @@ program
       pendingPermissions: () => runnerClient.listPendingPermissions() });
 
     const personalChannel=()=>bridge?.isConnected && !deployment.isMaintenance() && !connections?.isApplying("feishu") ? bridge : undefined;
-    personal = surfaces.web ? new PersonalAssistant({
+    personal = new PersonalAssistant({
       store, dataDir, isOwner: isHostOwner, catalog: sessionCatalog, workItems: workItemStore,
       channel:personalChannel,
       checks:new PersonalChecks({directory,policy:policyEngine,config:()=>store.get(),channel:personalChannel,isOwner:isHostOwner}),
@@ -868,7 +868,7 @@ program
         if (!done) throw new Error("personal_answer_incomplete");
         return text;
       }),
-    }) : undefined;
+    });
     const shutdown = async () => {
       clearInterval(refreshInstances);
       await bots?.close();
@@ -985,7 +985,7 @@ skillApp,
 );
     questions.mount(apiApp);
     apiApp.route("/", createManagementApp({
-      groups, isHostOwner, personal, sandboxInfer:prompt=>inferCollaboration(prompt),
+      groups, isHostOwner, personal:surfaces.web ? personal : undefined, sandboxInfer:prompt=>inferCollaboration(prompt),
       replay:{
         config:()=>store.get(),directory,policy:policyEngine,owner:isHostOwner,
         bot:app=>!deployment.isMaintenance()&&!connections?.isApplying("feishu")?bridge?.replayBotId(app):undefined,
