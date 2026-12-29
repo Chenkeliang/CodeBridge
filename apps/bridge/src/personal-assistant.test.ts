@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
+import {createRequire} from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { defaultConfig, type AppConfig, type PersonalItem, type AlertIncidentView } from "@codebridge/core";
@@ -793,6 +794,55 @@ describe("Personal work inbox",()=>{
     f.records.push(message("found",fact,owner,{reply_to:"om_demo",create_time:Date.now()}));
     expect((await next.review(item.id,result.revision)).item.receipt).toBe("om_found");
     expect(f.personalReply).toHaveBeenCalledTimes(1);
+  });
+  it("resurfaces a task that returns to the assigned list without undoing manual decisions",async()=>{
+    const f=fixture();
+    const rows=["auto","manual","ignored"].map(guid=>({guid,summary:guid,completed:false}));
+    f.tasks.push(...rows);
+    const items=await f.enable();
+    for(const [name,action] of [["manual","handled"],["ignored","dismissed"]] as const) {
+      const item=items.find(i=>i.text===name)!;
+      f.assistant.decide(item.id,item.revision,action);
+    }
+    const current=()=>f.assistant.snapshot().items.filter(i=>i.kind==="task");
+    const state=(name:string)=>current().find(i=>i.text===name)!;
+    const original=state("auto").id;
+    const page=f.personalPage.getMockImplementation()!;
+    f.personalPage.mockImplementation(async q=>{if(q.kind==="tasks")throw Error("offline");return page(q);});
+    await f.assistant.refresh();
+    expect(state("auto").status).toBe("open");
+    f.personalPage.mockImplementation(page);
+    f.tasks.length=0;
+    await f.assistant.refresh();
+    expect(state("auto").status).toBe("handled");
+    f.tasks.push(...rows);
+    await f.assistant.refresh();
+    const restored=state("auto");
+    expect(restored).toMatchObject({id:original,status:"open"});
+    expect(restored.reason).not.toContain("已不在");
+    await f.assistant.refresh();
+    expect(current()).toHaveLength(3);
+    expect(state("auto").revision).toBe(restored.revision);
+    expect(state("manual").status).toBe("handled");
+    expect(state("ignored").status).toBe("dismissed");
+    expect(f.personalReply).not.toHaveBeenCalled();
+  });
+  it("recognizes legacy auto-closures even if the owner had set a reminder",async()=>{
+    const f=fixture();
+    const task={guid:"legacy",summary:"Review note",completed:false};
+    f.tasks.push(task);
+    const item=(await f.enable()).find(i=>i.kind==="task")!;
+    f.assistant.decide(item.id,item.revision,"remind",30);
+    f.tasks.length=0;
+    await f.assistant.refresh();
+    const {DatabaseSync}=createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    const db=new DatabaseSync(path.join(f.dataDir,"personal-assistant.sqlite"));
+    try {
+      db.prepare("UPDATE items SET body=json_remove(body,'$.taskLeftList') WHERE id=?").run(item.id);
+    } finally {db.close();}
+    f.tasks.push(task);
+    await f.assistant.refresh();
+    expect(f.assistant.snapshot().items.find(i=>i.id===item.id)).toMatchObject({status:"open"});
   });
   it("resolves document mentions and assigned tasks, and keeps unresolved items on partial failure",async()=>{
     const f=fixture();

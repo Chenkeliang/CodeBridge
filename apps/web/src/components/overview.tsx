@@ -30,6 +30,7 @@ import {
 type Channels = Awaited<ReturnType<typeof api.channelConnections>>["channels"];
 type Pending = Awaited<ReturnType<typeof api.pendingTasks>>;
 export function Overview({
+  detecting,
   hasStats,
   theme,
   onPending,
@@ -44,6 +45,7 @@ export function Overview({
   onReload,
   loading,
 }: {
+  detecting?: boolean;
   hasStats?: boolean;
   activeRun?: { id: string; agent: string };
   onItem: (item: TaskAttentionItem) => void;
@@ -97,18 +99,23 @@ export function Overview({
     let timer: number;
     async function sync() {
       if (!document.hidden) {
-        const [links, queue, plans] = await Promise.allSettled([
-          api.channelConnections(),
-          api.pendingTasks(),
-          Promise.resolve().then(() => api.agentTasks()),
+        const signal = AbortSignal.timeout(15_000);
+        const results = await Promise.allSettled([
+          api.channelConnections(signal).then(data => { if (alive) { setChannels(data.channels); setBots(data.bots); } }),
+          api.pendingTasks(undefined, 0, signal).then(data => {
+            if (!alive) return;
+            setPending(data);
+            onPending(data.total);
+          }),
+          Promise.resolve().then(() => api.agentTasks(signal)).then(data => {
+            if (alive && Array.isArray(data?.tasks)) setScheduled(data);
+          }),
         ]);
         if (!alive) return;
-        setScheduled(plans.status === "fulfilled" && Array.isArray(plans.value?.tasks) ? plans.value : undefined);
-        setChannels(links.status === "fulfilled" ? links.value.channels : null);
-        setBots(links.status === "fulfilled" ? links.value.bots : undefined);
-        onPending(queue.status === "fulfilled" ? queue.value.total : null);
-        setPending(queue.status === "fulfilled" ? queue.value : null);
-        setFailed(links.status === "rejected" || queue.status === "rejected");
+        if (results[0].status === "rejected") { setChannels(null); setBots(undefined); }
+        if (results[1].status === "rejected") { onPending(null); setPending(null); }
+        if (results[2].status === "rejected") setScheduled(undefined);
+        setFailed(results.some(r => r.status === "rejected"));
         stamp(Date.now());
       }
       if (alive) timer = window.setTimeout(sync, 60000);
@@ -170,7 +177,7 @@ export function Overview({
   }));
   const attention = failed ||
     !ready.length ||
-    ready.length !== agents.length ||
+    agents.some(agent => agent.status === "unavailable") ||
     channels?.some((x) => x.channel === "slack" ? x.enabled && !slackReady : x.configured && !x.connected) ||
     !!bots?.attention || !!pending?.issues.length;
   const nav = (side: "channel" | "agent" | "bridge", id: string) => {
@@ -208,7 +215,10 @@ export function Overview({
     : next
     ? new Date(next).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })
     : "暂无后续计划";
-  const busy = loading || (!channels && !failed);
+  const busy = loading;
+  const checking = !failed && (!channels || !pending || !scheduled);
+  const firstCheck = !ready.length && detecting;
+  const disconnected = agents.some(agent => agent.status === "unavailable" || agent.setup?.runtime === "unavailable");
   const unhealthy = attention || !!scheduler?.lastError || !!scheduler?.maintenance;
   const needsReview = pending?.items.some(item=>item.kind==="task_delivery" || item.kind==="failed_run");
   const newest = report === "created_at";
@@ -220,12 +230,12 @@ export function Overview({
       <section className="cb-hero" aria-label="系统状态">
         <Hands paused={paused} theme={theme} />
         <div className="cb-hero-copy">
-          <span className="health" data-alert={!busy && unhealthy}>
+          <span className="health" data-alert={!busy && !firstCheck && unhealthy}>
             <i />
-            {busy ? "正在连接" : unhealthy ? "系统需关注" : "服务运行正常"}
+            {busy ? "正在连接" : firstCheck ? "正在检测" : !ready.length ? (disconnected ? "请检查运行环境" : "等待配置") : unhealthy ? "系统需关注" : checking ? "正在核对状态" : "服务运行正常"}
           </span>
           <p className="cb-hero-title">
-            {busy ? "连接中" : unhealthy ? "需要关注" : pending?.total ? "可以开始" : "一切就绪"}
+            {busy ? "连接中" : firstCheck ? "检测中" : !ready.length ? (disconnected ? "暂不可用" : "连接 Agent") : unhealthy ? "需要关注" : checking || pending?.total ? "可以开始" : "一切就绪"}
             <em>.</em>
           </p>
           <div className="cb-hero-facts">
@@ -245,7 +255,7 @@ export function Overview({
           </div>
           <button type="button" className="cb-hero-action" disabled={busy} onClick={onNew}>
             {ready.length ? <Plus size={19} /> : <Layers3 size={17} />}
-            {busy || ready.length ? "新建会话" : "配置 Agent"}
+            {busy || ready.length ? "新建会话" : firstCheck || disconnected ? "查看 Agent" : "配置 Agent"}
           </button>
         </div>
       </section>
@@ -299,7 +309,7 @@ export function Overview({
             <span className="cb-dial-label">
               Agent 状态<ArrowUpRight size={16} />
             </span>
-            <Pulse ready={!busy && ready.length > 0 && ready.length === agents.length} />
+            <Pulse ready={!busy && ready.length > 0 && !agents.some(a => a.status === "unavailable")} />
             <span className="cb-dial-bottom">
               <i />
               {busy
@@ -308,7 +318,7 @@ export function Overview({
                 ? "暂无可用 Agent"
                 : ready.length === agents.length
                 ? "全部就绪"
-                : "部分未就绪"}
+                : agents.some(a => a.status === "unavailable") ? "部分不可用" : "其余可选配"}
               <b>{String(ready.length).padStart(2, "0")} / {String(agents.length).padStart(2, "0")}</b>
             </span>
           </button>

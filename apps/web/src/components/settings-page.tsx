@@ -133,7 +133,7 @@ function RuntimeDiagnostics({ agents, preferred }: { agents: AgentProfile[]; pre
   </section>;
 }
 
-export function SettingsPage({ density, reading, onDensity, onReading, onNotify, agents, defaultAgentId, effectiveDefaultAgentId, onAgentsChanged, onProvidersChanged }: {
+export function SettingsPage({ initialSection, density, reading, onDensity, onReading, onNotify, agents, defaultAgentId, effectiveDefaultAgentId, onAgentsChanged, onProvidersChanged }: {
   density: Density;
   reading: boolean;
   onDensity: (density: Density) => void;
@@ -143,10 +143,11 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
   defaultAgentId: string | null;
   effectiveDefaultAgentId: string | null;
   onAgentsChanged: () => Promise<void>;
+  initialSection?: "providers";
   onProvidersChanged: () => void;
 }) {
   const [ask, decision] = useDecision();
-  const [section, setSection] = useState<"agents" | "providers" | "diagnostics" | "display">("agents");
+  const [section, setSection] = useState<"agents" | "providers" | "diagnostics" | "display">(initialSection ?? "agents");
   const [providers, setProviders] = useState<Record<string, PiProvider> | null>(null);
   const [presets, setPresets] = useState<PiProviderPreset[]>([]);
   const [editing, setEditing] = useState<ProviderDraft | null>(null);
@@ -181,6 +182,17 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
   const effectiveDefaultAgent = agents.find((agent) => agent.agent_id === effectiveDefaultAgentId) ?? null;
   const savedDefaultUnavailable = Boolean(defaultAgentId && defaultAgentId !== effectiveDefaultAgentId);
 
+  async function changedProviders(message: string) {
+    onProvidersChanged();
+    try {
+      await api.detectAgent("pi");
+      await onAgentsChanged();
+      onNotify(message);
+    } catch {
+      onNotify(message + "，Pi 状态未能更新，请重新检测。", "error");
+    }
+  }
+
   async function refreshAgents() {
     await onAgentsChanged();
   }
@@ -199,7 +211,6 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : String(caught);
       setAgentError(agent.agent_id, message);
-      await refreshAgents();
       onNotify(message, "error");
     } finally {
       setAgentAction(null);
@@ -215,7 +226,6 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
       onNotify("全部 Agent 已重新检测");
     } catch (caught) {
       onNotify(caught instanceof Error ? caught.message : String(caught), "error");
-      await refreshAgents();
     } finally {
       setAgentAction(null);
     }
@@ -242,7 +252,6 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : String(caught);
       setAgentError(agent.agent_id, message);
-      await refreshAgents();
       onNotify(message, "error");
     } finally {
       setAgentAction(null);
@@ -318,8 +327,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
       await api.saveProviders(next);
       setProviders(next.providers);
       setEditing(null);
-      onProvidersChanged();
-      onNotify("模型供应商已保存");
+      await changedProviders("模型供应商已保存");
     } catch (caught) {
       setSaveError(caught instanceof Error ? caught.message : String(caught));
     } finally {
@@ -335,7 +343,7 @@ export function SettingsPage({ density, reading, onDensity, onReading, onNotify,
       await api.saveProviders(next);
       setProviders(next.providers);
       setDeleting(null);
-      onNotify(`已删除 ${id}`);
+      await changedProviders(`已删除 ${id}`);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
     }

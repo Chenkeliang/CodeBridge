@@ -2,14 +2,8 @@
 
 - Date: 2026-08-11
 - Route: `http://127.0.0.1:19790/workbench/`
-- Product design source: `docs/orchestration/DESIGN.md`
-- Interaction references:
-  - `/var/folders/s3/ldypxg_d2cbdvyvdx2yysz580000gn/T/codex-clipboard-TeY7DS.png`
-  - `/var/folders/s3/ldypxg_d2cbdvyvdx2yysz580000gn/T/codex-clipboard-KMzBQG.png`
-  - `/var/folders/s3/ldypxg_d2cbdvyvdx2yysz580000gn/T/codex-clipboard-Qn67fC.png`
-  - `/var/folders/s3/ldypxg_d2cbdvyvdx2yysz580000gn/T/codex-clipboard-sT2wGO.png`
-  - `/var/folders/s3/ldypxg_d2cbdvyvdx2yysz580000gn/T/codex-clipboard-ZVKsyT.png`
-  - `/var/folders/s3/ldypxg_d2cbdvyvdx2yysz580000gn/T/codex-clipboard-RQPuzE.png`
+- [Workbench design](../orchestration/DESIGN.md)
+- Interaction references were six local screenshots. Their temporary paths have expired.
 
 The Codex and Cursor screenshots define interaction hierarchy and information treatment, not a pixel-for-pixel replacement for the AGNET visual system. Color, rail, session panel, spacing, and theme remain governed by `DESIGN.md`.
 
@@ -20,7 +14,7 @@ The Codex and Cursor screenshots define interaction hierarchy and information tr
 | Slash reference | `/` suggestions open | 734 × 722 |
 | Slash implementation | Codex commands open | 1440 × 900 |
 | Workspace reference | `@` workspace context open | 852 × 318 |
-| Workspace implementation | `/Users/example/mypy` listing open | 1440 × 900 |
+| Workspace implementation | `$HOME/mypy` listing open | 1440 × 900 |
 | Work reference | completed Codex response | 881 × 841 |
 | Work implementation | work details expanded | 1440 × 659 usable browser area |
 
@@ -39,12 +33,12 @@ Each comparison places the supplied interaction reference on the left and the ru
 | Check | Result |
 | --- | --- |
 | Typing `/` opens suggestions immediately | Passed; `/plan`, `/skills`, and the remaining Agent commands were visible |
-| Typing `@` loads current Workspace context | Passed; root `/Users/example/mypy` and navigable entries were visible |
+| Typing `@` loads current Workspace context | Passed; root `$HOME/mypy` and navigable entries were visible |
 | Commentary and thought summaries are separated from the final answer | Passed |
 | Work is collapsed by default and expandable | Passed |
 | Tool activity is individually expandable | Passed |
 | Command summaries include the concrete command | Passed; `Ran command /bin/zsh -lc …` was visible |
-| File activity includes absolute paths | Passed; `Read file /Users/example/…` was present in the rendered DOM |
+| File activity includes absolute paths | Passed; `Read file $HOME/…` was present in the rendered DOM |
 | Work text renders Markdown without literal markers | Passed; no literal `**Planning …**` remained |
 | Long progress text stays inside the work column | Passed; measured row `clientWidth` and `scrollWidth` were both 780 px |
 | Browser console warnings and errors | Passed; none recorded |

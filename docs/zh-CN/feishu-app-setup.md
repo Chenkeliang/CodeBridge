@@ -4,7 +4,7 @@
 
 ## 创建应用与凭据
 
-在[飞书开放平台](https://open.feishu.cn/app)创建企业自建应用并添加机器人能力。当前本地候选可在带 Web 的 Bridge 中进入“渠道 → 飞书”，填写 App ID、App Secret，验证并安全保存后再应用连接。也可运行 `codebridge init`（源码用 `node apps/bridge/dist/cli.js init`）完成初始化。新密钥保存到系统钥匙串，失败时停止保存，不回退明文。具体流程和环境变量限制见[渠道管理](channel-automation-roadmap.md)。
+在[飞书开放平台](https://open.feishu.cn/app)创建企业自建应用并添加机器人能力。使用源码版工作台时，进入「管理 → 消息渠道 → 飞书」，填写 App ID、App Secret，验证并安全保存后再应用连接。也可运行 `codebridge init`（源码用 `node apps/bridge/dist/cli.js init`）完成初始化。新密钥保存到系统钥匙串，失败时停止保存，不回退明文。具体流程和环境变量限制见[渠道管理](channel-automation-roadmap.md)。
 
 手工配置可使用环境引用，不把真实密钥写进示例：
 
@@ -47,7 +47,7 @@ feishu:
 - `feishu.alertMonitor.groups[].approverOpenIds` 是对应告警群的写操作审批身份，与普通管理员不同；发布控制器还有单独的发布负责人。
 - Open ID 属于具体飞书应用的身份空间，不能把另一个应用的 ID 或 Telegram 用户 ID 当作同一个授权身份。
 
-公开 main/npm 与本地候选有差异；候选的“渠道”页面维护上述访问设置，“任务”页面维护告警审批人。使用范围与未完成项见[产品规划](channel-automation-roadmap.md)。主要字段见[配置示例](../../examples/config.full.yaml)。
+在源码版工作台的「管理 → 消息渠道」维护上述访问设置，在「任务 → 告警」维护告警审批人。具体步骤见[渠道与任务管理](channel-automation-roadmap.md)。主要字段见[配置示例](../../examples/config.full.yaml)。
 
 ## 验收
 

@@ -30,7 +30,7 @@ export const supportedAgentSetupManifests: AgentSetupManifest[] = [
     installStrategies: [],
     configurationOwner: "codebridge",
     configurationPath: "~/.pi/agent/models.json",
-    documentationUrl: "https://docs.orchestration/agent-providers#pi",
+    documentationUrl: "https://github.com/Chenkeliang/CodeBridge/blob/main/docs/orchestration/agent-providers.md",
     supportsManagedConfiguration: true,
   },
   {

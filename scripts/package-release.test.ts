@@ -37,6 +37,35 @@ function fixture() {
 afterEach(() => { for (const root of temporary.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 
 describe("npm distribution", () => {
+  it("keeps the tour out of the archive and resolves root document links without a checkout", () => {
+    const root = fixture();
+    const stage = path.join(root, "output");
+    const source = [
+      '[Setup](docs/zh-CN/npm-release.md) [中文](README.zh-CN.md) [Start](#quick-start)',
+      '[Commands](docs/commands.md#sessions) [Tour](site/README.md) [Report](SECURITY.md)',
+      '<source srcset="site/assets/session.webp"><img src="site/assets/session-day.webp">',
+      '![Caption](site/assets/cover.jpg) [Project](https://example.org/docs/help)',
+      '<a href="site/assets/tasks-day.webp">View</a> [Demo](site/assets/codebridge.mp4 "Watch")',
+    ].join("\n");
+    const documents = ["README.md", "README.zh-CN.md", "CHANGELOG.md"];
+    for (const name of documents) fs.writeFileSync(path.join(root, name), source);
+    stageRelease(root, stage);
+    expect(fs.existsSync(path.join(stage, "site"))).toBe(false);
+    for (const name of documents) {
+      expect(fs.readFileSync(path.join(root, name), "utf8")).toBe(source);
+      const packaged = fs.readFileSync(path.join(stage, name), "utf8");
+      expect(packaged).toContain(source.split("\n")[0]);
+      expect(packaged).toContain("[Project](https://example.org/docs/help)");
+      for (const page of ["docs/commands.md#sessions", "site/README.md", "SECURITY.md"]) {
+        expect(packaged).toContain(`https://github.com/Chenkeliang/CodeBridge/blob/main/${page}`);
+      }
+      for (const asset of ["session.webp", "session-day.webp", "cover.jpg", "tasks-day.webp", "codebridge.mp4"]) {
+        expect(packaged).toContain(`https://raw.githubusercontent.com/Chenkeliang/CodeBridge/main/site/assets/${asset}`);
+      }
+      expect(packaged).toContain('codebridge.mp4 "Watch")');
+    }
+  });
+
   it("packages only compiled modules and metadata, preserving workspace imports without publishing internal packages", () => {
     const root = fixture();
     const stage = path.join(root, "output");

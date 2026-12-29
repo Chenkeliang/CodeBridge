@@ -94,6 +94,9 @@ describe("task attention read projection", () => {
     const before = f.items.countAllChanges();
     const page = await service.list({ offset: 0, limit: 30 });
     expect(page).toMatchObject({ items: [], total: 0, issues: ["断线期间疑似漏收 1 条 @ 消息"] });
+    expect(page).toMatchObject({ permissionsAvailable: true });
+    f.pending.mockRejectedValueOnce(new Error("unavailable"));
+    expect(await service.list({offset:0,limit:30})).toMatchObject({ permissionsAvailable: false });
     expect(f.items.countAllChanges()).toBe(before);
   });
 

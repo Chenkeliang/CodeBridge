@@ -11,6 +11,7 @@ export const areaLabels: Record<PanelArea, string> = {
   collaboration: "协作管理", settings: "Agent 与模型", channels: "消息渠道", skills: "Skills", system: "配置中心",
 };
 export type WorkbenchTarget = {
+  settings?: "providers";
   collaboration?: "groups" | "catalog" | "temporary" | "audit";
   config?: "session" | "runner" | "alerts" | "channels" | "models" | "contextRetrieval" | "automation" | "host";
   channel?: "feishu" | "telegram" | "slack" | "bots";

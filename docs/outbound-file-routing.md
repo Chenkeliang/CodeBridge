@@ -1,6 +1,6 @@
 # 发送文件到当前聊天
 
-当前功能与 npm 的差异见[交付状态](release-status.md)。后半部分是注明日期的历史验收记录，不是当前待执行的发布步骤。推送目标可在本地候选的“任务”页面维护；CLI 仍负责签发、查看和吊销凭据。
+当前功能与 npm 的差异见[交付状态](release-status.md)。后半部分是注明日期的历史验收记录，不是当前待执行的发布步骤。源码版在「任务 → 推送」维护目标。CLI 负责签发、查看和吊销凭据。
 
 Agent 使用 `fcb send /绝对路径/report.xlsx`。命令只传当前 FCB_RUN_ID 和文件路径。禁止查通讯录、猜测聊天 ID、修改 FCB_CHAT_ID 或另选历史会话来发送。
 
@@ -20,7 +20,7 @@ codebridge publisher list
 codebridge publisher revoke --label daily-report
 ```
 
-`add` 的 token 只在签发那一刻打印一次；同名 label 再 add 即轮换，旧 token 立即失效。`list` 永远不回显 token。本地安全候选将凭据写为系统钥匙串引用，文件按 0600 原子写入，Bridge 按文件指纹热加载，签发或吊销后**下一个请求即生效，不需要重启**；文件读坏时沿用上一份可用凭据并上报一次，不会因为一个笔误让投递全断。
+`add` 的 token 只在签发那一刻打印一次；同名 label 再 add 即轮换，旧 token 立即失效。`list` 永远不回显 token。当前源码将凭据写为系统钥匙串引用，文件按 0600 原子写入，Bridge 按文件指纹热加载，签发或吊销后**下一个请求即生效，不需要重启**；文件读坏时沿用上一份可用凭据并上报一次，不会因为一个笔误让投递全断。
 
 `--routes` 省略时只授予 `markdown,mention`：**外发文件必须显式申请**。凭据只对已知的 `/outbound/<route>` 有效，越权路由返回 403、其余 API 一律 401；收件人取自登记而非请求体，请求里手填的 chatId 同样被覆盖。凭据不进入 runner 配置，也不随 FCB_TOKEN 注入任何 Agent 子进程，因此 Agent 不会自动持有它，runner token 本身也仍然必须带 runId。
 

@@ -193,6 +193,31 @@ describe("bounded followup runtime", () => {
     f.advance(3); await f.service.tick();
     await expect(f.service.setEnabled(task.id, f.tasks.get(task.id)!.version, true, () => {}, attempt.id)).rejects.toThrow("不能恢复");
   });
+  it("allows dismissing an expired failed progress notice without redelivery or another run", async () => {
+    const f=fixture(),task=await f.service.createFollowup(f.original.run!.id,f.request);
+    f.observe({status:"progress",key:"received",summary:"已接收"});
+    f.options.connected=()=>false;
+    f.advance(1);await f.service.tick();await f.settle();
+    const progress=f.tasks.latestAttempt(task.id)!;
+    expect(progress.deliveryState).toBe("failed");
+    f.options.connected=()=>true;
+    f.advance(4);await f.service.tick();await f.service.tick();
+    const sent=f.sendFollowup.mock.calls.length,executed=f.executor.execute.mock.calls.length;
+    await expect(f.service.resend(progress.id,"obsolete")).rejects.toThrow("原通知已失效");
+    expect(f.service.detail(progress.id)).toMatchObject({noticeExpired:true});
+    const archive=()=>f.tasks.organize([{id:task.id,version:f.tasks.get(task.id)!.version}],"archive",f.options.now());
+    expect(archive).toThrow("未完成的通知");
+    f.service.acknowledgeDelivery(progress.id,"reviewed");
+    f.service.acknowledgeDelivery(progress.id,"reviewed");
+    expect(f.tasks.notices(progress.id)).toEqual([
+      expect.objectContaining({kind:"progress",state:"failed"}),
+      expect.objectContaining({kind:"acknowledgement",state:"acknowledged"}),
+    ]);
+    expect(f.tasks.deliveryIssues()).toHaveLength(0);
+    expect(archive).not.toThrow();
+    expect(f.sendFollowup.mock.calls).toHaveLength(sent);
+    expect(f.executor.execute.mock.calls).toHaveLength(executed);
+  });
   it("retains uncertain progress receipts independently of the deadline summary", async () => {
     const f = fixture(), task = await f.service.createFollowup(f.original.run!.id, f.request);
     f.observe({ status: "progress", key: "received", summary: "已接收" });

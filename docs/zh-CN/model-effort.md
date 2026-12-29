@@ -1,109 +1,64 @@
-# Model / Effort 切换
+# 选择 Agent、模型和推理强度
 
-配置说明适用于当前源码；与 npm 的差异见[交付状态](../release-status.md)。下文模型、effort 和权限选项以连接中的适配器及账号实时结果为准，不承诺所有 Agent 具有相同选项。
+[快速开始](quickstart.md) · [命令参考](commands.md) · [系统设置](system-settings.md) · [版本对照](../release-status.md)
 
-## 飞书侧入口
+在 **管理 → Agent 与模型** 查看本机检测结果。选一个自己已经配置好账号的 Agent。安装检测只能确认程序和部分配置可用，能否用指定模型完成请求还取决于账号、网络和供应商权限。
 
-CodeBridge 当前在飞书聊天中通过斜杠命令选择模型和推理强度（effort），尚未提供选模型的交互卡片。
+## 第一次配置
 
-| 方式 | 是否可行 | 说明 |
-|------|----------|------|
-| **Slash 命令** | ✅ 已实现 | `/model`、`/effort`、`/permission`，按飞书会话记忆，写入 `chat-bindings.json` |
-| **配置文件默认值** | ✅ | 可选；不配置时跟随 ACP adapter 的实时默认值 |
-| **流式 Markdown 卡片** | ✅ 已有 | Agent 回复用 `channel.stream()` |
-| **交互式卡片按钮** | ⚠️ 未实现 | 飞书支持 [消息卡片](https://open.feishu.cn/document/ukTMukTMukTM/uczM3QjL3MzN04yNzcDN) + `card.action.trigger`；Channel SDK 文档称可「卡片按钮」场景，但码桥当前未做按钮选模型 |
-| **长连接 vs Webhook** | 注意 | 当前码桥用 **长连接**收消息；卡片回调历史上多走 Webhook，长连接对 `card.action.trigger` 的支持需以飞书控制台与 SDK 版本为准 |
+| Agent | 本机接入方式 | 需要准备什么 |
+| --- | --- | --- |
+| Codex | ACP，默认由 `npx` 启动 `@agentclientprotocol/codex-acp@1.13.1` | Codex CLI 和账号 |
+| Claude Code | ACP，默认由 `npx` 启动 `@agentclientprotocol/claude-agent-acp@0.81.1` | Claude Code CLI 和账号 |
+| Cursor | `cursor-agent acp` | Cursor CLI 和账号 |
+| OpenCode | `opencode acp` | OpenCode 和可用的模型配置 |
+| Pi | Runner 内的 [Pi Node SDK](../orchestration/pi-sdk-adapter.md) | 已配置的模型供应商 |
 
-**结论**：在飞书里切 model/effort，**现阶段用 slash 最稳**；若要做「点按钮选模型」，需额外开发交互卡片 + 处理 `card.action.trigger`（可作为后续增强）。
+表中是[当前源码的默认值](../../packages/core/src/config-schema.ts)。显式配置的 `acpCommand`、`acpArgs` 优先。首次由 `npx` 启动可能要联网获取适配器。Codex 联网能力另见[适配器说明](codex-acp-network.md)。
 
----
+### 设置 Pi 模型供应商
 
-## ACP 支持矩阵
+1. 在 **管理 → Agent 与模型 → 模型供应商** 添加或编辑供应商。已有 Pi 配置时先核对当前列表，避免重复登记。
+2. 按供应商给出的值填写 ID、服务地址、API 协议、认证方式和模型。模型 ID 以供应商实际提供的值为准。
+3. 保存后查看 Pi 的检测结果。如果状态没有更新，回到 Agent 列表重新检测。打开新会话，选 Pi 和对应模型。
 
-| Backend | model | effort |
-|---------|-------|--------|
-| **cursor** | 以 `/model` 为准 | 以 `/effort` 实时返回为准 |
-| **claude** | 以 `/model` 为准 | 以 `/effort` 为准 |
-| **codex** | 以 `/model` 为准 | 以 `/effort` 为准 |
+> 在工作台填写的 Pi 密钥以明文保存在本机 `models.json`。请只在可信主机上设置，不要提交该文件。「测试连接」会请求供应商，可能产生费用。Bridge 的主要连接密钥另见[安全说明](../../SECURITY.md)。
 
-优先级：**会话 slash 覆盖** > **config.yaml 默认** > **ACP 适配器默认**。
+## 只改当前会话
+
+在工作台的会话中使用输入框旁的模型和权限控件。在飞书或 Telegram 的目标会话中，先发送 `/status` 确认 Agent 和目录，再查可用列表。
+
+| 想做什么 | 先查看 | 选中一个可用值 | 清除本次覆盖 |
+| --- | --- | --- | --- |
+| 模型 | `/model` | `/model <名称>` | `/model default` |
+| 推理强度 | `/effort` | `/effort <级别>` | `/effort default` |
+| 权限模式 | `/permission` | `/permission <模式>` | `/permission default` |
+| 其他配置 | `/config` | `/config <id> <值>` | `/config <id> default` |
+
+只用当前列表里出现的值。某个 Agent 支持的选项，另一个 Agent 或账号可能没有。聊天命令修改的是当前绑定，后续轮次才会使用新设置。不要靠手工修改 `chat-bindings.json` 迁移会话。
+
+## 修改默认值
+
+会话覆盖优先于后端配置，未指定时采用适配器默认值。要为后续会话改默认值，打开 **管理 → 配置中心 → 模型偏好**，先预览变更，保存后按页面提示重启相应服务。已有会话仍可能保留单独设置。
 
 ### 模型没生效时会怎样
 
-适配器不接受所选模型时，默认行为是**照常运行在适配器的默认模型上**，并在任务卡片里多加一行说明实际用的是哪个。适配器没报告实际模型时，那行会写明请求的模型未生效、本次用了该 Agent 的默认模型。正常运行不会多出这一行。
-
-不接受这种替换的，给该后端加 `strictModel: true`，此时模型不匹配会直接让本轮失败而不是替换：
+ACP 适配器无法采用选中的模型时，默认允许用适配器的默认模型继续，并提示回退情况。如果必须使用指定模型，可以为该后端开启 `strictModel`。下例要求 Claude 模型匹配，同时使用常规权限模式。
 
 ```yaml
 backends:
   claude:
     type: claude-code
     strictModel: true
+    claudePermissionMode: default
 ```
 
-默认为 `false`，也就是保持替换并提示的行为。
+### 权限要单独核对
 
-### ACP mode / 权限（飞书必看）
+Claude 的内建配置保留 `bypassPermissions`。启用前请核对信任范围。适配器模式控制工具自身可以做什么，Runner 的 [ACP 权限策略](commands.md#权限与运行边界)决定如何处理适配器发来的权限请求。它们与飞书确认卡、群能力授权分别生效。
 
-`/permission`（别名 `/perm`）直接读取各 adapter 的 `mode`：Cursor 通常提供 `agent/plan/ask`，Claude 提供 permission mode，Codex 提供 `read-only/agent/agent-full-access`。Claude 仍兼容配置默认值：
+## 排查顺序
 
-```yaml
-backends:
-  claude:
-    claudePermissionMode: bypassPermissions
-```
-
-具体选项始终以当前 `/permission` 实时结果为准。仅在可信本机使用 `bypassPermissions` 或 `agent-full-access`。
-
----
-
-## 飞书命令
-
-```
-/model                  # 实时读取当前 backend 的 model 列表
-/model <列表里的名称>   # 名称和值均可；写入前会按实时列表校验
-/model default          # 清除会话覆盖；先回到后端配置默认，未配置才用 adapter 默认
-
-/effort                 # 实时读取 thought_level（Claude / Codex）
-/effort high
-/effort ultra           # 仅在当前 /effort 列表包含该值时使用
-/effort default         # 清除覆盖
-
-/permission             # 实时读取当前 backend 的 mode/权限列表
-/permission ask         # Cursor 示例
-/permission bypassPermissions # Claude 示例
-/permission read-only   # Codex 示例
-/permission default     # 清除覆盖
-
-/status                 # 查看 backend / model / effort / permission / cwd
-```
-
----
-
-## 配置文件示例
-
-```yaml
-backends:
-  cursor:
-    type: cursor-cli
-  claude:
-    type: claude-code
-    claudePermissionMode: bypassPermissions
-  codex:
-    type: codex
-```
-
-命令配置写入通道绑定，并在后续任务中应用；Session / Run 的运行事实保存在数据目录的 SQLite 存储中。不要手工编辑 `chat-bindings.json` 来迁移会话，也不要把配置文件存在当作会话恢复已经成功。
-
-不建议在 yaml 固定 model/effort，否则会覆盖 adapter 随版本更新的默认值。slash 设置的覆盖用于后续任务；`/model default`、`/effort default` 清除该会话覆盖，先使用后端配置默认，未配置时才使用适配器默认。
-
-### 各入口的验证边界
-
-| Surface | 入口与读取 | 设置与持久化 | 错误、恢复与反馈 | 状态 |
-| --- | --- | --- | --- | --- |
-| Web | 会话模型配置接口；不使用 `/model` 命令 | 会话配置接口 | 沿用 Web 会话反馈 | 既有入口；此文档不新增验收声明 |
-| Agent | 无独立 `/model` 入口 | 使用已解析的会话模型 | 运行结果反馈 | 既有入口；此文档不新增验收声明 |
-| 飞书 | `/model` 经 Bridge → Runner 实时读取 ACP `configOptions` | `/model <名称>` 写入会话绑定 | 读取失败显示错误；`/model default` 清除覆盖，下一轮生效 | 源码有调用路径；安装/升级后须在窗口验收 |
-| Telegram | `/model` 经 Bridge → Runner 实时读取 ACP `configOptions` | `/model <名称>` 写入会话绑定 | 读取失败显示错误；`/model default` 清除覆盖，下一轮生效 | 源码有调用路径；不能据飞书验收推定Telegram已通过 |
-
-列表由适配器与当前账号共同决定。更新默认版本时，还要检查 `~/.codebridge/config.yaml` 是否单独固定了旧版 `acpArgs`；该配置优先于源码默认值。
+1. 核对当前项目、选中的 Agent、账号和会话是否一致。需要恢复原会话时，先在目标聊天里用 `/resume`。
+2. 如果列表为空，检查本机安装和登录状态，再在该入口重试。飞书、Telegram、Web 分开验证。
+3. 如果新旧会话行为不同，检查会话覆盖和 `~/.codebridge/config.yaml` 中的默认值。需要对比适配器能力时可以运行 `node scripts/acp-probe.mjs --backend codex`。独立探针有自己的版本，可能联网。判断当前会话是否支持某项命令，仍以该会话的命令目录与执行结果为准。

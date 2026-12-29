@@ -179,6 +179,14 @@ describe("RunnerHost Agent setup", () => {
       ],
     });
 
+    const all = await app.request("/agents/detect", {
+      method: "POST", headers: { authorization: "Bearer token" },
+    });
+    expect(await all.json()).toMatchObject({agents:[{agentId:"opencode",runtime:"healthy"}]});
+    // list() already runs a full detection pass internally.
+    expect(service.list).toHaveBeenCalledTimes(2);
+    expect(service.detect).not.toHaveBeenCalled();
+
     const detect = await app.request("/agents/opencode/detect", {
       method: "POST",
       headers: { authorization: "Bearer token" },

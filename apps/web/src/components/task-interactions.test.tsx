@@ -314,6 +314,17 @@ it("resends the stored result without rerunning, downloads the file and opens it
   await click("下载"); expect(api.downloadTaskFile).toHaveBeenCalledWith("taskfile_fixture", "fixture.md");
   await click("进入会话处理"); expect(open).toHaveBeenCalledWith("sess_fixture");
 });
+it("lets the operator clear a failed delivery without replaying an expired follow-up", async () => {
+  const value = structuredClone(detail);
+  value.attempt.deliveryState = "failed";
+  value.noticeExpired = true;
+  vi.mocked(api.agentTaskAttempt).mockResolvedValue(value);
+  await act(async () => root.render(<AgentTasksPage initial={{ taskId:task.id,attemptId:detail.attempt.id }} onNotify={vi.fn()} onOpenSession={vi.fn()} />));
+  expect(button("仅补发已有结果").disabled).toBe(true);
+  await click("确认无需补发");
+  expect(api.agentTaskAction).toHaveBeenCalledTimes(1);
+  expect(api.agentTaskAction).toHaveBeenCalledWith(task.id,"acknowledge",detail.revision,expect.any(Object),expect.any(String),detail.attempt.id);
+});
 it("does not suggest replaying a completed follow-up awaiting review", async () => {
   const value=structuredClone(detail);
   value.attempt.status="succeeded";
@@ -425,6 +436,19 @@ describe("pending item details", () => {
     expect(host.querySelector('dialog [role="alert"]')?.textContent).toContain("请求已过期");
     expect(button("允许本次操作")).toBeUndefined();
     expect(api.resolveAgentPermission).not.toHaveBeenCalled();
+  });
+  it("keeps verified permissions actionable during a channel warning but rechecks Runner availability on click", async () => {
+    const page = { ...pending, issues: ["飞书群有 1 条疑似漏收的消息"], permissionsAvailable: true };
+    vi.mocked(api.pendingTasks).mockResolvedValue(page);
+    await act(async () => root.render(<TaskAttentionPage {...props} initialItem={pending.items[0]} />));
+    expect(button("进入会话处理")).toBeDefined();
+    expect(button("允许本次操作").disabled).toBe(false);
+    vi.mocked(api.pendingTasks).mockResolvedValueOnce({ ...page, permissionsAvailable: false });
+    await click("允许本次操作");
+    expect(api.resolveAgentPermission).not.toHaveBeenCalled();
+    await click("重新核对");
+    await click("拒绝");
+    expect(api.resolveAgentPermission).toHaveBeenCalledWith("run_fixture","req_fixture",false);
   });
   it("fails closed on partial permission data and surfaces an original session open failure in the dialog", async () => {
     vi.mocked(api.pendingTasks).mockResolvedValue({ ...pending, issues: ["暂时无法读取权限请求"] });

@@ -54,10 +54,11 @@ export function stageRelease(root, stage) {
       .filter((key) => pkg[key] !== undefined).map((key) => [key, pkg[key]]));
     fs.writeFileSync(path.join(output, 'package.json'), `${JSON.stringify({ ...metadata, license: manifest.license, dependencies }, null, 2)}\n`);
   }
+  const repository = 'Chenkeliang/CodeBridge';
   const distribution = {
     name: manifest.name, version: manifest.version, description: manifest.description,
     license: manifest.license, engines: manifest.engines,
-    repository: { type: 'git', url: 'https://github.com/Chenkeliang/CodeBridge.git' },
+    repository: { type: 'git', url: `https://github.com/${repository}.git` },
     bin: {
       codebridge: 'node_modules/@codebridge/bridge/dist/cli.js',
       'codebridge-runner': 'node_modules/@codebridge/runner-host/dist/cli.js',
@@ -70,8 +71,25 @@ export function stageRelease(root, stage) {
   };
   fs.writeFileSync(path.join(stage, 'package.json'), `${JSON.stringify(distribution, null, 2)}\n`);
   for (const file of distribution.files) {
-    fs.mkdirSync(path.dirname(path.join(stage, file)), { recursive: true });
-    fs.copyFileSync(path.join(root, file), path.join(stage, file));
+    const source = path.join(root, file);
+    const target = path.join(stage, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    if (path.dirname(file) === '.' && file.endsWith('.md')) {
+      // Only the checkout has the tour and full guides. Keep bundled links local.
+      const markdown = fs.readFileSync(source, 'utf8').replace(
+        /(\]\(|(?:href|src|srcset)=")((?:(?:docs|examples|site)\/|(?:SECURITY|CONTRIBUTING)\.md)[^")\s]*)/g,
+        (original, prefix, ref) => {
+          if (distribution.files.includes(ref.split('#')[0])) return original;
+          const base = ref.startsWith('site/assets/')
+            ? `https://raw.githubusercontent.com/${repository}/main`
+            : `https://github.com/${repository}/blob/main`;
+          return `${prefix}${base}/${ref}`;
+        },
+      );
+      fs.writeFileSync(target, markdown);
+    } else {
+      fs.copyFileSync(source, target);
+    }
   }
   return distribution;
 }

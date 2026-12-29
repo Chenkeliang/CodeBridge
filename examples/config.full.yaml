@@ -2,7 +2,7 @@
 # Not a ready-to-run config: replace example IDs/paths and provide secret values.
 # Omitted backend command/args inherit the built-in, versioned defaults.
 # Secrets: keychain:<service> or env:<NAME>. Never commit resolved credentials.
-# Local candidate: channel/task settings reuse these fields; see docs/zh-CN/channel-automation-roadmap.md.
+# Channel and task settings use these fields. See docs/zh-CN/channel-automation-roadmap.md.
 feishu:
   domain: https://open.feishu.cn
   appId: cli_example

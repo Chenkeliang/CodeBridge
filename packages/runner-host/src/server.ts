@@ -1487,25 +1487,8 @@ export function createRunnerApp(host: RunnerHost, token: string) {
   });
 
   app.post("/agents/detect", async (c) => {
-    const agents = await host.listAgentSetup();
-    const results = await Promise.all(
-      agents.map(async (agent) => {
-        try {
-          return await host.detectAgent(agent.agentId);
-        } catch (error) {
-          return {
-            ...agent,
-            runtime: "unavailable" as const,
-            diagnostic: {
-              stage: "detect" as const,
-              code: "detect_failed",
-              message: error instanceof Error ? error.message : String(error),
-            },
-          };
-        }
-      }),
-    );
-    return c.json({ agents: results });
+    // listAgentSetup already detects each supported adapter in parallel.
+    return c.json({ agents: await host.listAgentSetup() });
   });
 
   app.post("/agents/:agentId/detect", async (c) => {

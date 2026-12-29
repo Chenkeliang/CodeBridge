@@ -221,7 +221,7 @@ async function submission(id: string, key: string): Promise<SessionMessageReceip
 }
 
 export const api = {
-  agentTasks: () => request<{ revision: string; tasks: AgentTaskDefinition[]; scheduler: { running: boolean; enabled?: boolean; active?: number; maxConcurrent?: number; lastCheckAt: string | null; lastError: string | null; maintenance: boolean } }>("/v1/management/agent-tasks"),
+  agentTasks: (signal?: AbortSignal) => request<{ revision: string; tasks: AgentTaskDefinition[]; scheduler: { running: boolean; enabled?: boolean; active?: number; maxConcurrent?: number; lastCheckAt: string | null; lastError: string | null; maintenance: boolean } }>("/v1/management/agent-tasks", {signal}),
   agentTaskOptions: () => request<AgentTaskOptions>("/v1/management/agent-tasks/options"),
   agentTask: (id: string, offset = 0) => request<{ revision: string; task: AgentTaskDefinition; coverage?: TaskCoverage; runs: AgentTaskAttempt[]; total: number; nextOffset: number | null }>(`/v1/management/agent-tasks/${encodeURIComponent(id)}?offset=${offset}`),
   preflightAgentTask: (draft: AgentTaskDraft, revision: string, taskId?: string) => request<TaskPreflight>(`/v1/management/agent-tasks/preflight${taskId ? `?taskId=${encodeURIComponent(taskId)}` : ""}`, { method: "POST", headers: { "if-match": revision }, body: JSON.stringify(draft) }),
@@ -232,7 +232,7 @@ export const api = {
     request<{ revision: string; task?: AgentTaskDefinition; attempt?: AgentTaskAttempt }>(`/v1/management/agent-tasks/${encodeURIComponent(id)}${attemptId ? `/runs/${encodeURIComponent(attemptId)}` : ""}/${action}`, { method: "POST", headers: { "if-match": revision, "idempotency-key": key }, body: JSON.stringify(body) }),
   agentTaskAttempt: (id: string, attemptId: string) => request<AgentTaskAttemptDetail & { revision: string }>(`/v1/management/agent-tasks/${encodeURIComponent(id)}/runs/${encodeURIComponent(attemptId)}`),
   followups: (offset=0) => request<import("@codebridge/core").FollowupView>(`/v1/management/followups?offset=${offset}`),
-  pendingTasks: (kind?: TaskAttentionItem["kind"], offset = 0) => request<{ items: TaskAttentionItem[]; total: number; nextOffset: number | null; issues: string[]; checkedAt: string }>(`/v1/management/pending?offset=${offset}${kind ? `&kind=${encodeURIComponent(kind)}` : ""}`),
+  pendingTasks: (kind?: TaskAttentionItem["kind"], offset = 0, signal?: AbortSignal) => request<{ items: TaskAttentionItem[]; total: number; nextOffset: number | null; issues: string[]; permissionsAvailable?: boolean; checkedAt: string }>(`/v1/management/pending?offset=${offset}${kind ? `&kind=${encodeURIComponent(kind)}` : ""}`, {signal}),
   resolveAgentPermission: (runId: string, requestId: string, approve: boolean) => request<{ resolved: boolean }>(`/v1/runs/${encodeURIComponent(runId)}/permission`, { method: "POST", body: JSON.stringify({ approve, request_id: requestId }) }),
   alertIncidents: (chatId: string, status = "", offset = 0) => request<{ items: AlertIncidentView[]; total: number; nextOffset: number | null }>(`/v1/management/alerts/${encodeURIComponent(chatId)}/incidents?offset=${offset}${status ? `&status=${encodeURIComponent(status)}` : ""}`),
   downloadTaskFile: async (id: string, name: string) => {
@@ -243,9 +243,9 @@ export const api = {
   },
   management: () => request<ManagementSnapshot>("/v1/management"),
   changeManagement: (url: string, method: string, revision: string, body: unknown) => request<ManagementSnapshot>(`/v1/management${url}`, { method, headers: { "If-Match": revision }, body: JSON.stringify(body) }),
-  channelConnections: () => request<{ bots?:import("@codebridge/core").BotSummary; channels: Array<Pick<ManagedChannel, "channel" | "configured" | "connected" | "connection"> |
+  channelConnections: (signal?: AbortSignal) => request<{ bots?:import("@codebridge/core").BotSummary; channels: Array<Pick<ManagedChannel, "channel" | "configured" | "connected" | "connection"> |
     { channel: "slack"; configured:boolean; connected:boolean; enabled:boolean; installationVerified:boolean;
-      paired?: {name:string;user:string;dm:string}; connection?: never }> }>("/v1/management/connections"),
+      paired?: {name:string;user:string;dm:string}; connection?: never }> }>("/v1/management/connections", {signal}),
   testChannelConnection: (channel: ManagedChannel["channel"], revision: string, body: unknown) => request<ChannelVerification>(`/v1/management/connections/${channel}/test`, { method: "POST", headers: { "If-Match": revision }, body: JSON.stringify(body) }),
   managementChats: () => request<{ chats: ManagedChat[] }>("/v1/management/feishu/chats"),
   managementAlertSources: (chat: string, pageToken?: string) => request<ManagedAlertSourcePage>(`/v1/management/feishu/sources/${encodeURIComponent(chat)}${pageToken ? "?" + new URLSearchParams({ pageToken }) : ""}`),
@@ -280,10 +280,10 @@ export const api = {
     request<SkillMutationResult>(`/v1/skills/${kind}-plans/${encodeURIComponent(planId)}/apply`, {
       method: "POST",
     }),
-  agents: () => request<AgentListResponse>("/v1/agents"),
+  agents: () => request<AgentListResponse>("/v1/agents", {signal:AbortSignal.timeout(12_000)}),
   detectAgent: (agentId: string) =>
     request<AgentProfile>(`/v1/agents/${encodeURIComponent(agentId)}/detect`, {
-      method: "POST",
+      method: "POST", signal:AbortSignal.timeout(30_000),
     }),
   detectAllAgents: () =>
     request<AgentListResponse>("/v1/agents/detect", { method: "POST" }),

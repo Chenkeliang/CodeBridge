@@ -12,7 +12,7 @@ export const attentionTypes = {
 };
 export const taskInputClass = "w-full min-w-0 rounded-md border border-line-strong bg-surface px-3 py-2 text-sm text-ink outline-none focus-visible:ring-2 focus-visible:ring-muted disabled:opacity-50";
 export const taskStatusLabels: Record<string, string> = { claimed: "准备执行", queued: "排队中", running: "运行中", waiting: "等待审批", succeeded: "已完成", failed: "执行失败", cancelled: "已取消", interrupted: "中断，结果待核对", skipped: "本次已跳过" };
-export const taskDeliveryLabels: Record<string, string> = { pending: "等待结果投递", sending: "正在发送", sent: "渠道已确认发送", failed: "尚未发出", unknown: "发送结果未确认", suppressed: "按通知设置不发送", local: "仅保存在本地", acknowledged: "已确认无需补发" };
+export const taskDeliveryLabels: Record<string, string> = { pending: "等待结果投递", sending: "正在发送", sent: "渠道已确认发送", failed: "未完整送达", unknown: "发送结果未确认", suppressed: "按通知设置不发送", local: "仅保存在本地", acknowledged: "已确认无需补发" };
 export function taskDate(value: string | null | undefined, timezone?: string, relativeTo?: number): string {
   if (!value) return "—";
   const at = new Date(value);

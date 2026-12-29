@@ -39,6 +39,7 @@ type Snapshot = {
   settings: Settings;
   restartRequired: string[];
   maintenance: {
+    bridgeVersion?: string; bridgeCommit?: string;
     bridgePort: number; webEnabled: boolean; webStaticDirectoryConfigured: boolean;
     runnerListen: string; runnerLocal: boolean; runnerTokenSource: string;
     acpPermissionPolicy: string; workspaceOptions: string[]; ownerConfigured: boolean;
@@ -287,7 +288,9 @@ function HostInfo({meta}:{meta:Snapshot["maintenance"]}) {
   const policy: Record<string,string> = {auto_allow:"自动允许", prompt_deny:"拒绝权限请求", prompt_feishu:"飞书确认"};
   const sources: Record<string,string> = {keychain:"钥匙串",env:"环境变量",plaintext:"配置文件",placeholder:"待设置",missing:"未设置"};
   const pairs = [
-    ["Web 工作台", meta.webEnabled ? "配置已启用" : "配置未启用"],
+    ["Bridge 版本", meta.bridgeVersion ?? "当前服务未提供"],
+    ["Bridge 发布提交", meta.bridgeCommit ?? "未提供"],
+    ["Web 启动设置", meta.webEnabled ? "随服务开启" : "按需开启"],
     ["本地接口端口",meta.bridgePort],["执行器连接",meta.runnerLocal?"本机":"远程"],
     ["Runner 监听",meta.runnerListen],["执行器凭据",sources[meta.runnerTokenSource]??"未知"],
     ["ACP 权限",policy[meta.acpPermissionPolicy]??meta.acpPermissionPolicy],

@@ -3,7 +3,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   BackendProfileSchema, ConfigSchema, FeishuPolicySchema, SessionAutoRotateConfigSchema, SessionRuntimeConfigSchema,
-  type AppConfig, type ConfigStore,
+  VERSION, type AppConfig, type ConfigStore,
 } from "@codebridge/core";
 import type { Context, Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -181,6 +181,7 @@ export function registerSystemSettings(
   const initial = editable(store.get());
   function snapshot(config: AppConfig) {
     const settings = editable(config);
+    const commit = process.env.CODEBRIDGE_RELEASE_COMMIT;
     const hostConfig = host.parse(config.runnerHost ?? {});
     const listen = config.runnerHost?.listen ?? process.env.RUNNER_LISTEN ?? hostConfig.listen;
     const environmentManaged = [
@@ -196,6 +197,8 @@ export function registerSystemSettings(
     return {
       revision: revision(), settings, restartRequired,
       maintenance: {
+        bridgeVersion: VERSION,
+        bridgeCommit: commit && /^[0-9a-f]{40}$/i.test(commit) ? commit.slice(0, 7) : undefined,
         bridgePort: config.bridge?.apiPort ?? 19790,
         webEnabled: config.web.enabled, webStaticDirectoryConfigured: !!config.web.staticDirectory,
         runnerListen: /^[a-zA-Z0-9.-]+:\d{1,5}$/.test(listen) ? listen : "由主机管理",

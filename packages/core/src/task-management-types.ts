@@ -116,6 +116,7 @@ export interface TaskFile {
   id: string; attemptId: string; name: string; path: string; size: number; sha256: string; createdAt: string; deliveryOwner: "task" | "agent";
 }
 export interface AgentTaskAttemptDetail {
+  noticeExpired?: boolean;
   attempt: AgentTaskAttempt; notices: TaskNotice[]; files: TaskFile[]; sessionAvailable: boolean;
   events: Array<{ sequence: number; type: string; at: string; summary: string }>;
   eventsTruncated: boolean;

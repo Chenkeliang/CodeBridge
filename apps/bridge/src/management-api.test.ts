@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { stringify, parse } from "yaml";
-import { ConfigStore, defaultConfig } from "@codebridge/core";
+import { ConfigStore, VERSION, defaultConfig } from "@codebridge/core";
 import { createManagementApp } from "./management-api.js";
 import { LocalTaskManager } from "./managed-local-tasks.js";
 import { ManagedRunbooks } from "./managed-runbooks.js";
@@ -48,6 +48,25 @@ function fixture(connectionFactory?: (store: ConfigStore) => ChannelConnections)
 }
 
 describe("system settings in the local management app", () => {
+  it("identifies the running Bridge without copying raw deployment variables into the response", async () => {
+    const f = fixture();
+    const commit = "abc1234" + "f".repeat(33);
+    vi.stubEnv("CODEBRIDGE_RELEASE_COMMIT", commit);
+    vi.stubEnv("CODEBRIDGE_RELEASE_ID", "fixture-private-release");
+    const text = await (await f.request("/system")).text();
+    const data = JSON.parse(text);
+    expect(data.maintenance).toMatchObject({ bridgeVersion: VERSION, bridgeCommit: "abc1234" });
+    expect(text).not.toContain(commit);
+    expect(text).not.toContain("fixture-private-release");
+    expect(data.settings).not.toHaveProperty("bridgeCommit");
+    for (const value of [undefined, "bootstrap", "abc1234", commit + "-private"]) {
+      vi.stubEnv("CODEBRIDGE_RELEASE_COMMIT", value);
+      const raw = await (await f.request("/system")).text();
+      expect(JSON.parse(raw).maintenance).not.toHaveProperty("bridgeCommit");
+      expect(raw).not.toContain(commit);
+    }
+  });
+
   const reactions = { investigating: "OnIt", waiting: "OneSecond", resolved: "DONE", no_action: "CrossMark", blocked: "Sigh" };
 
   it("projects only the allowed fields, never raw connection details or executable arguments", async () => {

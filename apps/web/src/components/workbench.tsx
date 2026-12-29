@@ -114,6 +114,7 @@ export function Workbench() {
   const [personalDue, updatePersonalDue] = usePersonalDue(area);
   const [taskLocation, setTaskLocation] = useState<TaskLocation | null>(null);
   const [agents, setAgents] = useState<AgentProfile[]>([]);
+  const [setupStalled, setSetupStalled] = useState(false);
   const [defaultAgentId, setDefaultAgentId] = useState<string | null>(null);
   const [effectiveDefaultAgentId, setEffectiveDefaultAgentId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
@@ -146,6 +147,7 @@ export function Workbench() {
   const creationKeys = useRef(new Map<string, string>());
   const workspaceRequests = useRef(0);
   const listRequests = useRef(0);
+  const agentRequests = useRef(0);
   const lastOpened = useRef(new Map<string, string>());
   const [nativeComposerEpoch, setNativeComposerEpoch] = useState(0);
   const [sending, setSending] = useState(false);
@@ -299,11 +301,12 @@ export function Workbench() {
   }, []);
 
   const reload = useCallback(async (importProvider = false, silent = false) => {
-    if (!silent) setLoading(true);
+    if (!silent) { setLoading(true); setSetupStalled(false); }
     if (!silent) setError(null);
     try {
       if (importProvider) await api.importSessions();
       const request = ++listRequests.current;
+      const registryRequest = ++agentRequests.current;
       let sidebar: WorkbenchSidebar | undefined;
       const [agentList, nextSessions] = await Promise.all([
         api.agents(),
@@ -313,11 +316,11 @@ export function Workbench() {
       receiveWorkspace(sidebar);
       const nextAgents = agentList.agents;
       const blockedDefault=agentList.default_agent_id?.startsWith("acp-") && !agentList.effective_default_agent_id;
-    if (agentList.effective_default_agent_id) setError(previous =>
-      previous==="默认 ACP 已停用或不可用，请重新选择 Agent。" ? null : previous);
-      setAgents(nextAgents);
-      setDefaultAgentId(agentList.default_agent_id);
-      setEffectiveDefaultAgentId(agentList.effective_default_agent_id);
+      if (registryRequest === agentRequests.current) {
+        setAgents(nextAgents);
+        setDefaultAgentId(agentList.default_agent_id);
+        setEffectiveDefaultAgentId(agentList.effective_default_agent_id);
+      }
       setSessions(nextSessions);
       const link = !deepLinkHandled.current && new URLSearchParams(window.location.search).get("session");
       if (link) {
@@ -373,6 +376,48 @@ export function Workbench() {
     });
     return () => { live = false; };
   }, [reload]);
+
+  // Boot-time detection finishes independently of the first session list.
+  // Refresh just the registry, bounded and without replacing the current draft.
+  const refreshAgentList = useCallback(async (signal?: AbortSignal) => {
+    const request = ++agentRequests.current;
+    const latest = await api.agents();
+    if (signal?.aborted || request !== agentRequests.current) return;
+    setAgents(latest.agents);
+    setDefaultAgentId(latest.default_agent_id);
+    setEffectiveDefaultAgentId(latest.effective_default_agent_id);
+    if (latest.effective_default_agent_id) setError(previous =>
+      previous==="默认 ACP 已停用或不可用，请重新选择 Agent。" ? null : previous);
+    if (!selectedAgentRef.current && !selectedSessionRef.current && !(latest.default_agent_id?.startsWith("acp-") && !latest.effective_default_agent_id)) {
+      const healthy=latest.agents.filter(a=>a.status==="healthy");
+      const agent=selectInitialAgent(healthy,latest.effective_default_agent_id) ?? healthy[0]?.agent_id;
+      if(agent){selectedAgentRef.current=agent;setSelectedAgentId(agent);}
+    }
+    return latest.agents;
+  }, []);
+  const detecting = !setupStalled && agents.some(a => a.setup?.installation === "unknown");
+  useEffect(() => {
+    if (!detecting) return;
+    const delays = [800, 1500, 3000, 6000, 12000];
+    const poll = new AbortController();
+    let timer: number;
+    async function syncSetup() {
+      try {
+        const latest=await refreshAgentList(poll.signal);
+        if (latest && !latest.some(a=>a.setup?.installation==="unknown")) return;
+      } catch {
+        if (poll.signal.aborted) return;
+      }
+      if (poll.signal.aborted) return;
+      if (delays.length) timer=window.setTimeout(syncSetup,delays.shift()!);
+      else {
+        setSetupStalled(true);
+        notify("部分 Agent 尚未完成检测，请在「Agent 与模型」重新检测。","error");
+      }
+    }
+    timer = window.setTimeout(syncSetup, delays.shift()!);
+    return () => { poll.abort(); clearTimeout(timer); };
+  }, [detecting, notify, refreshAgentList]);
 
   useEffect(() => { selectedAgentRef.current = selectedAgentId; }, [selectedAgentId]);
   useLayoutEffect(() => { workspaceRequests.current++; }, [draftKey]);
@@ -1253,7 +1298,7 @@ export function Workbench() {
     if (!selectedAgent) return;
     try {
       await api.detectAgent(selectedAgent.agent_id);
-      await reload(false, true);
+      await refreshAgentList();
       notify(`${selectedAgent.display_name} 已重新检测`);
     } catch (caught) {
       notify(messageOf(caught), "error");
@@ -1513,7 +1558,7 @@ export function Workbench() {
         {error && <div className={cn("cb-main-warning mx-8 mt-4 flex items-start gap-2 rounded-md border px-3 py-2.5 text-xs", "bg-danger-soft", "text-danger", "border-line-strong")} role="alert"><X className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 flex-1">{error}</span>{area==="agents"&&selectedSessionId&&<button onClick={()=>{setLoadingSession(!sessionView);setError(null);retrySession(x=>x+1);}}>重新加载会话</button>}<button aria-label="关闭错误" onClick={() => setError(null)} type="button"><X className="size-3.5" /></button></div>}
 
         {area === "overview" ? (
-          <Overview hasStats={!!workspace.sidebar} activeRun={observedRun} agents={agents} sessions={labeled} theme={theme} loading={loading} onReload={reload}
+          <Overview detecting={detecting} hasStats={!!workspace.sidebar} activeRun={observedRun} agents={agents} sessions={labeled} theme={theme} loading={loading} onReload={reload}
             onAgent={selectAgent} onSession={selectSession} onArea={enterArea} onPending={setInboxCount}
             onItem={item=>void enterArea("inbox",undefined,{item})}
             onNew={() => {
@@ -1544,19 +1589,19 @@ export function Workbench() {
           <SkillControlPlanePage onNotify={notify} />
         ) : area === "settings" ? (
           <section aria-label="设置" className="min-h-0 flex-1 overflow-y-auto">
-            <SettingsPage
+            <SettingsPage key={editorEpoch} initialSection={destination.settings}
               density={density}
               agents={agents}
               defaultAgentId={defaultAgentId}
               effectiveDefaultAgentId={effectiveDefaultAgentId}
-              onAgentsChanged={() => reload(false, true)}
+              onAgentsChanged={async () => { await refreshAgentList(); }}
               reading={reading}
               onDensity={setDensity}
               onNotify={notify}
               onProvidersChanged={() => {
                 if (selectedSession?.agent_id !== "pi") return;
                 void api.configOptions(selectedSession.session_id)
-                  .then(setConfigOptions)
+                  .then(options=>{ if(selectedSessionRef.current===selectedSession.session_id) setConfigOptions(options); })
                   .catch((caught) => setError(messageOf(caught)));
               }}
               onReading={setReading}
@@ -1570,7 +1615,7 @@ export function Workbench() {
                 <h1 className={cn("font-brand text-2xl font-normal leading-none tracking-normal", "text-ink")}>{selectedAgent ? selectedAgent.display_name : "CodeBridge"}</h1>
                 <p className={cn("mt-2 text-xs", "text-muted")}>
                   {selectedAgentNeedsSetup
-                    ? "先完成安装或配置后再创建 Session"
+                    ? "配置完成后就能开始会话"
                     : "Agent 当前运行不可用，先排查诊断"}
                 </p>
               </div>
@@ -1598,7 +1643,7 @@ export function Workbench() {
                   {selectedAgentManifest?.documentation_url && <a className="text-accent hover:underline" href={selectedAgentManifest.documentation_url} rel="noreferrer" target="_blank">打开文档</a>}
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <button className={cn("rounded-md border px-3 py-1.5 text-xs", "bg-surface", "text-ink", "border-line-strong")} onClick={() => enterArea("settings")} type="button">打开设置</button>
+                  <button className={cn("rounded-md border px-3 py-1.5 text-xs", "bg-surface", "text-ink", "border-line-strong")} onClick={() => enterArea("settings", selectedAgent?.agent_id === "pi" ? {settings:"providers"} : undefined)} type="button">{selectedAgent?.agent_id === "pi" ? "配置模型供应商" : "打开设置"}</button>
                   <button className={cn("rounded-md border px-3 py-1.5 text-xs", "bg-surface", "text-ink", "border-line-strong")} onClick={() => void detectSelectedAgent()} type="button">重新检测</button>
                   <button className={cn("rounded-md border px-3 py-1.5 text-xs", "bg-accent", "text-accent-ink", "border-line-strong", !selectedAgentSetup?.can_select_default && "opacity-50")} disabled={!selectedAgentSetup?.can_select_default} onClick={() => void setSelectedAgentDefault()} type="button">设为默认</button>
                 </div>

@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f7f7f3">
+<title>CodeBridge 码桥 · 电脑留在桌上，Agent 随你走</title>
+<meta name="description" content="CodeBridge 是开源的自托管 Agent 网关。用飞书、Telegram 和本地工作台，接着处理 Mac 上的代码、项目与协作任务。">
+<meta property="og:title" content="CodeBridge · 电脑留在桌上，Agent 随你走">
+<meta property="og:description" content="从手机上的一句话，接着做 Mac 上的工作。">
+<meta property="og:type" content="website">
+<meta property="og:image" content="assets/cover.jpg">
+<link rel="icon" href="assets/qiao.svg" type="image/svg+xml">
+<link rel="preload" href="assets/manrope.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/qiao.webp" as="image">
+<link rel="stylesheet" href="site.css">
+<script defer src="site.js"></script>
+</head>
+<body>
+<a class="skip" href="#main" data-en="Skip to content">跳到正文</a>
+<svg xmlns="http://www.w3.org/2000/svg" class="defs" aria-hidden="true"><defs>
+<symbol id="logo-codex" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/></symbol>
+<symbol id="logo-pi" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M0 0v24h6v-6h6v-6H6V6h6v6h6V0Zm18 12v12h6V12Z"/></symbol>
+<symbol id="logo-cursor" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M11.503.131 1.891 5.678a.84.84 0 0 0-.42.726v11.188c0 .3.162.575.42.724l9.609 5.55a1 1 0 0 0 .998 0l9.61-5.55a.84.84 0 0 0 .42-.724V6.404a.84.84 0 0 0-.42-.726L12.497.131a1.01 1.01 0 0 0-.996 0M2.657 6.338h18.55c.263 0 .43.287.297.515L12.23 22.918c-.062.107-.229.064-.229-.06V12.335a.59.59 0 0 0-.295-.51l-9.11-5.257c-.109-.063-.064-.23.061-.23"/></symbol>
+<symbol id="logo-claude" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/></symbol>
+<symbol id="logo-opencode" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M22 24H2V0h20zM17 4.8H7v14.4h10z"/></symbol>
+<symbol id="arr" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
+<symbol id="ext" viewBox="0 0 24 24"><path d="M5.5 18.5 18 6M6 6h12v12"/></symbol>
+<symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6.4 5.23c0-1.11 1.2-1.78 2.17-1.18l11 6.76a1.39 1.39 0 0 1 0 2.38l-11 6.76c-.97.6-2.17-.07-2.17-1.18z"/></symbol>
+<symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .9a11.3 11.3 0 0 0-3.57 22.02c.566.101.772-.246.772-.548 0-.27-.01-1.16-.015-2.102-3.15.685-3.814-1.33-3.814-1.33-.514-1.307-1.256-1.653-1.256-1.653-1.025-.7.079-.688.079-.688 1.135.08 1.734 1.17 1.734 1.17 1.009 1.73 2.65 1.23 3.295.94.103-.73.397-1.23.72-1.514-2.514-.288-5.16-1.255-5.16-5.59 0-1.235.442-2.243 1.17-3.035-.118-.284-.508-1.435.11-2.995 0 0 .951-.305 3.11 1.159a10.8 10.8 0 0 1 5.663 0c2.16-1.464 3.105-1.16 3.105-1.16.62 1.56.23 2.712.113 2.996.728.792 1.167 1.8 1.167 3.035 0 4.346-2.65 5.3-5.173 5.58.406.35.77 1.038.77 2.096 0 1.515-.014 2.74-.014 3.11 0 .304.204.655.778.544A11.3 11.3 0 0 0 12 .9Z"/></symbol>
+<symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M4 16a2 2 0 0 1-1-1.8V6a3 3 0 0 1 3-3h8a2 2 0 0 1 2 1"/></symbol>
+<symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+<symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+<symbol id="refresh" viewBox="0 0 24 24"><path d="M5 7a9 9 0 1 1-1 9M5 2v6h6"/></symbol>
+<symbol id="close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+<symbol id="expand" viewBox="0 0 24 24"><path d="M3 9V4h6m6 0h6v5m0 6v5h-6m-6 0H3v-5"/></symbol>
+<symbol id="menu" viewBox="0 0 24 24"><path d="M3 8h18M3 16h18"/></symbol>
+<symbol id="chat" viewBox="0 0 24 24"><path d="M17.5 4H7a5 5 0 0 0-5 5v4a5 5 0 0 0 4 5l-1 3 6-3h6.5a4.5 4.5 0 0 0 4.5-4.5v-5A4.5 4.5 0 0 0 17.5 4Z"/><path d="M7 11h.2m4.8 0h.2m4.8 0h.2" stroke-width="3"/></symbol>
+<symbol id="terminal" viewBox="0 0 24 24"><path d="m4.5 6 6 6-6 6M13 18h7"/></symbol>
+<symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.3"/><path d="M2.7 12h18.6M12 2.7c-5.3 4.8-5.3 13.8 0 18.6 5.3-4.8 5.3-13.8 0-18.6Z"/></symbol>
+<symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></symbol>
+<symbol id="lock" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></symbol>
+<symbol id="pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14M16 5v14"/></symbol>
+</defs></svg>
+<header class="mast" id="top">
+ <div class="wrap navline">
+  <a class="brand" href="#top" aria-label="CodeBridge"><img alt="" src="assets/qiao.svg" width="46" height="37">CodeBridge</a>
+  <nav id="primary" aria-label="主导航" data-aria="Main menu">
+   <a href="#workflow" data-en="Interactive demo">场景演示</a>
+   <a href="#workbench" data-en="Workbench">工作台</a>
+   <a href="#install" data-en="Get started">快速开始</a>
+   <a href="#answers" data-en="FAQ">常见问题</a>
+  </nav>
+  <div class="nav-actions">
+    <button class="language" id="language" title="English" aria-label="Switch to English"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#globe"/></svg><span>EN</span></button>
+    <a class="repo" aria-label="GitHub" href="https://github.com/Chenkeliang/CodeBridge" target="_blank" rel="noopener noreferrer"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#github"/></svg><span>GitHub</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#ext"/></svg></a>
+    <button id="nav-toggle" aria-label="导航菜单" data-aria="Navigation menu" aria-controls="primary" aria-expanded="false"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#menu"/></svg><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#close"/></svg></button>
+  </div>
+ </div>
+</header>
+<main id="main">
+ <section class="wrap hero" aria-labelledby="hero-title">
+   <div class="hero-text">
+    <div class="tag rise"><i class="bars" aria-hidden="true"><i></i><i></i><i></i></i><span data-en="Open-source, self-hosted Agent gateway">开源自托管 Agent 网关</span></div>
+    <h1 id="hero-title" class="rise"><span data-en="Leave your desk.">电脑留在桌上</span><br><span data-en="Keep building">Agent 随你走</span><b class="stop" aria-hidden="true"></b></h1>
+    <p class="lead rise" data-en="Pick up your Mac’s coding sessions from Feishu or Telegram. Check progress, review a change and bring the answer back to your team.">用飞书或 Telegram，接着做 Mac 上的工作。<br>查代码、看进度，把结果带回原来的对话。</p>
+    <div class="actions rise">
+      <a class="cta" href="#install"><span data-en="Get started">开始使用</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#arr"/></svg></a>
+      <button class="watch" data-movie><i><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#play"/></svg></i><span data-en="Watch film">观看影片</span><time>00:56</time></button>
+    </div>
+   </div>
+   <div class="hero-art">
+    <a href="#workflow" class="qiao" aria-label="按下回车，体验一轮协作" data-aria="Press return to try the demo">
+     <video id="buddy" width="1320" height="1056" poster="assets/qiao.webp" muted playsinline loop preload="none" aria-hidden="true" data-src="assets/qiao.mp4"></video>
+     <span class="touch-hint"><span data-en="Try the demo">试一次</span> ↵</span>
+    </a>
+    <button id="motion" aria-label="暂停动画" data-aria="Pause motion" class="motion" aria-pressed="false"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#pause"/></svg><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#play"/></svg></button>
+   </div>
+ </section>
+ <section aria-label="支持的 Agent" data-aria="Supported agents" class="wrap integrations">
+   <span class="compat" data-en="Works with">连接你熟悉的 Agent</span>
+   <div class="logos">
+    <span class="codex"><svg class="logo-ic" width="24" height="24" aria-hidden="true"><use href="#logo-codex"/></svg>Codex</span>
+    <span class="claude"><svg class="logo-ic" width="24" height="24" aria-hidden="true"><use href="#logo-claude"/></svg>Claude Code</span>
+    <span class="cursor"><svg class="logo-ic" width="24" height="24" aria-hidden="true"><use href="#logo-cursor"/></svg>Cursor</span>
+    <span class="oc"><svg class="logo-ic" width="24" height="24" aria-hidden="true"><use href="#logo-opencode"/></svg>OpenCode</span>
+    <span class="pi"><svg class="logo-ic" width="24" height="24" aria-hidden="true"><use href="#logo-pi"/></svg>Pi</span>
+   </div>
+ </section>
+ <section id="workflow" class="wrap stage-section reveal">
+  <div class="sectionlabel"><b class="number">01</b><span data-en="Interactive demo">场景演示</span></div>
+  <div class="rowtitle">
+   <h2 data-en="From question to answer.">从一条消息开始。</h2>
+   <button class="reset" id="reset"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#refresh"/></svg><span data-en="Start over">重新体验</span></button>
+  </div>
+  <div class="stage" data-step="0">
+   <div class="stage-copy">
+     <div class="stage-switch" role="group" aria-label="演示进度" data-aria="Demo chapters">
+      <button data-step="0" aria-pressed="true"><i></i><span data-en="Group">群里求助</span></button>
+      <button data-step="1" aria-pressed="false"><i></i><span data-en="Mac">本机核查</span></button>
+      <button data-step="2" aria-pressed="false"><i></i><span data-en="Review">私聊确认</span></button>
+      <button data-step="3" aria-pressed="false"><i></i><span data-en="Reply">原群反馈</span></button>
+     </div>
+     <div id="chapter" aria-live="polite" aria-atomic="true">
+       <h3>同事来问，<br>你正好在路上。</h3>
+       <p>群里把问题转给技术。你用本人的飞书账号回复「我来处理」，桥仔就把这件事带到你的私聊。</p>
+     </div>
+     <div class="stage-commands">
+      <button id="advance" class="cta light"><span>我来处理</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#arr"/></svg></button>
+      <button id="alternate" hidden></button>
+     </div>
+     <div class="privacy"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#lock"/></svg><span data-en="Local simulation. No messages are sent.">仅在此页模拟，不会发送真实消息</span></div>
+   </div>
+   <div class="stage-visual" role="group" aria-label="模拟对话" data-aria="Example conversation"><div id="scene"></div></div>
+  </div>
+ </section>
+ <section id="workbench" class="wrap work reveal">
+   <div class="sectionlabel"><b class="number">02</b><span data-en="Workbench">工作台</span></div>
+   <div class="rowtitle"><h2 data-en="Pick up where you left off.">回到桌前，接着做。</h2></div>
+   <div class="screen-shell">
+    <div class="screen-nav" role="group" aria-label="工作台预览" data-aria="Workbench previews">
+     <button data-page="home" aria-pressed="true" data-en="Overview">运行总览</button>
+     <button data-page="session" aria-pressed="false" data-en="Sessions">项目会话</button>
+     <button data-page="tasks" aria-pressed="false" data-en="Tasks">自动化任务</button>
+     <button data-page="assistant" aria-pressed="false" data-en="Assistant">个人助手</button>
+     <button class="expand" id="zoom" aria-label="放大实测截图" data-aria="Enlarge capture"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#expand"/></svg></button>
+    </div>
+    <button class="frame" id="screen-button" aria-label="查看工作台原图" data-aria="View full Workbench capture">
+      <img src="assets/home.webp" width="2640" height="1650" alt="CodeBridge 工作台实测画面" id="screen" loading="lazy">
+    </button>
+    <div class="caption"><span id="caption" data-en="See connected agents, open items and recent work in one view.">查看在线的 Agent、待处理事项和最近会话。</span><button id="day" aria-pressed="false"></button><small data-en="Actual UI · Sample data">实机界面 · 示例数据</small></div>
+   </div>
+ </section>
+ <section class="wrap tools reveal" aria-label="更多工作方式" data-aria="More ways to work">
+  <div class="grid-features">
+    <article class="feature paper" id="schedule">
+      <div class="mini-art clock-art" aria-hidden="true"><img loading="lazy" alt="" width="1148" height="728" src="assets/clock.webp"></div>
+      <div class="f-heading"><h3 data-en="Schedule a follow-up.">约好下次检查。</h3><a href="https://github.com/Chenkeliang/CodeBridge/blob/main/docs/zh-CN/agent-tasks.md" aria-label="阅读自动化任务文档" data-aria="Read the automation guide" target="_blank" rel="noopener"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#ext"/></svg></a></div>
+      <p data-en="Schedule a check, or watch a Git branch or Feishu thread. Review missed or uncertain runs before retrying.">定时巡检，或关注 Git 提交和飞书话题变化。上次执行结果不明，先核对再重试。</p>
+    </article>
+    <article class="feature dark">
+      <div class="mini-art" aria-hidden="true"><img loading="lazy" alt="" width="1148" height="728" src="assets/gate.webp"></div>
+      <div class="f-heading"><h3 data-en="Set team permissions.">按人分配权限。</h3><a href="https://github.com/Chenkeliang/CodeBridge/blob/main/docs/zh-CN/feishu-collaboration.md" aria-label="阅读飞书协作说明" data-aria="Read about group access" target="_blank" rel="noopener"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#ext"/></svg></a></div>
+      <p data-en="Share reviewed capabilities per Feishu group or member. Controlled writes are off by default and require confirmation.">按飞书群、按成员开放已审核的能力。受控写入默认关闭，开启后按策略确认。</p>
+    </article>
+    <article class="feature orange">
+      <div class="mini-art" aria-hidden="true"><img loading="lazy" alt="" width="1148" height="728" src="assets/connector.webp"></div>
+      <div class="f-heading"><h3 data-en="Use your own tools.">用熟悉的工具。</h3><a href="https://github.com/Chenkeliang/CodeBridge/blob/main/docs/zh-CN/system-settings.md" aria-label="阅读工具和配置说明" data-aria="Read the settings guide" target="_blank" rel="noopener"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#ext"/></svg></a></div>
+      <p data-en="Work with local projects, Skills, command-line tools and MCP servers through the agent you’ve configured.">项目目录、Skills、CLI 和 MCP 留在自己的环境里，沿用所选 Agent 支持的工具与权限。</p>
+    </article>
+  </div>
+ </section> <section id="install" class="installation reveal">
+   <div class="wrap install-grid">
+    <div>
+     <div class="sectionlabel"><b class="number">03</b><span data-en="Get started">快速开始</span></div>
+     <h2 data-en="Start on your Mac.">从你的 Mac 开始。</h2>
+     <p data-en="Install from source to get the Workbench, Feishu collaboration and personal assistant shown here.">本页演示的工作台、飞书群协作和个人助手，请使用 GitHub 源码版。</p>
+     <ul class="prereq" aria-label="环境要求" data-aria="Requirements"><li>macOS</li><li>Node.js ≥ 22.19</li><li>pnpm 10.34.1</li><li>Git</li><li>curl</li></ul>
+     <a class="sub-link" href="https://github.com/Chenkeliang/CodeBridge/blob/main/docs/zh-CN/quickstart.md" target="_blank" rel="noopener"><span data-en="Read the setup guide">查看完整安装指南</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#ext"/></svg></a>
+    </div>
+    <div class="install-box">
+     <div class="install-tabs" role="group" aria-label="安装步骤" data-aria="Setup steps">
+      <button data-install="0" aria-pressed="true"><b>01</b><span data-en="Set up">初始化</span></button>
+      <button data-install="1" aria-pressed="false"><b>02</b><span data-en="Run">启动</span></button>
+      <button data-install="2" aria-pressed="false"><b>03</b><span data-en="Try">试用</span></button>
+     </div>
+     <div id="instructions">
+      <p data-en="In a new folder, run the following and follow the prompts. Agent tools and accounts are set up separately.">在新目录里执行这些命令，按向导配置。Agent 工具与账号需另行安装和登录。</p>
+      <div class="cmd"><div><b>TERMINAL</b><button class="copy"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#copy"/></svg><span data-en="Copy">复制</span></button></div><pre><code>git clone https://github.com/Chenkeliang/CodeBridge.git
+cd CodeBridge
+pnpm install --frozen-lockfile
+pnpm build
+node apps/bridge/dist/cli.js init</code></pre></div>
+     </div>
+     <div class="steps-foot">
+      <a href="https://github.com/Chenkeliang/CodeBridge/blob/main/docs/release-status.md" target="_blank" rel="noopener"><span data-en="Source and npm versions">源码与 npm 版本区别</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#ext"/></svg></a>
+      <button class="next" id="next-setup"><span data-en="Next">下一步</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#arr"/></svg></button>
+     </div>
+    </div>
+   </div>
+ </section>
+ <section class="wrap qa reveal" id="answers">
+  <div class="qa-title">
+   <div class="sectionlabel"><b class="number">04</b><span data-en="FAQ">常见问题</span></div>
+   <h2 data-en="Before you start.">你可能想问。</h2>
+   <a class="sub-link" href="https://github.com/Chenkeliang/CodeBridge/issues" target="_blank" rel="noopener"><span data-en="Ask on GitHub">在 GitHub 提问</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#ext"/></svg></a>
+  </div>
+  <div class="questions">
+   <details open><summary><span data-en="Does my computer need to stay on?">出门后，电脑要一直开着吗？</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#plus"/></svg></summary><p data-en="Yes. Keep your Mac awake and online, with Bridge, Runner and the chosen channel connected. You can close the Workbench tab. A sleeping or offline host cannot respond in real time.">需要。Mac 要保持唤醒和联网，Bridge、Runner 和对应的消息渠道也要在线。浏览器里的工作台可以关掉。主机休眠或断网时无法实时响应。</p></details>
+   <details><summary><span data-en="Does self-hosted mean offline?">自托管意味着数据都不出本机吗？</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#plus"/></svg></summary><p data-en="Your gateway and Runner are on your Mac. Your chat service, model provider and configured tools may still receive messages or context. Keep the Workbench on a trusted local network. It has no separate user login.">网关和执行服务运行在你的 Mac 上。飞书、Telegram、模型服务商和已配置的工具仍可能收到消息或上下文。工作台没有独立的用户登录，请勿直接暴露到公网。</p></details>
+   <details><summary><span data-en="Can someone in a group use my entire Mac?">群成员能直接使用我的电脑吗？</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#plus"/></svg></summary><p data-en="Ordinary Feishu group access only includes the capabilities you grant. You can separately grant a trusted member temporary use of your personal agent in that group. It uses your host session, so limit it to people you trust.">常规飞书群协作只开放你授权的能力。另有给可信成员限时使用个人 Agent 的入口，需要本人私聊确认。它会用到你的本机登录态，请谨慎授权。</p></details>
+   <details><summary><span data-en="Will the personal assistant send messages as me?">个人助手会自动用我的身份回复吗？</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#plus"/></svg></summary><p data-en="The personal assistant starts off. Turn it on and authorize your selected sources to prepare drafts. You review the exact message and destination before each personal reply. Separately authorized group answers use the bot’s identity.">个人助手默认关闭。启用并授权后，可整理消息、文档评论和任务，准备回复草稿。用你的身份发送前，需要你逐条确认内容和对象。另行授权的群内自动答复使用机器人身份。</p></details>
+   <details><summary><span data-en="What’s different across channels and releases?">飞书、Telegram 和 npm 版有什么区别？</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#plus"/></svg></summary><p data-en="Feishu and Telegram can both reach your configured agents. Group capabilities, private escalation and the personal assistant shown here are Feishu features in the source version. The npm 0.1.0 package lacks those newer workflows.">飞书和 Telegram 都能连接已配置的 Agent。这里展示的群能力授权、私聊接管和个人助手属于源码版的飞书功能。npm 0.1.0 暂不包含这些新流程。</p></details>
+   <details><summary><span data-en="Do I need to pay for a new subscription?">需要额外订阅吗？</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#plus"/></svg></summary><p data-en="CodeBridge is open source under MIT. Your existing model, agent and infrastructure providers may charge their own fees.">CodeBridge 按 MIT 许可开源。你使用的模型、Agent 服务和运行环境可能另行收费。</p></details>
+  </div>
+ </section>
+</main>
+<footer>
+ <div class="wrap footer-inner">
+  <a href="#top" class="brand"><img alt="" src="assets/qiao.svg" width="48" height="40">CodeBridge</a>
+  <span class="footnote">© 2026 CodeBridge · MIT</span>
+  <nav><a href="https://github.com/Chenkeliang/CodeBridge" target="_blank" rel="noopener">GitHub <svg class="ic" width="24" height="24" aria-hidden="true"><use href="#ext"/></svg></a><a href="https://github.com/Chenkeliang/CodeBridge/blob/main/README.zh-CN.md" data-url-en="https://github.com/Chenkeliang/CodeBridge/blob/main/README.md" target="_blank" rel="noopener"><span data-en="Docs">文档</span> <svg class="ic" width="24" height="24" aria-hidden="true"><use href="#ext"/></svg></a><a href="https://github.com/Chenkeliang/CodeBridge/blob/main/SECURITY.md" target="_blank" rel="noopener"><span data-en="Security">安全</span> <svg class="ic" width="24" height="24" aria-hidden="true"><use href="#ext"/></svg></a></nav>
+  <a href="#top" class="backtop" aria-label="回到顶部" data-aria="Back to top"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#arr"/></svg></a>
+ </div>
+</footer>
+<dialog class="modal" id="cinema" aria-label="产品影片" data-aria="Product film">
+ <div class="theatre">
+  <div class="player-head"><span><img alt="" src="assets/qiao.svg" width="32" height="26">CodeBridge<span data-en="Product film">产品影片</span></span><button data-close aria-label="关闭影片" data-aria="Close film"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#close"/></svg></button></div>
+  <video id="movie" playsinline controls preload="none" poster="assets/cover.jpg" data-src="assets/codebridge.mp4"></video>
+  <div class="movie-caption">
+   <span id="playback" role="status"></span>
+   <span data-en="Music · English titles · Demo data">普通话配音 · 中文字幕 · 示例数据</span>
+   <div class="chapters" role="group" aria-label="跳到影片章节" data-aria="Jump to chapter">
+    <button data-seek="7.75"><time>00:08</time> <span data-en="Chat">群消息</span></button>
+    <button data-seek="22"><time>00:22</time> <span data-en="Investigation">查证</span></button>
+    <button data-seek="29.5"><time>00:30</time> <span data-en="Review">确认</span></button>
+    <button data-seek="40.2"><time>00:40</time> <span data-en="Tools">工具</span></button>
+   </div>
+   <a id="download" href="assets/codebridge.mp4" data-url-en="assets/codebridge-en.mp4" download="CodeBridge.mp4"><span data-en="Download film">下载影片</span><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#ext"/></svg></a></div>
+ </div>
+</dialog>
+<dialog id="gallery" class="modal" aria-label="放大查看工作台" data-aria="Enlarged Workbench view">
+ <div class="gallery-body"><div class="player-head"><span>CodeBridge · <span data-en="Workbench">工作台</span></span><button data-close aria-label="关闭预览" data-aria="Close preview"><svg class="ic" width="24" height="24" aria-hidden="true"><use href="#close"/></svg></button></div><div class="pan"><img alt="CodeBridge 工作台实测画面" id="zoomed"></div></div>
+</dialog>
+<div id="notice" role="status" aria-live="polite"></div>
+<noscript><p class="wrap"><a href="assets/codebridge.mp4">CodeBridge · 观看宣传片</a> · <a href="https://github.com/Chenkeliang/CodeBridge/blob/main/docs/zh-CN/quickstart.md">查看安装说明</a></p></noscript>
+</body></html>

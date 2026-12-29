@@ -1,6 +1,6 @@
 # npm 安装与发布
 
-截至2026-10-15，npm 最新发行版本为 `@graychennpm/codebridge@0.1.0`（2026-10-10发布）。当前源码已有后续改动，版本号仍为0.1.0；本地 tarball 与同名 npm 包不应视为相同产物。逐项区别见[交付状态](../release-status.md)。macOS 是本阶段支持的宿主机；不新增 Linux 服务管理。
+2026-12-28 核对的 npm `latest` 为 `@graychennpm/codebridge@0.1.0`，发布于 2026-10-10。后续源码构建也可能显示 `0.1.0`。想使用新版工作台、飞书群能力或个人助手，请按[源码启动说明](https://github.com/Chenkeliang/CodeBridge/blob/main/docs/zh-CN/quickstart.md)安装。各版范围见[交付状态](https://github.com/Chenkeliang/CodeBridge/blob/main/docs/release-status.md)。
 
 ## 安装
 
@@ -27,7 +27,14 @@ codebridge start
 
 检查连接：`codebridge doctor`。需要 Web 工作台时，设置配置中的 `web.enabled: true`，然后访问启动日志中的 `/workbench/` 地址。Agent CLI 的安装、登录和模型提供方认证仍需按各工具要求完成；安装此 npm 包不会替你创建外部账号或发送消息。
 
-`codebridge init --defaults` 只创建缺失配置，不校验通道。建议事先设置长随机 `RUNNER_TOKEN`，此时保存 `env:RUNNER_TOKEN`；未设置时当前版本生成并明文保存随机 token（文件权限600）。交互向导优先使用钥匙串，失败时询问是否明文保存，可拒绝取消。本地功能分支已包含禁止新明文写入及控制器/发布者迁移补丁（c830331），但未合入公开主分支，也未发布到 npm；不要将两者混用。npm 安装不包含源码仓库的 `scripts/start.sh` 或宿主机部署器，因此源码安装的后台管理和受控部署流程保持独立；此安装方式提供前台 CLI 运行方式。
+`codebridge init --defaults` 只创建缺失的配置文件，不校验渠道。使用前请为 `RUNNER_TOKEN` 设置长随机值，确保 Bridge 与 Runner 都能读取它。
+
+| 初始化方式 | npm 0.1.0 | 当前源码 |
+| --- | --- | --- |
+| 交互向导 | 优先用钥匙串。不可用时会询问是否允许明文保存，可取消。 | 无法安全保存时中止。 |
+| 无终端或 `--defaults` | 未设置 `RUNNER_TOKEN` 时会在权限为 0600 的配置文件中写入随机明文令牌。 | 缺少 `RUNNER_TOKEN` 时中止，有值时保存环境变量引用。 |
+
+npm 包提供前台 CLI。后台运行脚本和独立发布器由源码仓库提供。
 
 ## 构建与安装验收
 
@@ -42,7 +49,9 @@ pnpm test:package
 
 输出位于 `dist/graychennpm-codebridge-0.1.0.tgz`。`package:release` 先完整构建，再调用 npm 原生 `pack`。脚本仅暂存内部包的编译输出和 Web 静态资源，去掉测试、源码映射、开发脚本及开发依赖；不复制用户配置、凭据、源代码或工具目录。
 
-内部包通过 `bundleDependencies` 随 tarball 分发，不需要单独发布 `@codebridge/*`。第三方依赖同时声明在发行包顶层，并固定为源码工作区本次安装实际解析到的版本；发现同一依赖在工作区有不同解析版本时拒绝打包，要求先核对 lockfile。第三方依赖的安装仍需要 npm 网络访问，tarball 并非完整离线安装包。完整文档树不随 npm 包分发，README 的公共文档链接指向仓库网页；阅读时须核对其版本状态。
+内部包通过 `bundleDependencies` 随 tarball 分发，不需要单独发布 `@codebridge/*`。第三方依赖同时声明在发行包顶层，并固定为源码工作区本次安装实际解析到的版本；发现同一依赖在工作区有不同解析版本时拒绝打包，要求先核对 lockfile。第三方依赖的安装仍需要 npm 网络访问，tarball 并非完整离线安装包。
+
+官网、影片和完整文档树不随 npm 包分发。生成归档时，两份 README 和更新记录保留随包文件的相对链接，其他指南和官网素材指向公开仓库。图片需要联网查看。发布前检查主分支已包含对应素材。
 
 `test:package` 在临时目录安装 tarball，使用临时 HOME / DATA_DIR 和本地空闲端口：检查两个 bin 的版本和帮助、初始化权限与幂等、内部模块导入、Runner 鉴权与健康版本、Workbench 页面和 JavaScript 静态资源。测试不连接真实机器人，不提交 Agent 任务，最后只关闭自己创建的进程并删除临时目录。
 
@@ -72,6 +81,6 @@ Git tag、GitHub Release、推送和本机线上部署是独立动作，不能�
 
 ## 验收状态
 
-首次交付的历史验证记录见 [npm delivery](../plans/2026-10-10-npm-delivery.md)；当前功能可用范围以[交付状态](../release-status.md)为准。安装包验收覆盖本地安装与隔离启动；真实通道、真实 Agent 任务、全局安装及后台常驻部署均未在本次测试中操作。
+首次交付的历史验证记录见 [npm delivery](https://github.com/Chenkeliang/CodeBridge/blob/main/docs/plans/2026-10-10-npm-delivery.md)；当前功能可用范围以[交付状态](https://github.com/Chenkeliang/CodeBridge/blob/main/docs/release-status.md)为准。安装包验收覆盖本地安装与隔离启动；真实通道、真实 Agent 任务、全局安装及后台常驻部署均未在本次测试中操作。
 
 依据：[npm bundleDependencies](https://docs.npmjs.com/cli/v11/configuring-npm/package-json/#bundledependencies)。

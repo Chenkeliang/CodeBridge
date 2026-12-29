@@ -1,4 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 266 58" role="img" aria-label="CodeBridge">
-  <svg x="4" y="4" width="50" height="50" xmlns="http://www.w3.org/2000/svg" class="buddy" viewBox="5 0 86 86" fill="none" role="img" aria-label="CodeBridge 桥仔"><path fill="#fafaf8" d="M44 16 36 9Q31 3 37 1Q41-.6 47 9L52 3Q58-2 61 3Q63 6 54 15Z"/><path fill="#fafaf8" d="M8 41C10 22 26 11 48 11S86 22 88 41L90.8 61C92 73 85 83 77 83H56Q52 83 51 81Q48 76 45 81Q44 83 40 83H19C11 83 4 73 5.2 61Z"/><g class="eyes"><rect x="31" y="32" width="11" height="15.5" rx="4.5" fill="#0f1013"/><rect x="54" y="32" width="11" height="15.5" rx="4.5" fill="#0f1013"/></g></svg>
-  <text x="61" y="41" font-size="35" font-family="Arial, Helvetica, sans-serif" font-weight="700" letter-spacing="-1.45" fill="#EEF3F5">CodeBridge</text>
-</svg>

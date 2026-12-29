@@ -1,6 +1,6 @@
 # Security Policy
 
-Availability is tracked in [release status](docs/release-status.md). The npm 0.1.0 release predates the security and management changes in this local candidate. The following reference-storage rules describe this candidate's source; upgrade the Bridge and host controller together before migrating live configuration.
+Availability is tracked in [release status](docs/release-status.md). The npm 0.1.0 release predates the security and management changes in the current source. The following storage rules describe source builds. Upgrade both Bridge and the host controller before migrating live configuration.
 
 ## Runner token
 

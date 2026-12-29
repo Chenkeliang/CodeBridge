@@ -336,8 +336,10 @@ export class AgentTaskStore {
       if (!attempt) throw new Error("运行记录不存在");
       const id = `${attemptId}:acknowledgement:${key}`;
       if (this.notices(attemptId).some((notice) => notice.id === id)) return attempt;
-      if (!terminal.has(attempt.status) || attempt.deliveryState !== "unknown") throw new TaskConflictError("只有已结束且发送结果未确认的运行，才需要确认无需补发");
-      this.claimNotice({ id, attemptId, kind: "acknowledgement", state: "acknowledged", text: "用户已核对并确认本次结果无需补发；原发送回执状态保留", error: null, messageId: null,
+      if (!terminal.has(attempt.status) || !["unknown","failed"].includes(attempt.deliveryState)) {
+        throw new TaskConflictError("只能核对已结束且通知失败或结果未确认的运行");
+      }
+      this.claimNotice({ id, attemptId, kind: "acknowledgement", state: "acknowledged", text: "用户已核对并确认本次结果无需补发。已保留原发送记录。", error: null, messageId: null,
         createdAt: now.toISOString(), finishedAt: now.toISOString() });
       const next: AgentTaskAttempt = { ...attempt, deliveryState: "acknowledged" };
       this.db.prepare("UPDATE agent_task_attempts SET data=? WHERE id=?").run(JSON.stringify(next), attemptId);

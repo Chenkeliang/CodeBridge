@@ -1,5 +1,7 @@
 # 飞书引用上下文修复验收
 
+这是 2026 年 9 月的验收记录。当前使用方法见[飞书应用配置](../zh-CN/feishu-app-setup.md)。
+
 2026-09-10，分支 `feat_feishu_quote_context`，基于 `origin/main` 5273552。
 
 ## 修复与范围

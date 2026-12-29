@@ -88,6 +88,11 @@ function matches(item: TaskAttentionItem, original: TaskAttentionItem) {
     && (item.kind !== "agent_permission" || (item.summary === original.summary && item.expiresAt === original.expiresAt));
 }
 
+// Older Bridges cannot identify the source of a warning. Keep their checks conservative.
+function permissionBlocked(page: Awaited<ReturnType<typeof api.pendingTasks>>) {
+  return page.permissionsAvailable === false || (page.permissionsAvailable !== true && page.issues.length > 0);
+}
+
 export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpenSession, onOpenTask, onPending, onPersonal, personalDue }: AttentionProps) {
   const [tracking, showTracking] = useState(false);
   const [kind, setKind] = useState<AttentionListPosition["kind"]>(initialPosition?.kind ?? "");
@@ -120,7 +125,9 @@ export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpe
   let problem = result && "error" in result ? result.error : resource.error;
   if (page && selected && !problem) {
     if (expired) problem = "请求已过期，请返回列表查看最新状态。";
-    else if ((!current || permission) && page.issues.length) problem = page.issues[0]!;
+    else if ((!current && page.issues.length) || (permission && permissionBlocked(page))) {
+      problem = page.issues[0] || "暂时无法核对这条权限请求，请刷新。";
+    }
     else if (!current) problem = "当前页已找不到这条待办。它可能已处理、已变更或移至其他页。";
     else if (permission && (!current.runId || !current.approvalId)) problem = "权限请求信息不完整，请重新核对。";
   }
@@ -168,7 +175,7 @@ export function TaskAttentionPage({ initialItem, initialPosition, onLeave, onOpe
       const latest = await loader();
       if (!modal.current?.open) return;
       const pending = latest.items.find(candidate => matches(candidate, request));
-      if (!pending || latest.issues.length || (pending.expiresAt && !(Date.parse(pending.expiresAt) > Date.now()))) {
+      if (!pending || permissionBlocked(latest) || (pending.expiresAt && !(Date.parse(pending.expiresAt) > Date.now()))) {
         throw new Error("未能核实原权限请求。本次未提交，请查看最新待办。");
       }
       const response = await api.resolveAgentPermission(request.runId, request.approvalId, approve);

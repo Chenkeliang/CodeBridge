@@ -825,7 +825,7 @@ export class AgentTaskService {
     }
   }
   private resultInFlight(attemptId: string): boolean {
-    return this.store.notices(attemptId).some((notice) => ["result", "resend"].includes(notice.kind) && this.sending.has(notice.id));
+    return this.store.notices(attemptId).some((notice) => ["result", "resend", "progress"].includes(notice.kind) && this.sending.has(notice.id));
   }
   acknowledgeDelivery(attemptId: string, key: string): AgentTaskAttemptDetail {
     if (this.resultInFlight(attemptId)) throw new TaskConflictError("结果仍在发送，请等待本次发送结束再核对");
@@ -850,7 +850,10 @@ export class AgentTaskService {
     const attempt = this.store.getAttempt(attemptId);
     if (!attempt) throw new Error("运行记录不存在");
     const events = this.events(attempt);
-    return { attempt, sessionAvailable: Boolean(this.options.catalog.getSession(attempt.sessionId)), files: this.store.files(attemptId), notices: this.store.notices(attemptId).map((notice) => ({ ...notice, state: notice.state === "sending" && !this.sending.has(notice.id) ? "unknown" : notice.state })),
+    const notices = this.store.notices(attemptId);
+    const source = attempt.definition.followup ? notices.filter(n => n.kind === "result" || n.kind === "progress").at(-1) : undefined;
+    return { attempt, ...(source && !this.currentFollowupNotice(attempt, source) ? { noticeExpired: true } : {}),
+      sessionAvailable: Boolean(this.options.catalog.getSession(attempt.sessionId)), files: this.store.files(attemptId), notices: notices.map((notice) => ({ ...notice, state: notice.state === "sending" && !this.sending.has(notice.id) ? "unknown" : notice.state })),
       events: events.slice(-100).map((event) => {
         const agent = event.type === "AGENT_EVENT" && isObject(event.payload.event) ? event.payload.event : undefined;
         const tool = agent?.type === "tool_start" || agent?.type === "tool_end";

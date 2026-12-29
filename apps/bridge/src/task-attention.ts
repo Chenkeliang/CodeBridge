@@ -25,10 +25,14 @@ export class TaskAttentionService {
     const sessions = new Map(this.options.catalog.listSessions().filter((session) => session.status !== "closed").map((session) => [session.id, session]));
     const runs = this.options.workItems.listRunsByStatus(["queued", "running", "waiting", "failed", "interrupted", "succeeded", "cancelled"])
       .filter((run) => run.sessionId && sessions.has(run.sessionId));
-    const items: TaskAttentionItem[] = [], issues = this.options.missedMentionIssues?.() ?? [];
+    const items: TaskAttentionItem[] = [], issues = [...(this.options.missedMentionIssues?.() ?? [])];
+    let permissionsAvailable = true;
     let permissions: PendingAgentPermission[] = [];
     try { permissions = await this.options.pendingPermissions(); }
-    catch { issues.push("暂时无法读取Agent权限请求；其他待处理项仍可查看，请检查Runner后刷新"); }
+    catch {
+      permissionsAvailable = false;
+      issues.unshift("暂时无法读取 Agent 权限请求。请检查 Runner 后刷新，其他待处理项仍可查看。");
+    }
     const permissionRuns = new Set<string>();
     for (const permission of permissions) {
       if (permissionRuns.has(permission.runId)) continue;
@@ -89,10 +93,10 @@ export class TaskAttentionService {
         updatedAt: attempt?.finishedAt ?? task.updatedAt });
     }
     for (const attempt of this.options.tasks.deliveryIssues()) items.push({ id: `delivery:${attempt.id}`, kind: "task_delivery", title: attempt.definition.name,
-      summary: attempt.deliveryState === "unknown" ? "结果发送未确认；请核对是否已收到，再决定是否补发" : "结果未发出，可查看原结果并仅补发", sessionId: attempt.sessionId,
+      summary: attempt.deliveryState === "unknown" ? "结果发送未确认；请核对是否已收到，再决定是否补发" : "通知未完整送达，请先核对原话题和通知记录再决定是否补发", sessionId: attempt.sessionId,
       agentId: attempt.definition.agentId, runId: attempt.runId, taskId: attempt.taskId, attemptId: attempt.id, updatedAt: attempt.finishedAt ?? attempt.startedAt });
     const selected = items.filter((item) => !input.kind || item.kind === input.kind).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
     const page = selected.slice(input.offset, input.offset + input.limit);
-    return { items: page, total: selected.length, nextOffset: input.offset + page.length < selected.length ? input.offset + page.length : null, issues, checkedAt: now.toISOString() };
+    return { items: page, total: selected.length, nextOffset: input.offset + page.length < selected.length ? input.offset + page.length : null, issues, permissionsAvailable, checkedAt: now.toISOString() };
   }
 }

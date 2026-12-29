@@ -1,4 +1,4 @@
-> 历史记录/草稿，不作为当前安装或功能承诺；当前能力与发行范围见[交付状态](../release-status.md)，使用步骤见[快速开始](quickstart.md)。
+> 历史记录/草稿，不作为当前安装或功能承诺；当前能力与发行范围见[交付状态](../release-status.md)，使用步骤见[快速开始](../zh-CN/quickstart.md)。
 
 我日常写代码基本离不开 Cursor、Claude Code、Codex，但人总不能一直坐在电脑前。
 

@@ -65,6 +65,16 @@ it("distinguishes readiness from default eligibility and refreshes only after an
   expect(api.installAgent).not.toHaveBeenCalled();
 });
 
+it("refreshes Pi readiness after removing a provider without running a model probe", async () => {
+  await click(host.querySelectorAll<HTMLButtonElement>("nav button")[1]);
+  await click(button("删除 example"));
+  await click([...host.querySelectorAll<HTMLButtonElement>("button")].find(btn=>btn.textContent==="删除")!);
+  expect(api.saveProviders).toHaveBeenCalledWith({providers:{}});
+  expect(api.detectAgent).toHaveBeenCalledWith("pi");
+  expect(api.testProvider).not.toHaveBeenCalled();
+  expect(changed).toHaveBeenCalledTimes(1);
+});
+
 it("checks selected dependencies on demand and distinguishes verified, failed and unknown results", async () => {
   api.skills.mockResolvedValueOnce({
     skills:[{id:"fixture", name:"Fixture", targets:[{ agent_id:"primary", state:"linked" }]}],

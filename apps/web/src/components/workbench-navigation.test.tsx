@@ -3,9 +3,12 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { Workbench } from "./workbench";
+import { api } from "@/lib/api";
+import type { AgentProfile } from "@/lib/types";
 
 vi.mock("@/lib/api", () => ({ api: {
   channelConnections: vi.fn().mockResolvedValue({channels: []}),
+  agentTasks: vi.fn().mockResolvedValue({tasks:[],scheduler:{running:true}}),
   pendingTasks: vi.fn().mockResolvedValue({items: [], total: 0, issues: []}),
   agents: vi.fn().mockResolvedValue({ agents: [], default_agent_id: null, effective_default_agent_id: null }),
   sessions: vi.fn().mockResolvedValue([]), importSessions: vi.fn().mockResolvedValue({ sessions: [], provider_errors: [] }),
@@ -20,6 +23,54 @@ afterEach(() => {
   localStorage.clear();
   window.history.replaceState(null,"",window.location.pathname);
 });
+const readyPi: AgentProfile = {
+  agent_id: "pi", display_name: "Pi", adapter: "sdk", status: "healthy",
+  models: [], capabilities: [], session_features: [],
+};
+it("does not hide a usable agent behind a slow channel or report unused agents as broken", async () => {
+  const host=document.body.appendChild(document.createElement("div")),root=createRoot(host);
+  let release!: () => void;
+  const list={agents:[readyPi,{...readyPi,agent_id:"codex",display_name:"Codex",status:"needs_setup" as const}],
+    default_agent_id:"pi",effective_default_agent_id:"pi"};
+  vi.mocked(api.agents).mockResolvedValue(list);
+  vi.mocked(api.channelConnections).mockImplementationOnce(()=>new Promise(resolve=>{release=()=>resolve({channels:[]});}));
+  try{
+    await act(async()=>root.render(<Workbench/>));
+    const button=host.querySelector<HTMLButtonElement>(".cb-hero-action")!;
+    expect(button.disabled).toBe(false);
+    expect(button.textContent).toBe("新建会话");
+    expect(host.querySelector(".cb-hero-facts")?.textContent).toContain("0 项待处理");
+    await act(async()=>release());
+    expect(host.querySelector(".cb-hero-title")?.textContent).toContain("一切就绪");
+  }finally{
+    vi.mocked(api.agents).mockResolvedValue({agents:[],default_agent_id:null,effective_default_agent_id:null});
+    await act(async()=>root.unmount());host.remove();
+  }
+});
+
+it("recognizes an agent that becomes ready after the initial health error without a session refresh",async()=>{
+  vi.useFakeTimers();
+  const host=document.body.appendChild(document.createElement("div")),root=createRoot(host);
+  const during:AgentProfile={...readyPi,status:"needs_setup",setup:{installation:"unknown",configuration:"unknown",runtime:"unavailable",
+    diagnostic:{stage:"health",code:"health_check_failed",message:"not yet"},can_create_session:false,can_select_default:false}};
+  const ready:AgentProfile={...readyPi,setup:{installation:"installed",configuration:"configured",runtime:"healthy",can_create_session:true,can_select_default:true}};
+  const response=(agent:AgentProfile)=>({agents:[agent],default_agent_id:"pi",effective_default_agent_id:"pi"});
+  vi.mocked(api.agents).mockResolvedValueOnce(response(during)).mockResolvedValueOnce(response(during)).mockResolvedValue(response(ready));
+  try{
+    await act(async()=>root.render(<Workbench/>));
+    const calls=vi.mocked(api.sessions).mock.calls.length;
+    expect(host.querySelector(".cb-hero-title")?.textContent).toContain("检测");
+    await act(async()=>vi.advanceTimersByTimeAsync(1100));
+    expect(host.querySelector(".cb-hero-action")?.textContent).toBe("新建会话");
+    expect(vi.mocked(api.sessions)).toHaveBeenCalledTimes(calls);
+    await act(async()=>host.querySelector<HTMLButtonElement>('button[aria-label="会话"]')!.click());
+    expect(host.querySelector(".cb-welcome")?.textContent).toContain("Pi");
+  }finally{
+    vi.mocked(api.agents).mockReset().mockResolvedValue({agents:[],default_agent_id:null,effective_default_agent_id:null});
+    await act(async()=>root.unmount());host.remove();vi.useRealTimers();
+  }
+});
+
 it("opens the real workbench's mobile session picker and returns to the workspace on cancel", async () => {
   Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
   Object.defineProperty(HTMLDialogElement.prototype, "showModal", { configurable: true, value() { this.setAttribute("open", ""); } });

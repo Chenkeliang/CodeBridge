@@ -224,6 +224,19 @@ describe("system configuration",()=>{
     expect((send.mock.calls[3][1]?.headers as Headers).get("If-Match")).toBe("example-2");
   });
 
+  it("shows the Bridge release separately from the saved Web startup preference", async () => {
+    const data = snapshot();
+    respond({ ...data, maintenance: { ...data.maintenance, bridgeVersion: "1.2.3", bridgeCommit: "abc1234", webEnabled: false } });
+    await mount();
+    await click("主机与安全");
+    const host = container.querySelector(".sys-host")!;
+    expect(host.textContent).toContain("1.2.3");
+    expect(host.textContent).toContain("abc1234");
+    expect(host.textContent).toContain("按需开启");
+    expect(host.querySelector("input,button")).toBeNull();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps host configuration read-only, and validates advanced settings across sections",async()=>{
     respond(snapshot());
     await mount();

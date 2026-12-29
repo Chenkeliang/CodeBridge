@@ -2,10 +2,24 @@
 
 ## Unreleased — source after npm 0.1.0
 
+- Keep managed Web updates online, verify old and new assets, and reuse eligible test results from the previously published Web version. Recheck all backend tests for shared or security-sensitive changes and verify scoped results for eligible read-only Bridge updates.
+- Retain a verified Runner for compatible Bridge updates, wait for in-flight messages and tasks, and report service availability separately from final release verification. Preserve rollback timing and recovery checks.
+- Reduce repeated session migration work. Existing installations require independent controller installation and a reviewed session database upgrade. See the [deployment guide](docs/zh-CN/safe-deployment.md).
+
 - Preserve administrator-only Codex CLI upgrades on configured hosts and verify historical database approvals before switching or rolling back. Review new private journals as a separate scope. Keep completed runs that require a result check paused without labelling them interrupted.
 - Add 14 local ACP launch presets including Google Antigravity (AGY) and an opt-in private bot manager for Feishu, Telegram, Slack, Weixin, WeCom, DingTalk and Discord. Use separate account bindings, queues and delivery receipts. Show named sessions on the dashboard and require compatible readers before switching releases. Platform delivery still needs live verification.
 - Add locally approved ACP instances, optional Slack Socket Mode for a single paired user, and per-instance scheduling checks. Keep credential and permission decisions local.
 - Show related follow-ups and reviewed operations. Require native channel provenance for delivery and support explicit processing requests before private approval.
+
+- Reorganize the English and Chinese READMEs around a first session, with screenshots and separate command references. Keep the website and films outside the npm archive.
+
+- Show the running Bridge version, its short release commit when available, and the saved Web startup preference in the read-only host panel.
+
+- Surface a reassigned Feishu task again after it automatically left the open list. Preserve explicit decisions and clear obsolete reminders.
+- Keep the Workbench usable while independent status checks load, distinguish optional agents from failures, and refresh Pi availability after provider changes.
+- Separate partial delivery from an unknown receipt. An operator can acknowledge either after checking the destination. Block expired follow-up notifications and recheck permission availability separately.
+- Avoid rewriting unchanged session history on startup. Verify reciprocal turn bindings before skipping recovery. Index runs by session and creation time.
+- Add a standalone [bilingual product tour](site/README.md) with original films, an interactive sample case and source setup instructions. No Workbench connection is required.
 
 - Link the Workbench mascot to editing, attachments, progress, approval and recovery. Restore the status indicator and honor reduced motion.
 - Keep project paths, user-edited titles, task links and pending counts across navigation. Reuse the same session on overlapping project creation retries. Show host-pinned Pi models and skip a Pi history turn only when its saved output matches. Update the Pi SDK to 1.12.0.

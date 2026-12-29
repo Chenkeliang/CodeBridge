@@ -38,6 +38,7 @@ type RecordState = {
   remindAt?: number;
   replyCheck?: string;
   possibleReply?: boolean;
+  taskLeftList?: true;
   ownerResponse?: string;
   ownerMessage?:string;
   linkedItem?:string;
@@ -223,7 +224,7 @@ export class PersonalAssistant {
     try {
       return db.prepare("SELECT body FROM items WHERE scope=? ORDER BY updated DESC").all(scope).map(item=>{
         const row=decodeRow(String(item.body),revision), target=row.source.target;
-        const manualClosure = !!row.manual && (row.status==="dismissed" || row.status==="handled" &&
+        const manualClosure = !!row.manual && (row.status==="dismissed" || row.status==="handled" && !row.taskLeftList &&
           row.reason!=="已不在飞书分配给我的未完成列表" && !row.linkedItem);
         const waiting = row.status==="waiting" || row.status==="following";
         const operation = row.operation;
@@ -447,20 +448,24 @@ export class PersonalAssistant {
         const answered=latest && !prior?.history?.some(d=>d.receipt===latest.id && d.text===latest.text)?latest:undefined;
         const check=checked.get(source.id);
         if (check && check.revision!==(prior?.revision??0)) continue;
-        if (prior?.manual && prior.reason!=="已不在飞书分配给我的未完成列表" && (prior.status==="handled" || prior.status==="dismissed")) {
+        const returnedTask=source.target.kind==="task" && prior?.status==="handled" &&
+          // Older rows only recorded this automatic transition in their reason.
+          (prior.taskLeftList ?? (prior.reason==="已不在飞书分配给我的未完成列表"));
+        if (prior?.manual && !returnedTask && (prior.status==="handled" || prior.status==="dismissed")) {
           // Preserve the later human decision even if the scan started with an older revision.
           if (prior.source.version!==source.version && prior.lateObservation?.versionHash!==hash(source.version))
             rows.set(source.id,this.put(scope,{...prior,lateObservation:{versionHash:hash(source.version),at:Date.now()},
               reason:(prior.status==="dismissed"?"已忽略":"已处理")+"。原文有更新，保留原决定。"}));
           continue;
         }
-        if (prior && source.version===prior.source.version && !check &&
+        if (prior && !returnedTask && source.version===prior.source.version && !check &&
             (!answered || prior.manual && !pending(prior) && !isTracked(prior) || prior.ownerResponse===answered.version)) continue;
         const next=fresh(source);
         next.revision=prior?.revision ?? 0;
         next.history=prior?.history;
         if(prior?.operation?.state==="verified" && source.version===prior.source.version)next.operation=prior.operation;
         next.replyCheck=check?.key;
+        if(returnedTask)next.reason="这项任务又回到了你的飞书待办，请重新核对。";
         if (answered) {
           Object.assign(next,withReply(next,answered,settings.work?.followMinutes??120,assessed.get(source.id)));
         } else if (check?.matched) {
@@ -490,7 +495,8 @@ export class PersonalAssistant {
       }
       if (taskIds) for (const row of rows.values()) {
         if (row.source.target.kind==="task" && (pending(row)||isTracked(row)) && !taskIds.has(row.source.target.guid)) {
-          this.put(scope,{...row,status:"handled",reason:"已不在飞书分配给我的未完成列表"});
+          this.put(scope,{...row,status:"handled",taskLeftList:true,nextCheck:undefined,remindAt:undefined,
+            reason:"已不在飞书分配给我的未完成列表"});
         }
       }
       db.prepare("INSERT OR REPLACE INTO scans VALUES(?,?,?)").run(scope,account,JSON.stringify(summary));
@@ -515,7 +521,7 @@ export class PersonalAssistant {
     if (action==="remind" && ![30,120,1440].includes(minutes ?? 0)) throw new PersonalProblem("请选择提醒时间",400);
     const remindAt=action==="remind"?Date.now()+minutes!*60000:undefined;
     const nextCheck=action==="following"||action==="waiting" ? Date.now()+(this.current().settings.work?.followMinutes??120)*60000:undefined;
-    this.put(scope,{ ...row, status:action==="remind"||action==="reopen"?"open":action, nextCheck, manual:true,
+    this.put(scope,{ ...row, status:action==="remind"||action==="reopen"?"open":action, nextCheck, manual:true, taskLeftList:undefined,
       lateObservation:undefined,
       tracking:undefined,operation:row.operation?.state==="pending"?{...row.operation,state:"cancelled"}:row.operation,
       findings:action==="reopen"?undefined:row.findings,botCandidate:false,

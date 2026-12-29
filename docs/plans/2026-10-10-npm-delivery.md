@@ -36,7 +36,7 @@
 - `pnpm test:package`：真实 npm 安装 tgz 后通过两个 bin、元数据版本变更、无配置 help/version、init 权限及幂等、内部包导入、Runner 401/健康版本、Workbench HTML/JS 静态资源测试；正常清理临时进程及目录。PATH 不包含本机 Agent CLI，测试环境不继承提供方密钥。
 - 包内文件检查：429 项，未包含 src、测试、源映射、config.yaml、.env 或 Git 目录；内部 manifest 无 workspace: 引用。
 - CI 已加入版本检查、打包、安装验收；仅本地执行过这些命令，尚未推送触发 GitHub CI。
-- 产物：`dist/codebridge-0.1.0.tgz`；本文上面的数字记录本轮初始验收，合并前最终重建及复核见 `docs/zh-CN/release-review-2026-10-10.md`。
+- 产物：`dist/codebridge-0.1.0.tgz`；本文上面的数字记录本轮初始验收，合并前最终重建及复核见 [打包与安装复核](../archive/release-review-2026-10-10.md)。
 
 ### Surface Matrix（验收后）
 

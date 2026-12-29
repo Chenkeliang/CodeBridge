@@ -37,6 +37,7 @@ export interface AgentRegistryOptions {
 
 export class AgentRegistry {
   private readonly profiles = new Map<string, AgentProfile>();
+  private readonly probes = new Map<string, symbol>();
   private readonly database: DatabaseSyncType;
 
   constructor(options: AgentRegistryOptions = {}) {
@@ -73,8 +74,10 @@ export class AgentRegistry {
   }
 
   async refresh(adapter: AgentAdapter): Promise<AgentProfile | undefined> {
-    const profile = this.get(adapter.agentId);
-    if (!profile) return undefined;
+    const start = this.profiles.get(adapter.agentId);
+    if (!start) return undefined;
+    const probe = Symbol();
+    this.probes.set(adapter.agentId, probe);
     let runtime: AgentSetupState["runtime"];
     let error: string | null = null;
     try {
@@ -83,10 +86,16 @@ export class AgentRegistry {
       runtime = "unavailable";
       error = cause instanceof Error ? cause.message : String(cause);
     }
+    // Only the latest probe may update the same setup snapshot.
+    if (this.probes.get(adapter.agentId) !== probe) return this.get(adapter.agentId);
+    this.probes.delete(adapter.agentId);
+    if (this.profiles.get(adapter.agentId) !== start) return this.get(adapter.agentId);
+    const profile = this.get(adapter.agentId);
+    if (!profile) return undefined;
     if (profile.setup) {
-      const diagnostic = runtime === "healthy"
-        ? undefined
-        : {
+      const current = profile.setup.diagnostic;
+      const diagnostic = current && current.stage !== "health" ? current
+        : runtime === "healthy" ? undefined : {
             stage: "health" as const,
             code: error ? "health_check_failed" : "runtime_unavailable",
             message: error ?? "Agent runtime unavailable",
