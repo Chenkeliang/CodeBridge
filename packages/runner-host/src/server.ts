@@ -1448,6 +1448,10 @@ export class RunnerHost {
 
 export function createRunnerApp(host: RunnerHost, token: string) {
   const app = new Hono();
+  const evidence = process.env.CODEBRIDGE_COMMAND_EVIDENCE;
+  const verified = readCommandEvidence(evidence);
+  // Includes direct assistant and collaboration requests without a durable Run.
+  let activeRunRequests = 0;
 
   app.use("*", async (c, next) => {
     const auth = c.req.header("authorization");
@@ -1458,9 +1462,10 @@ export function createRunnerApp(host: RunnerHost, token: string) {
   });
 
   app.get("/health", (c) => c.json({
-    ok: true, version: VERSION, backends: host.registryIds, activeCompactions: host.activeCompactions,
+    ok: true, version: VERSION, backends: host.registryIds, activeCompactions: host.activeCompactions, activeRunRequests,
     releaseId: process.env.CODEBRIDGE_RELEASE_ID, commit: process.env.CODEBRIDGE_RELEASE_COMMIT,
-    commandProtocol: readCommandEvidence(process.env.CODEBRIDGE_COMMAND_EVIDENCE) ? COMMAND_PROTOCOL : null,
+    commandProtocol: verified ? COMMAND_PROTOCOL : null,
+    commandEvidenceDigest: verified && evidence ? crypto.createHash("sha256").update(evidence).digest("hex") : null,
   }));
 
   app.get("/doctor", async (c) => c.json(await host.doctor()));
@@ -1742,6 +1747,7 @@ export function createRunnerApp(host: RunnerHost, token: string) {
             encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
           );
         };
+        activeRunRequests++;
         try {
           for await (const event of host.executeRun(body)) {
             send(event);
@@ -1754,6 +1760,7 @@ export function createRunnerApp(host: RunnerHost, token: string) {
           });
           send({ type: "done", exitCode: 1 });
         } finally {
+          activeRunRequests--;
           clearInterval(timer);
           controller.close();
         }

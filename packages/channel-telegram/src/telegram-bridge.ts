@@ -78,6 +78,7 @@ export interface TelegramBridgeOptions {
   dataDir: string;
   onLog?: (message: string) => void;
   isMaintenance?: () => boolean;
+  pausePolling?: () => boolean;
   api?: TelegramTransport;
   sessionIngress?: ChannelSessionIngress;
 }
@@ -114,6 +115,7 @@ export class TelegramBridge {
 
   get isConnected(): boolean { return this.connectionHealthy && Boolean(this.pollAbort && !this.pollAbort.signal.aborted); }
   get displayName(): string | undefined { return this.botName; }
+  get hasPendingWork(): boolean { return this.activeReplies.size > 0; }
 
   updateConfig(config: AppConfig): void {
     this.config = config;
@@ -460,14 +462,22 @@ export class TelegramBridge {
   private async poll(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       try {
+        if (this.options.pausePolling?.()) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          continue;
+        }
         const timeout = this.config.telegram?.pollingTimeoutSec ?? 25;
         const updates = await this.api.getUpdates(this.offset, timeout, signal);
         if (signal.aborted) return;
         this.connectionHealthy = true;
         for (const update of updates) {
+          // Never advance an unread update past the deployment barrier.
+          if (this.options.pausePolling?.()) break;
           this.offset = Math.max(this.offset, update.update_id + 1);
           this.writeOffset();
-          void this.handleUpdate(update).catch((err) => {
+          const handling = this.handleUpdate(update);
+          this.activeReplies.add(handling);
+          void handling.finally(() => this.activeReplies.delete(handling)).catch((err) => {
             this.options.onLog?.(
               `Telegram 消息处理失败：${err instanceof Error ? err.message : String(err)}`,
             );

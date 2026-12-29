@@ -156,6 +156,7 @@ describe("Agent scheduled task runtime", () => {
     try {
       await f.service.tick();
       await vi.waitFor(() => expect(f.requests).toHaveLength(1));
+      expect(f.executor.hasActiveExecutions).toBe(true);
       expect(f.service.schedulerStatus()).toMatchObject({ active: 1, maxConcurrent: 1 });
       expect(f.tasks.get(first.id)?.nextRunAt).toBe(first.nextRunAt);
       await expect(f.service.runNow(first.id, first.version, "at_capacity")).rejects.toThrow("并发上限");
@@ -181,12 +182,15 @@ describe("Agent scheduled task runtime", () => {
     const first = f.service.tick();
     try {
       await vi.waitFor(() => expect(f.send).toHaveBeenCalledTimes(1));
+      expect(f.service.hasPendingWork).toBe(true);
       f.setNow("2026-10-15T00:10:00Z");
       await f.service.tick();
       await f.finish(f.tasks.latestAttempt(fast.id)!.id);
       expect(f.tasks.attempts(slow.id).total).toBe(1);
     } finally { release(); await first; }
     await f.finish(f.tasks.latestAttempt(slow.id)!.id);
+    expect(f.service.hasPendingWork).toBe(false);
+    expect(f.executor.hasActiveExecutions).toBe(false);
     expect(f.requests).toHaveLength(2);
   });
   it("preflights and saves a paused task without invoking an Agent, sending a message or copying Skill data", async () => {

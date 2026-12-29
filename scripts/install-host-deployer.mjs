@@ -84,11 +84,14 @@ const settings = {
   apiPort: config.bridge?.apiPort ?? 19790,
   runnerToken: deployerSecret("runner.token", config.runner.token), runnerUrl: config.runner.url,
   feishu: ownerOpenId ? {appId: config.feishu.appId, appSecret: deployerSecret("feishu.appSecret", config.feishu.appSecret), domain: config.feishu.domain} : undefined,
-  readinessTimeoutSec: 90, drainTimeoutSec: 300, stabilitySec: 10, ackGraceSec: 3,
+  // Keep the reviewed host startup budget when upgrading the independent controller.
+  readinessTimeoutSec: Number.isSafeInteger(previous.readinessTimeoutSec) && previous.readinessTimeoutSec >= 90
+    ? previous.readinessTimeoutSec : 90,
+  drainTimeoutSec: 300, stabilitySec: 10, ackGraceSec: 3,
 };
 if (!args.includes("--install")) {
   console.log(JSON.stringify({mode: "preview", port, sourceRepo, dataDir, rootDir, ownerOpenId, localSocket, nodePath, pythonPath, pnpmPath, gitPath,
-    preservesCodexUpgrade: hasCodexUpgrade,
+    preservesCodexUpgrade: hasCodexUpgrade, readinessTimeoutSec: settings.readinessTimeoutSec,
     message: "Use --install to install the independent host service; no files changed."}, null, 2));
   process.exit(0);
 }

@@ -66,3 +66,45 @@ it("does not expose the local bootstrap token to an untrusted Host or cross-site
   }
   expect((await app.request("http://127.0.0.1:19790/config.json", { headers: { origin: "http://127.0.0.1:19790" } })).status).toBe(200);
 });
+
+it("switches one managed entry without restarting and keeps both generations of lazy chunks", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "web-switch-")));
+  directories.push(root);
+  const version = (id: string) => path.join(root, "releases", id, "app/apps/web/dist");
+  const web = path.join(root, "web");
+  const marker = path.join(web, "runtime.json");
+  fs.mkdirSync(path.join(web, "assets"), { recursive: true });
+  for (const id of ["runtime", "candidate"]) {
+    fs.mkdirSync(version(id), { recursive: true });
+    fs.writeFileSync(path.join(version(id), "index.html"), id);
+    fs.writeFileSync(path.join(web, "assets", id + "-abcd1234.js"), id);
+  }
+  const app = createWebFrontendApp({ staticDirectory: version("runtime"), managed: { root, runtimeId: "runtime" } });
+  const select = (id: string) => {
+    fs.writeFileSync(marker + ".next", JSON.stringify({ id, runtimeId: "runtime" }));
+    fs.renameSync(marker + ".next", marker);
+  };
+  const before = await app.request("/");
+  expect(before.headers.get("x-codebridge-web")).toBe("runtime");
+  for (const id of ["candidate", "runtime"]) {
+    select(id);
+    const next = await app.request("/agents");
+    expect(await next.text()).toBe(id);
+    expect(next.headers.get("x-codebridge-web")).toBe(id);
+    expect(next.headers.get("x-codebridge-runtime")).toBe("runtime");
+    expect(next.headers.get("cache-control")).toBe("no-cache");
+    for (const rev of ["candidate", "runtime"]) {
+      const res = await app.request("/assets/" + rev + "-abcd1234.js");
+      expect(await res.text()).toBe(rev);
+      expect(res.headers.get("cache-control")).toContain("immutable");
+    }
+  }
+  fs.symlinkSync(marker, path.join(version("runtime"), "hidden.js"));
+  expect((await app.request("/hidden.js")).status).toBe(404);
+  fs.writeFileSync(path.join(web, "assets", "unversioned.js"), "old");
+  expect((await app.request("/assets/unversioned.js")).status).toBe(404);
+  select("../../other");
+  expect((await app.request("/")).status).toBe(503);
+  const configured = createWebFrontendApp({ staticDirectory: version("runtime") });
+  expect(await (await configured.request("/")).text()).toBe("runtime");
+});

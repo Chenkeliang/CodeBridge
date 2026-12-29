@@ -134,6 +134,52 @@ describe("deployment ingress", () => {
     expect(hasPublishIntent("不要上线，改提示词为测好后上线")).toBe(false);
     expect(hasPublishIntent('把提示词改成“测好后上线”')).toBe(false);
   });
+  it("waits for admitted Web writes, refuses later writes, and resumes after the marker clears", async () => {
+    const { service,dir } = setup();
+    const marker = path.join(dir, "maintenance.json");
+    const app = createOutboundApp({} as never,"runner-secret",{guardRequest:service.guardRequest});
+    let resolve!: () => void;
+    const wait = new Promise<void>(r=>{ resolve = r; });
+    const entered = vi.fn();
+    app.post("/mutate",async c=>{entered(); await wait; return c.json({ok:true});});
+    const submit = () => app.request("/mutate",{method:"POST",headers:{authorization:"Bearer runner-secret"}});
+    const active = submit();
+    await vi.waitFor(()=>expect(entered).toHaveBeenCalledOnce());
+    fs.writeFileSync(marker,JSON.stringify({nonce:"e".repeat(32),releaseId:"test"}));
+    expect(service.readiness().maintenanceAck?.ready).toBe(false);
+    resolve();
+    expect((await active).status).toBe(200);
+    expect(service.readiness().maintenanceAck?.ready).toBe(true);
+    expect((await submit()).status).toBe(503);
+    expect((await app.request("/mutate",{method:"POST"})).status).toBe(401);
+    expect(entered).toHaveBeenCalledOnce();
+    fs.unlinkSync(marker);
+    expect((await submit()).status).toBe(200);
+    await expect(service.track(async()=>{throw new Error("failed");})).rejects.toThrow("failed");
+    fs.writeFileSync(marker,JSON.stringify({nonce:"f".repeat(32),releaseId:"retry"}));
+    expect(service.readiness().maintenanceAck?.ready).toBe(true);
+  });
+  it("acknowledges only a valid marker after the deployment reply has settled", async () => {
+    const { configPath, dir } = setup();
+    let pending = true;
+    const service = new DeploymentService({ configPath, pendingAcknowledgement: () => pending });
+    const app = createOutboundApp({} as never, "runner-secret");
+    mountDeploymentRoutes(app, service, {} as SqliteEventStore);
+    const read = async () => (await app.request("/deploy/readiness", {
+      headers: { authorization: "Bearer runner-secret" },
+    })).json();
+    const file = path.join(dir, "maintenance.json");
+    expect(await read()).toMatchObject({ maintenance: false });
+    fs.writeFileSync(file, "{invalid");
+    expect(await read()).not.toHaveProperty("maintenanceAck");
+    const marker = { releaseId: "example", nonce: "e".repeat(32) };
+    fs.writeFileSync(file, JSON.stringify(marker));
+    expect(await read()).toMatchObject({ maintenance: true, maintenanceAck: { ...marker, ready: false } });
+    pending = false;
+    expect(await read()).toMatchObject({ maintenanceAck: { ...marker, ready: true } });
+    fs.writeFileSync(file, JSON.stringify({ ...marker, nonce: "invalid" }));
+    expect(await read()).not.toHaveProperty("maintenanceAck");
+  });
   it("inherits readiness authentication and rejects forged run context", async () => {
     const { service } = setup();
     const app = createOutboundApp({} as never, "runner-secret");

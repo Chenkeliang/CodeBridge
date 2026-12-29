@@ -365,6 +365,12 @@ const STATUS_BY_EVENT: Partial<Record<DomainEventType, WorkItemStatus>> = {
   WORK_ITEM_COMPLETED: "completed",
 };
 
+const turnBindingMismatch = `t.dispatched_run_id IS NOT r.id OR EXISTS (
+  SELECT 1 FROM domain_events e
+  WHERE e.run_id = r.id AND e.type = 'TURN_DISPATCHED'
+    AND e.work_item_id = r.work_item_id AND e.target IS NOT r.turn_id
+)`;
+
 export class SqliteEventStore {
   private readonly database: DatabaseSyncType;
   private transactionDepth = 0;
@@ -375,6 +381,11 @@ export class SqliteEventStore {
     }
     this.database = new DatabaseSync(databasePath);
     this.database.exec("PRAGMA busy_timeout = 5000;");
+    const version = this.database.prepare("PRAGMA user_version").get()?.user_version;
+    if (version !== 0 && version !== 1) {
+      this.database.close();
+      throw new Error("Unsupported session data version " + version);
+    }
     if (databasePath !== ":memory:") {
       this.database.exec("PRAGMA journal_mode = WAL;");
     }
@@ -516,7 +527,12 @@ export class SqliteEventStore {
     ]) {
       try { this.database.exec(statement); } catch { /* Existing databases already contain the column. */ }
     }
-    initializeSessionRuntimeSchema(this.database);
+    try {
+      initializeSessionRuntimeSchema(this.database);
+    } catch (error) {
+      this.database.close();
+      throw error;
+    }
   }
 
   createWorkItem(input: CreateWorkItemInput): WorkItem {
@@ -1016,28 +1032,55 @@ export class SqliteEventStore {
   previewSessionRuntimeMigration(
     bindings: Array<{ sessionId: string; workItemId: string }>,
   ): {
+    pending: typeof bindings;
     conflicts: Array<{ sessionId: string; activeRunIds: string[] }>;
   } {
+    // A single indexed read covers archived sessions too. Never use a schema
+    // version or projection cursor alone as evidence of a complete migration.
+    const rows = this.database.prepare(
+      `WITH bindings AS (
+         SELECT key AS n, json_extract(value, '$.sessionId') AS sid,
+                json_extract(value, '$.workItemId') AS wid
+         FROM json_each(?)
+       )
+       SELECT b.n FROM bindings b
+       LEFT JOIN work_items w ON w.id = b.wid
+       LEFT JOIN session_runtime rt ON rt.session_id = b.sid
+       LEFT JOIN session_projection_cursors c ON c.session_id = b.sid
+       WHERE w.session_id IS NOT b.sid OR rt.session_id IS NULL
+          OR EXISTS (SELECT 1 FROM domain_events
+                     WHERE work_item_id = b.wid AND sequence > IFNULL(c.last_projected_sequence, 0))
+          OR EXISTS (SELECT 1 FROM runs WHERE session_id = b.sid AND work_item_id != b.wid)
+          OR EXISTS (
+            SELECT 1 FROM runs r LEFT JOIN session_turns t ON t.turn_id = r.turn_id
+            WHERE r.work_item_id = b.wid AND (
+              r.session_id IS NOT b.sid OR t.session_id IS NOT b.sid OR ${turnBindingMismatch}
+              OR (r.status IN ('queued', 'running', 'waiting') AND
+                 (rt.active_run_id IS NOT r.id OR rt.queue_state != 'ready' OR rt.queue_pause_reason IS NOT NULL))
+            )
+          )
+          OR (SELECT status IN ('failed', 'interrupted', 'cancelled') AND
+                     (rt.active_run_id IS NOT NULL OR rt.queue_state != 'paused' OR rt.queue_pause_reason IS NOT status)
+              FROM runs WHERE work_item_id = b.wid ORDER BY created_at DESC, id DESC LIMIT 1)
+          OR (NOT EXISTS (SELECT 1 FROM runs WHERE work_item_id = b.wid)
+              AND EXISTS (SELECT 1 FROM domain_events
+                          WHERE work_item_id = b.wid AND type IN ('MESSAGE_RECEIVED', 'AGENT_EVENT')))
+       ORDER BY b.n`,
+    ).all(JSON.stringify(bindings)) as Array<{ n: number }>;
+    const pending = rows.map(({ n }) => bindings[n]);
     const conflicts: Array<{ sessionId: string; activeRunIds: string[] }> = [];
-    for (const binding of bindings) {
-      const activeRuns = this.database
-        .prepare(
-          `SELECT id
-           FROM runs
-           WHERE work_item_id = ?
-             AND status IN ('queued', 'running', 'waiting')
-           ORDER BY created_at ASC, id ASC`,
-        )
-        .all(binding.workItemId) as Array<{ id?: unknown }>;
-      const activeRunIds = activeRuns.map((row) => String(row.id));
-      if (activeRunIds.length > 1) {
-        conflicts.push({
-          sessionId: binding.sessionId,
-          activeRunIds,
-        });
+    const active = this.database.prepare(
+      `SELECT id FROM runs
+       WHERE (work_item_id = ? OR session_id = ?) AND status IN ('queued', 'running', 'waiting')
+       ORDER BY created_at ASC, id ASC`,
+    );
+    for (const { sessionId, workItemId } of pending) {
+      const activeRuns = active.all(workItemId, sessionId);
+      if (activeRuns.length > 1) {
+        conflicts.push({ sessionId, activeRunIds: activeRuns.map((row) => String(row.id)) });
       }
     }
-    return { conflicts };
+    return { conflicts, pending };
   }
 
   bindWorkItemToSession(sessionId: string, workItemId: string): void {
@@ -1064,11 +1107,11 @@ export class SqliteEventStore {
         throw new Error(`WorkItem already bound to another Session: ${workItemId}`);
       }
       const now = new Date().toISOString();
-      this.database
-        .prepare(
-          "UPDATE work_items SET session_id = ?, updated_at = ? WHERE id = ?",
-        )
-        .run(sessionId, now, workItemId);
+      if (workItem.session_id !== sessionId) {
+        this.database
+          .prepare("UPDATE work_items SET session_id = ?, updated_at = ? WHERE id = ?")
+          .run(sessionId, now, workItemId);
+      }
       this.database
         .prepare(
           `INSERT INTO session_runtime (
@@ -1083,6 +1126,17 @@ export class SqliteEventStore {
 
   backfillRunTurns(sessionId: string, workItemId: string): number {
     return this.withTransaction(() => {
+      // A projection cursor proves nothing about turn ownership. Skip replay
+      // only for an entire, reciprocal set of bindings. Any mismatch needs
+      // the legacy ordinal mapping and its original conflict checks.
+      const bindings = this.database.prepare(
+        `SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE
+           r.session_id IS NOT ? OR t.session_id IS NOT ? OR ${turnBindingMismatch}) AS mismatches
+         FROM runs r LEFT JOIN session_turns t ON t.turn_id = r.turn_id
+         WHERE r.work_item_id = ?`,
+      ).get(sessionId, sessionId, workItemId) as { total: number; mismatches: number };
+      if (bindings.total && !bindings.mismatches) return bindings.total;
+
       const runs = this.database
         .prepare(
           `SELECT *
@@ -1259,6 +1313,10 @@ export class SqliteEventStore {
               queueState: current?.queueState ?? "ready",
               queuePauseReason: current?.queuePauseReason ?? null,
             };
+      if (current && current.activeRunId === next.activeRunId &&
+          current.queueState === next.queueState && current.queuePauseReason === next.queuePauseReason) {
+        return current;
+      }
       const now = new Date().toISOString();
       if (current) {
         this.database
@@ -1312,6 +1370,17 @@ export class SqliteEventStore {
     return this.withTransaction(() => {
       const cursor = this.getProjectionCursor(sessionId);
       const boundedBatchSize = Math.max(1, Math.min(1_000, Math.floor(batchSize)));
+      const rows = this.database
+        .prepare(
+          `SELECT *
+           FROM domain_events
+           WHERE work_item_id = ? AND sequence > ?
+           ORDER BY sequence ASC
+           LIMIT ?`,
+        )
+        .all(workItemId, cursor, boundedBatchSize) as SqliteRow[];
+      if (!rows.length) return 0;
+
       const projectionBindings = this.database
         .prepare(
           `SELECT st.turn_id, st.dispatched_run_id
@@ -1359,19 +1428,6 @@ export class SqliteEventStore {
             )
             .get(workItemId, cursor) as SqliteRow | undefined
         : undefined;
-      const rows = this.database
-        .prepare(
-          `SELECT *
-           FROM domain_events
-           WHERE work_item_id = ? AND sequence > ?
-           ORDER BY sequence ASC
-           LIMIT ?`,
-        )
-        .all(workItemId, cursor, boundedBatchSize) as SqliteRow[];
-      if (!rows.length) {
-        return 0;
-      }
-
       const priorBinding = bindingIndex > 0
         ? bindings.at(bindingIndex - 1)
         : undefined;

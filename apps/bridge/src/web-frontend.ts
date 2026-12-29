@@ -5,7 +5,34 @@ import { Hono } from "hono";
 
 export interface WebFrontendOptions {
   staticDirectory: string;
+  managed?: { root: string; runtimeId: string };
   token?: string;
+}
+
+const hashedAsset = /^assets\/[\w.-]+-[\w-]{8,}\.[a-zA-Z0-9]+$/;
+const releaseId = /^[A-Za-z0-9_-]{1,100}$/;
+
+// One atomic pointer per Bridge release. Rolling back the Bridge also selects its former UI.
+async function activeWeb(options: WebFrontendOptions) {
+  const { managed } = options;
+  if (!managed) return { directory: options.staticDirectory };
+  if (!releaseId.test(managed.runtimeId)) throw new Error("Invalid runtime");
+  const web = path.join(managed.root, "web");
+  const marker = path.join(web, managed.runtimeId + ".json");
+  let id = managed.runtimeId;
+  try {
+    const stat = await fs.lstat(marker);
+    if (!stat.isFile() || await fs.realpath(marker) !== marker) throw new Error("Invalid Web selection");
+    const data = JSON.parse(await fs.readFile(marker, "utf8"));
+    if (data.runtimeId !== managed.runtimeId || typeof data.id !== "string" || !releaseId.test(data.id))
+      throw new Error("Invalid Web release");
+    id = data.id;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const directory = id === managed.runtimeId ? options.staticDirectory :
+    path.join(managed.root, "releases", id, "app/apps/web/dist");
+  return { directory, web, id };
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -51,13 +78,20 @@ export function createWebFrontendApp(options: WebFrontendOptions): Hono {
       return c.notFound();
     }
 
-    const direct = await readFile(options.staticDirectory, relative);
-    if (direct) return directResponse(direct, relative);
+    let active;
+    try { active = await activeWeb(options); }
+    catch { return c.text("Web release unavailable", 503); }
+    const direct = await readFile(active.directory, relative, !!options.managed);
+    if (direct) return directResponse(direct, relative, active.id, options.managed?.runtimeId);
+    if (active.web && hashedAsset.test(relative)) {
+      const retained = await readFile(active.web, relative, true);
+      if (retained) return directResponse(retained, relative, active.id, options.managed?.runtimeId);
+    }
 
     // Client-side routes are rendered by the same React entry point.
     if (!path.extname(relative)) {
-      const fallback = await readFile(options.staticDirectory, "index.html");
-      if (fallback) return directResponse(fallback, "index.html");
+      const fallback = await readFile(active.directory, "index.html", !!options.managed);
+      if (fallback) return directResponse(fallback, "index.html", active.id, options.managed?.runtimeId);
     }
     return c.notFound();
   });
@@ -65,11 +99,12 @@ export function createWebFrontendApp(options: WebFrontendOptions): Hono {
   return app;
 }
 
-async function readFile(root: string, relative: string): Promise<Buffer | undefined> {
+async function readFile(root: string, relative: string, managed: boolean): Promise<Buffer | undefined> {
   const target = path.resolve(root, relative);
   const rootPath = path.resolve(root);
   if (target !== rootPath && !target.startsWith(`${rootPath}${path.sep}`)) return undefined;
   try {
+    if (managed && await fs.realpath(target) !== target) return undefined;
     const stat = await fs.stat(target);
     if (!stat.isFile()) return undefined;
     return await fs.readFile(target);
@@ -78,11 +113,12 @@ async function readFile(root: string, relative: string): Promise<Buffer | undefi
   }
 }
 
-function directResponse(content: Buffer, relative: string): Response {
+function directResponse(content: Buffer, relative: string, id?: string, runtimeId?: string): Response {
   const extension = path.extname(relative).toLowerCase();
   return new Response(content, {
     headers: {
-      "cache-control": relative === "index.html" ? "no-cache" : "public, max-age=31536000, immutable",
+      "cache-control": hashedAsset.test(relative) ? "public, max-age=31536000, immutable" : "no-cache",
+      ...(id && runtimeId ? { "x-codebridge-web": id, "x-codebridge-runtime": runtimeId } : {}),
       "content-type": MIME_TYPES[extension] ?? "application/octet-stream",
     },
   });

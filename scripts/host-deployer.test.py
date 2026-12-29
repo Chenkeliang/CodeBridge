@@ -97,6 +97,48 @@ class Tests(unittest.TestCase):
             db.execute("INSERT INTO inbox VALUES (?)", (state,))
             db.commit()
 
+    def test_review_state_requires_expiry_and_card_aware_readers(self):
+        with contextlib.closing(sqlite3.connect(self.data / "group-grants.sqlite")) as db:
+            db.executescript("CREATE TABLE grants(body TEXT); CREATE TABLE proposal_journal(body TEXT);")
+            db.execute("INSERT INTO grants VALUES(?)", (json.dumps({"userAllows":{"ou_example":[{"expiresAt":123}]}}),))
+            db.commit()
+            with self.assertRaisesRegex(m.DeployError, "group-review-v1"):
+                self.d.require_runtime_readers(self.runtime_release())
+            for field, value in (("accessRequestDelivery", "auto"), ("accessRequestDelivery", "dm"),
+                                 ("requestableReads", []), ("ownerWriteRequests", []), ("readLeases", {})):
+                with self.subTest(field=field, value=value):
+                    db.execute("UPDATE grants SET body=?", (json.dumps({field: value}),))
+                    db.commit()
+                    with self.assertRaisesRegex(m.DeployError, m.GROUP_REVIEW):
+                        self.d.require_runtime_readers(self.runtime_release())
+                    self.d.require_runtime_readers(self.runtime_release(m.GROUP_REVIEW))
+                    self.assertEqual({r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")},
+                                     {"grants", "proposal_journal"})
+            db.execute("DELETE FROM grants")
+            db.execute("INSERT INTO proposal_journal VALUES(?)", (json.dumps({"a":{"accessReview":{"owner":"ou_example"},"state":"pending"}}),))
+            db.commit()
+            self.d.require_runtime_readers(self.runtime_release("group-review-v1"))
+            with self.assertRaisesRegex(m.DeployError, "group-review-v1"):
+                self.d.require_runtime_readers(self.runtime_release("group-agent-v1"))
+            db.execute("UPDATE proposal_journal SET body=?", (json.dumps({"a":{"processing":{"direct":True},"state":"unknown"}}),))
+            db.commit()
+            self.assertIn("group-review-v1", self.d.required_runtime_features())
+            db.execute("UPDATE proposal_journal SET body='{}'")
+            db.commit()
+            self.d.require_runtime_readers(self.runtime_release())
+
+    def test_restricted_agents_block_old_default_inheritance_on_rollback(self):
+        with contextlib.closing(sqlite3.connect(self.data / "group-grants.sqlite")) as db:
+            db.execute("CREATE TABLE grants(body TEXT)")
+            db.execute("INSERT INTO grants VALUES(?)", (json.dumps({"agents":{"ou_example":{"name":"demo"}}}),))
+            db.commit()
+            with self.assertRaisesRegex(m.DeployError, m.GROUP_AGENT):
+                self.d.require_runtime_readers(self.runtime_release())
+            self.d.require_runtime_readers(self.runtime_release(m.GROUP_AGENT))
+            db.execute("UPDATE grants SET body=?", (json.dumps({"agents":{}}),))
+            db.commit()
+            self.d.require_runtime_readers(self.runtime_release())
+
     def test_cancelled_slack_reservation_is_not_a_send_receipt(self):
         self.add_source_tables()
         self.slack_journal("cancelled")
@@ -438,6 +480,30 @@ class Tests(unittest.TestCase):
         request = {"action":"upgrade-codex","version":"1.1.0","requestId":"c"*32}
         return request, probe, latest, old_cli
 
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "macOS installer preview")
+    def test_installer_preserves_extended_startup_budget(self):
+        installer = Path(__file__).with_name("install-host-deployer.mjs")
+        home = self.root / "Library" / "LaunchAgents"
+        home.mkdir(parents=True)
+        for kind in ("runner", "bridge"):
+            (home / ("com.codebridge." + kind + ".plist")).write_bytes(self.plist.read_bytes())
+        root = self.data / "deployer"
+        root.mkdir(mode=0o700)
+        config = root / "config.json"
+        (self.data / "config.yaml").write_text('backends: {}\nrunner: {token: "env:RUNNER_TOKEN", url: "http://127.0.0.1:19789"}\nfeishu: {appId: cli_placeholder, appSecret: secret_placeholder}\n')
+        (self.root / "pnpm").symlink_to(shutil.which("node"))
+        for previous, expected in [({},90), ({"readinessTimeoutSec":600},600)]:
+            config.write_text(json.dumps(previous))
+            result = subprocess.run([shutil.which("node"), str(installer), "--data-dir", str(self.data),
+                                     "--pnpm", shutil.which("node")], text=True, capture_output=True, timeout=15,
+                                    env={"PATH":str(self.root)+":/usr/bin:/bin","HOME":str(self.root),"RUNNER_TOKEN":"isolated-preview-only"})
+            self.assertEqual(result.returncode,0,result.stderr)
+            preview=json.loads(result.stdout)
+            self.assertEqual(preview["mode"],"preview")
+            self.assertEqual(preview["readinessTimeoutSec"],expected)
+            self.assertEqual(json.loads(config.read_text()),previous)
+            self.assertFalse((root/"host-deployer.py").exists())
+
     def test_installer_refuses_missing_or_wrong_privately_pinned_probe_before_any_writes(self):
         _, probe, _, _ = self.codex_fixture()
         root=self.data/"deployer"
@@ -574,17 +640,505 @@ class Tests(unittest.TestCase):
         self.assertEqual(job["state"],"failed")
         self.assertEqual(json.loads(marker.read_text())["releaseId"],"unrelated")
 
+    def web_fixture(self):
+        root = self.d.root / "releases"
+        self.asset_root = self.d.root / "web/assets"
+        self.marker = self.d.root / "web/runtime.json"
+        package = {"codebridgeWebProtocol": 1, "scripts": {"build": "build", "test": "test"}}
+        def build(app, label):
+            dist = app / "apps/web/dist"
+            (dist / "assets").mkdir(parents=True)
+            (dist / "index.html").write_text(label)
+            for f in ["index", "lazy"]:
+                (dist / "assets" / (f + "-" + label + "12345678.js")).write_text(f + label)
+        previous = root / "runtime/app"
+        build(previous, "old")
+        runtime = dict(id="runtime", commit="abc000", state="published", app=str(previous),
+                       webProtocol=1, hashes=self.d.hashes(previous))
+        self.d.state["jobs"]["runtime"] = runtime
+        self.d.state["current"] = "runtime"
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            for name, value in {"package.json":json.dumps(package),"pnpm-lock.yaml":"fixture"}.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(value)
+                tar.addfile(info, io.BytesIO(value.encode()))
+        self.fake.archive = archive.getvalue()
+        original = self.fake.command
+        self.web_diff = b"apps/web/src/view.tsx\0"
+        self.bad_preview = False
+        def command(args, cwd=None, timeout=1200):
+            if "--no-renames" in args:
+                return self.web_diff
+            if "--web" in args:
+                self.fake.calls.append(args)
+                build(Path(cwd), "new")
+                return b""
+            return original(args, cwd, timeout)
+        def request(port, name):
+            selected = json.loads(self.marker.read_text())["id"] if self.marker.exists() else "runtime"
+            file = root / selected / "app/apps/web/dist" / (name or "index.html")
+            if not file.exists() and m.WEB_ASSET.fullmatch(name):
+                file = self.asset_root / Path(name).name
+            digest = m.hashlib.sha256(file.read_bytes()).hexdigest()
+            if self.bad_preview and selected != "runtime" and "lazy" in name:
+                digest = "invalid"
+            return "runtime", selected, digest
+        self.fake.web_file = request
+        self.fake.command = command
+        return runtime
+
+    def test_web_release_and_manual_rollback_leave_services_and_queue_untouched(self):
+        runtime = self.web_fixture()
+        self.job["publishAfterPrepare"] = True
+        self.config["localEnabled"] = True
+        with patch.object(self.d, "drain") as drain, patch.object(self.d, "restart") as restart:
+            self.d.prepare(self.job)
+            self.assertEqual(self.job["state"], "published", self.job.get("error"))
+            self.assertEqual(self.job["lane"], "web")
+            self.assertTrue(any("apps/web/src" in call for call in self.fake.calls))
+            current = self.d.local_command({"action":"status","releaseId":"release"}, 0)
+            self.assertEqual(current["currentReleaseId"], "release")
+            self.assertEqual(current["bridgeReleaseId"], runtime["id"])
+            self.assertEqual(json.loads(self.marker.read_text())["id"], "release")
+            self.assertFalse((self.d.root / "maintenance.json").exists())
+            with patch.object(m.threading.Thread, "start"):
+                self.d.local_command({"action":"rollback","requestId":"d"*32}, 0)
+            self.assertEqual(self.job["state"], "rolling_back")
+            self.d.publish(self.job)
+            self.assertEqual(self.job["state"], "rolled_back")
+            self.assertEqual(self.d.selected_id(), "runtime")
+            self.assertEqual(self.job["publishedMetrics"]["timingsMs"],current["timingsMs"])
+            self.assertNotIn("servingAt",self.job)
+            self.assertEqual(json.loads(self.marker.read_text())["id"], "runtime")
+            self.assertEqual(len(list(self.asset_root.iterdir())), 4)
+            drain.assert_not_called()
+            restart.assert_not_called()
+
+    def test_web_failure_restores_the_previous_entry_without_touching_services(self):
+        self.web_fixture()
+        self.bad_preview = True
+        self.job["publishAfterPrepare"] = True
+        self.d.prepare(self.job)
+        self.assertEqual(self.job["state"], "rolled_back")
+        self.assertEqual(json.loads(self.marker.read_text())["id"], "runtime")
+        self.assertFalse(any("bootout" in cmd for cmd in self.fake.calls))
+
+    def test_web_rechecks_baseline_and_artifacts_before_switching(self):
+        self.web_fixture()
+        self.d.prepare(self.job)
+        self.assertEqual(self.job["lane"], "web")
+        self.d.state["webCurrent"] = "other"
+        self.d.publish(self.job)
+        self.assertEqual(self.job["state"], "failed")
+        self.assertFalse(self.marker.exists())
+        self.d.state["webCurrent"] = None
+        (Path(self.job["app"]) / "apps/web/dist/index.html").write_text("tampered")
+        self.d.publish(self.job)
+        self.assertEqual(self.job["state"], "failed")
+        self.assertFalse(self.marker.exists())
+
+    def test_web_interrupt_reconciles_only_its_own_pointer(self):
+        self.web_fixture()
+        self.d.prepare(self.job)
+        self.d.change(self.job, "switching")
+        m.atomic(self.marker, {"runtimeId":"runtime","id":"release"})
+        self.d.recover()
+        self.assertEqual(self.job["state"], "rolled_back")
+        self.assertEqual(json.loads(self.marker.read_text())["id"], "runtime")
+        self.assertFalse(any("bootout" in cmd for cmd in self.fake.calls))
+
+    def test_web_rollback_refuses_an_unrecorded_file_in_the_older_ui(self):
+        runtime = self.web_fixture()
+        self.job["publishAfterPrepare"] = True
+        self.d.prepare(self.job)
+        self.assertEqual(self.d.selected_id(), "release")
+        (Path(runtime["app"]) / "apps/web/dist/extra.js").write_text("unexpected")
+        self.d.rollback(self.job)
+        self.assertEqual(self.job["state"], "recovery_failed")
+        self.assertEqual(self.d.selected_id(), "release")
+        self.assertEqual(json.loads(self.marker.read_text())["id"], "release")
+
+    def test_recovery_of_manual_web_rollback_before_the_worker_starts(self):
+        self.web_fixture()
+        self.job["publishAfterPrepare"] = True
+        self.d.prepare(self.job)
+        self.assertEqual(self.d.selected_id(), "release")
+        self.job.update(state="draining", manualRollback=True)
+        self.d.recover()
+        self.assertEqual(self.d.selected_id(), "runtime")
+        self.assertEqual(self.job["state"], "rolled_back")
+        self.assertEqual(json.loads(self.marker.read_text())["id"], "runtime")
+
+    def test_interruption_before_backend_rollback_keeps_serving_version(self):
+        self.d.state["current"] = self.job["id"]
+        self.job.update(state="draining", manualRollback=True)
+        self.d.recover()
+        self.assertEqual(self.job["state"], "published")
+        self.assertFalse(self.job["manualRollback"])
+        self.assertFalse(any("bootout" in cmd for cmd in self.fake.calls))
+
+    def test_web_classification_rejects_unknowns_and_legacy_hosts(self):
+        runtime = self.web_fixture()
+        for paths in [b"", b"apps/web/vite.config.ts\0", b"apps/web/package.json\0",
+                      b"apps/web/src/a.ts\0pnpm-lock.yaml\0",b"packages/core/src/b.ts\0apps/web/public/a.png\0"]:
+            self.web_diff = paths
+            self.assertFalse(self.d.web_only_diff("x", "y"))
+        self.web_diff = b"apps/web/src/style.css\0"
+        runtime.pop("webProtocol")
+        self.d.prepare(self.job)
+        self.assertEqual(self.job["lane"], "full")
+        self.assertFalse(any("--web" in cmd for cmd in self.fake.calls))
+
     def test_prepare_build_and_hashes(self):
         self.d.prepare(self.job)
         self.assertEqual(self.job["state"], "prepared")
         self.assertIn("apps/bridge/dist/cli.js", self.job["hashes"])
         self.assertTrue((Path(self.job["app"]).parent / "manifest.json").exists())
 
+    def test_release_metrics_include_real_end_of_maintenance(self):
+        self.job.update(requestedAt=m.time.time(), publishAfterPrepare=True)
+        self.d.prepare(self.job)
+        job = self.d.state["jobs"]["release"]
+        self.assertEqual(job["state"], "published", job.get("error"))
+        self.assertFalse((self.d.root / "maintenance.json").exists())
+        self.assertGreaterEqual(job["readyAt"], job["preparedAt"])
+        for name in ("archive", "extract", "install", "build", "test", "seal", "verifyPrevious", "drain",
+                     "checkArtifacts", "restartBridge", "verifyCandidate", "prepare", "publish", "total"):
+            self.assertGreaterEqual(job["timingsMs"][name], 0)
+        self.assertGreaterEqual(job["timingsMs"]["total"], job["timingsMs"]["prepare"])
+        self.config["localEnabled"] = True
+        status = self.d.local_command({"action": "status", "releaseId": "release"}, os.getuid())
+        self.assertEqual(status["timingsMs"], job["timingsMs"])
+        self.assertNotIn("hashes", status)
+
+    def test_build_cache_only_restores_verified_derivatives_to_an_independent_directory(self):
+        package = {"scripts": {"build": "node scripts/build-workspace.mjs"}}
+        def inputs(name, lock="v1", content="1"):
+            app = self.d.root / "releases" / name / "app"
+            (app / "packages/core/src").mkdir(parents=True)
+            (app / "pnpm-lock.yaml").write_text(lock)
+            (app / "packages/core/src/mod.ts").write_text(content)
+            (app / "apps/web/src").mkdir(parents=True)
+            (app / "apps/web/src/theme.css").write_text(name)
+            (app / "README.md").write_text(name)
+            job = {"id": name, "app": str(app)}
+            self.d.seed_build(job, app, package)
+            return app, job
+        old, previous = inputs("old")
+        self.assertEqual(previous["buildCache"], "cold")
+        dist = old / "packages/core/dist"
+        dist.mkdir()
+        (dist / "mod.js").write_text("compiled")
+        (dist.parent / "tsconfig.tsbuildinfo").write_text("metadata")
+        previous.update(state="published", hashes=self.d.hashes(old))
+        self.d.state["jobs"]["old"] = previous
+        self.d.state["current"] = "old"
+        new, job = inputs("new", content="2")
+        self.assertEqual(job["buildCache"], "verified")
+        self.assertEqual((new / "packages/core/src/mod.ts").read_text(), "2")
+        cloned = new / "packages/core/dist/mod.js"
+        self.assertEqual(cloned.read_text(), "compiled")
+        self.assertNotEqual(cloned.stat().st_ino, (dist / "mod.js").stat().st_ino)
+        self.assertTrue((new / "packages/core/tsconfig.tsbuildinfo").is_file())
+        self.assertEqual(inputs("other-lock", lock="v2")[1]["buildCache"], "cold")
+        (dist / "mod.js").write_text("changed")
+        for action in ("changed", "missing", "link"):
+            if action == "missing":
+                (dist / "mod.js").unlink()
+            if action == "link":
+                (dist / "mod.js").symlink_to(old / "pnpm-lock.yaml")
+            dest, cold = inputs(action)
+            self.assertEqual(cold["buildCache"], "cold")
+            self.assertFalse((dest / "packages/core/tsconfig.tsbuildinfo").exists())
+
     def test_missing_executable(self):
         self.config["pnpmPath"] = "/does/not/exist"
         self.d.prepare(self.job)
         self.assertEqual(self.job["state"], "failed")
         self.assertEqual(self.fake.calls, [])
+
+    def make_web_reserve(self):
+        old = self.web_fixture()
+        self.job["state"]="prepared"
+        old.update(lane="web", webInstall=True, buildKey="verified",timingsMs={"total": 1200})
+        original = self.fake.command
+        def install(args,cwd=None,timeout=1200):
+            if "install" in args:
+                for flag in ("--frozen-lockfile","--offline","--ignore-scripts","--ignore-pnpmfile",
+                             "--package-import-method=clone-or-copy"):
+                    self.assertIn(flag,args)
+                for rel in self.d.WEB_MODULES:
+                    modules = Path(cwd) / rel
+                    modules.mkdir(parents=True)
+                    (modules/"example").write_text("package")
+                (Path(cwd)/"apps/web/node_modules/link").symlink_to("../../../node_modules/example")
+                return b""
+            return original(args,cwd,timeout)
+        self.fake.command = install
+        self.d.reserve_next_web_install(old)
+        self.assertEqual(old["state"],"published")
+        self.assertEqual(old["nextWebCache"],"ready")
+        self.assertEqual(old["timingsMs"]["total"],1200)
+        base = self.d.root/"candidate"
+        (base/"apps/web").mkdir(parents=True)
+        (base/"packages/core").mkdir(parents=True)
+        return dict(previousWebId=old["id"],buildKey="verified"),base
+
+    def test_standby_is_owned_persisted_and_only_retired_by_identity(self):
+        self.make_web_reserve()
+        reserve = self.d._web_reserve[0]
+        state = json.loads(self.d.state_path.read_text())
+        self.assertEqual(state["jobs"]["runtime"]["nextWebCache"],"ready")
+        self.assertIn("nextWebInstall", state["jobs"]["runtime"]["timingsMs"])
+        self.assertIn(reserve.name, state["webReserves"])
+        foreign = self.d.root / "web-reserve-12345678"
+        foreign.mkdir(mode=0o700)
+        impostor = self.d.root / "web-reserve-abcdefgh"
+        impostor.symlink_to(foreign)
+        self.d.state["webReserves"][impostor.name] = state["webReserves"][reserve.name]
+        self.d.save()
+        self.d.lock_file.close()
+        self.d = m.Deployer(self.config,self.fake)
+        self.assertFalse(reserve.exists())
+        self.assertTrue(foreign.is_dir())
+        self.assertTrue(impostor.is_symlink())
+        self.assertNotIn(reserve.name, json.loads(self.d.state_path.read_text())["webReserves"])
+
+    def test_shutdown_discards_the_ready_standby_but_not_a_substitution(self):
+        self.make_web_reserve()
+        reserve = self.d._web_reserve[0]
+        reserve.rename(self.root/"held")
+        reserve.mkdir(mode=0o700)
+        self.d.close_web_reserve()
+        self.assertIsNone(self.d._web_reserve)
+        self.assertTrue(reserve.is_dir())
+        self.assertFalse(self.d.retire_web_reserve(reserve))
+
+    def test_parallel_admission_supersedes_warmup_without_holding_command_lock(self):
+        self.make_web_reserve()
+        old = self.d.state["jobs"]["runtime"]
+        pending, release = threading.Event(), threading.Event()
+        original = self.fake.command
+        def slow(args, cwd=None, timeout=1200):
+            pending.set()
+            if not release.wait(timeout=4): raise AssertionError("admission blocked")
+            return original(args,cwd,timeout)
+        self.fake.command = slow
+        worker = threading.Thread(target=self.d.reserve_next_web_install,args=(old,))
+        worker.start()
+        try:
+            self.assertTrue(pending.wait(timeout=2))
+            with self.d.mutex:
+                self.job["state"]="preparing"
+                self.d.save()
+        finally:
+            release.set()
+            worker.join(timeout=4)
+        self.assertFalse(worker.is_alive())
+        record=json.loads(self.d.state_path.read_text())
+        self.assertEqual(record["jobs"]["runtime"]["nextWebCache"],"superseded")
+        self.assertEqual(record["jobs"]["release"]["state"],"preparing")
+        reserve=self.d._web_reserve[0]
+        self.d.close_web_reserve()
+        self.assertFalse(reserve.exists())
+        self.assertEqual(json.loads(self.d.state_path.read_text())["webReserves"],{})
+
+    def test_advance_prepare_requires_separate_authenticated_activation(self):
+        self.config["localEnabled"] = True
+        request = dict(action="prepare-only", ref="a"*40, requestId="a"*32)
+        with patch.object(m.threading.Thread,"start"):
+            with self.assertRaises(PermissionError): self.d.local_command(request, 501)
+            self.job["state"]="failed"
+            result=self.d.local_command(request,0)
+            job=self.d.state["jobs"][result["releaseId"]]
+            self.assertFalse(job["publishAfterPrepare"])
+            self.d.prepare(job)
+            self.assertEqual(job["state"],"prepared")
+            activate=dict(action="activate",releaseId=job["id"],requestId="b"*32)
+            with self.assertRaises(PermissionError): self.d.local_command(activate,501)
+            self.d.local_command(activate,0)
+            self.assertEqual(job["state"],"draining")
+            self.assertIn("activationAt",job)
+
+    def test_verified_web_copy_is_independent_and_rejects_drift(self):
+        old=self.web_fixture()
+        old.update(test="passed",bundleKey="same")
+        job=dict(buildCache="verified",bundleKey="same")
+        target=self.root/"other"
+        self.assertFalse(self.d.seed_web_bundle(dict(job,bundleKey="changed"),target))
+        self.assertTrue(self.d.seed_web_bundle(job,target))
+        file=Path(old["app"])/m.WEB_DIST/"index.html"
+        file.write_text("tampered")
+        self.assertFalse(self.d.seed_web_bundle(job,self.root/"another"))
+        self.assertEqual((target/m.WEB_DIST/"index.html").read_text(),"old")
+
+    def test_backend_standby_is_not_the_browser_slot(self):
+        job,app=self.make_web_reserve()
+        old=self.d.state["jobs"]["runtime"]
+        web=self.d._web_reserve
+        self.d.reserve_next_web_install(old,backend=True)
+        self.d.take_web_reserve(job,app,backend=True)
+        self.assertEqual(job["dependencyCache"],"private")
+        self.assertIs(self.d._web_reserve,web)
+        self.assertIsNone(self.d._backend_reserve)
+        self.d.close_web_reserve()
+
+    def test_prepared_proof_rechecks_binaries_and_disallows_launchers(self):
+        job=dict(self.job,commit="rev",buildKey="key",backendSuite="suite")
+        (self.data/"config.yaml").write_text("backends: {}")
+        exe=self.root/"example"
+        exe.write_text("first")
+        with patch.object(self.d,"runtime_config",return_value=dict(binaries=[[str(exe)]])):
+            key=self.d.validation_key(job)
+            self.assertTrue(key)
+            launcher = self.root / "runner-config.plist"
+            with patch.dict(self.config, {"runnerPlist": str(launcher)}):
+                launcher.write_bytes(plistlib.dumps({"CODEX_PATH":"/first"}))
+                original = self.d.validation_key(job)
+                launcher.write_bytes(plistlib.dumps({"CODEX_PATH":"/second"}))
+                self.assertTrue(original)
+                self.assertNotEqual(original,self.d.validation_key(job))
+            exe.write_text("other")
+            self.assertNotEqual(key,self.d.validation_key(job))
+        with patch.object(self.d,"runtime_config",return_value=dict(binaries=[["npx"]])):
+            self.assertIsNone(self.d.validation_key(job))
+
+    def test_session_scan_detects_concurrent_updates_and_rechecks_outside_lock(self):
+        file=self.data/"orchestration.sqlite"
+        with m.read_state(file) as db, contextlib.closing(sqlite3.connect(file)) as writer:
+            db.rollback()
+            schema=db.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+            guard=dict(db=db,file=file,identity=file.stat(),schema=m.hashlib.sha256(json.dumps(schema).encode()).hexdigest())
+            with patch.object(self.d,"scan_session_data") as check:
+                self.d.refresh_session_scan(guard)
+                self.d.refresh_session_scan(guard,final=True)
+                check.assert_called_once()
+                writer.execute("INSERT INTO runs VALUES ('succeeded','fictional')")
+                writer.commit()
+                with self.assertRaises(m.DeployError): self.d.refresh_session_scan(guard,final=True)
+                self.d.refresh_session_scan(guard)
+                self.d.refresh_session_scan(guard,final=True)
+                self.assertEqual(check.call_count,2)
+
+    def test_private_web_install_can_be_consumed_only_once(self):
+        job,app=self.make_web_reserve()
+        self.d.take_web_reserve(job,app)
+        self.assertEqual(job["dependencyCache"],"private")
+        self.assertEqual((app/"apps/web/node_modules/link").resolve(),app/"node_modules/example")
+        self.d.take_web_reserve(job,app)
+        self.assertEqual(job["dependencyCache"],"cold")
+        self.assertIsNone(self.d._web_reserve)
+
+    def test_reserve_tamper_with_same_mtime_falls_back_to_a_fresh_install(self):
+        job,app=self.make_web_reserve()
+        entry=self.d._web_reserve[0]/"node_modules/example"
+        stamp=entry.stat().st_mtime_ns
+        entry.write_text("changed")
+        os.utime(entry,ns=(stamp,stamp))
+        self.d.take_web_reserve(job,app)
+        self.assertEqual(job["dependencyCache"],"invalidated")
+        self.assertFalse((app/"node_modules").exists())
+        self.assertIsNone(self.d._web_reserve)
+
+    def test_reserve_never_crosses_a_lock_or_release_change(self):
+        job,app=self.make_web_reserve()
+        job["buildKey"]="other"
+        self.d.take_web_reserve(job,app)
+        self.assertEqual(job["dependencyCache"],"cold")
+        self.assertFalse((app/"node_modules").exists())
+
+    def test_failed_or_late_warmup_never_marks_a_live_release_failed(self):
+        job,app=self.make_web_reserve()
+        old=self.d.state["jobs"][job["previousWebId"]]
+        self.d.state["jobs"]["release"]["state"]="preparing"
+        self.d.reserve_next_web_install(old)
+        self.assertEqual(old["nextWebCache"],"superseded")
+        with patch.object(self.fake,"command",side_effect=m.DeployError("cache unavailable")):
+            self.d.reserve_next_web_install(old)
+        self.assertTrue(old["nextWebCache"].startswith("unavailable:"))
+        self.assertEqual(old["state"],"published")
+        self.d.take_web_reserve(job,app)
+        self.assertIsNone(self.d._web_reserve)
+
+    def test_previous_web_result_needs_the_sealed_digest_and_the_active_baseline(self):
+        previous = self.web_fixture()
+        receipt = Path(previous["app"]).parent / "web-verified.json"
+        data = dict(suite="a"*64, fingerprints={"apps/web/src/old.test.ts":"b"*64})
+        m.atomic(receipt, data)
+        previous.update(buildKey="fixture",test="passed",webReceiptHash=m.hashlib.sha256(receipt.read_bytes()).hexdigest())
+        job = dict(previousWebId=previous["id"],buildCache="verified",buildKey="fixture")
+        self.assertEqual(self.d.previous_web_tests(job),data)
+        for changes in (dict(buildCache="cold"),dict(buildKey="new"),dict(previousWebId="unpublished")):
+            self.assertFalse(self.d.previous_web_tests({**job,**changes}))
+        with patch.dict(previous,{"test":"failed"}):
+            self.assertFalse(self.d.previous_web_tests(job))
+        receipt.write_text("{}")
+        self.assertFalse(self.d.previous_web_tests(job))
+
+    def test_web_receipt_rejects_missing_tests_unproven_hits_and_opaque_readers(self):
+        app = self.d.root / "release/app"
+        one, two = ("apps/web/src/"+f+".test.ts" for f in ("one","two"))
+        (app/one).parent.mkdir(parents=True)
+        for file in (one,two): (app/file).touch()
+        prior = dict(suite="a"*64,fingerprints={one:None, two:"b"*64})
+        receipt = dict(**prior,selected=[one],assertions=4,elapsedMs=12)
+        def accept(result, previous):
+            m.atomic(app.parent/"web-verified.json",result)
+            job={"timingsMs":{}}
+            self.d.check_web_tests(job,app,previous)
+            return job
+        checked = accept(receipt,prior)
+        self.assertEqual(checked["testCoverage"],dict(totalFiles=2,executedFiles=1,reusedFiles=1,executedAssertions=4))
+        for changes in [dict(selected=[]),dict(fingerprints={one:None}),dict(selected=[two]),dict(suite="c"*64),
+                        dict(fingerprints={one:None,two:"d"*64}),dict(selected=[one,one])]:
+            with self.assertRaises(m.DeployError):
+                accept({**receipt, **changes},prior)
+        with self.assertRaises(m.DeployError): accept(receipt,{})
+        self.assertEqual(accept({**receipt,"selected":[one,two]}, {})["testCache"],"cold")
+
+    def modern_archive(self):
+        scripts = dict(build="node scripts/build-workspace.mjs",test="vitest run")
+        scripts["check:codex-network"] = "check"
+        package = dict(codebridgeWebChecks=1,codebridgeCommandProtocol=2,scripts=scripts)
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive,mode="w") as tar:
+            for name,value in {"package.json":json.dumps(package),"pnpm-lock.yaml":"fixture"}.items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(value)
+                tar.addfile(entry,io.BytesIO(value.encode()))
+        self.fake.archive = archive.getvalue()
+
+    def test_immediate_checks_are_shared_but_manual_publish_always_revalidates(self):
+        self.modern_archive()
+        self.job["publishAfterPrepare"] = True
+        with patch.object(self.d, "command_evidence", return_value={"protocol":2,"piSdk":True}) as check, \
+                patch.object(self.d, "compatible", side_effect=lambda job,_:job.update(restartRunner=False)), \
+                patch.object(self.d, "verify_runner"), patch.object(self.d, "drain"):
+            self.d.prepare(self.job)
+            self.assertEqual(self.job["state"], "published", self.job.get("error"))
+            self.assertEqual(check.call_count, 1)
+            self.assertEqual(sum("check:codex-network" in c for c in self.fake.calls), 1)
+            self.assertIn("checkArtifacts",self.job["timingsMs"])
+            self.assertTrue(any("--package-import-method=clone-or-copy" in c for c in self.fake.calls))
+            self.assertIn([self.config["pnpmPath"], "run", "test", "--pool=threads",
+                           "--minWorkers=1", "--maxWorkers=4"], self.fake.calls)
+            manual = {**self.job,"state":"prepared","publishAfterPrepare":False}
+            self.d.publish(manual)
+            self.assertEqual(check.call_count,2)
+            self.assertEqual(sum("check:codex-network" in c for c in self.fake.calls),2)
+
+    def test_drift_during_continuous_verification_never_changes_launchd(self):
+        self.modern_archive()
+        self.job["publishAfterPrepare"] = True
+        original = self.plist.read_bytes()
+        with patch.object(self.d,"command_evidence",return_value={"protocol":2,"piSdk":True}), \
+                patch.object(self.d, "drain", side_effect=lambda _: (self.data/"config.yaml").write_text("changed")):
+            self.d.prepare(self.job)
+        self.assertEqual(self.job["state"], "failed")
+        self.assertIn("verification inputs changed",self.job["error"])
+        self.assertEqual(self.plist.read_bytes(), original)
+        self.assertFalse((self.d.root/"maintenance.json").exists())
 
     def test_network_check_runs_after_tests_with_the_shared_config(self):
         self.d.prepare(self.job)
@@ -709,6 +1263,189 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.job["state"], "failed")
         self.assertIn("keychain unavailable", self.job["error"])
         self.assertFalse((self.d.root / "maintenance.json").exists())
+
+    def test_health_parser_reuses_only_matching_configuration_and_release(self):
+        repo = Path(__file__).resolve().parents[1]
+        self.plist.write_bytes(plistlib.dumps({"WorkingDirectory": str(repo)}))
+        self.config["nodePath"] = shutil.which("node")
+        cfg = self.data / "config.yaml"
+        cfg.write_text("defaultAgent: first\n")
+        stamp = cfg.stat().st_mtime_ns
+        with patch.object(m.subprocess, "run", wraps=subprocess.run) as command:
+            for _ in range(12):
+                self.assertEqual(self.d.runtime_config()["defaultAgent"], "first")
+            self.assertEqual(command.call_count, 1)
+            cfg.write_text("defaultAgent: other\n")
+            os.utime(cfg, ns=(stamp, stamp))
+            self.assertEqual(self.d.runtime_config()["defaultAgent"], "other")
+            self.assertEqual(command.call_count, 2)
+            cfg.write_text("invalid: [")
+            with self.assertRaises(subprocess.CalledProcessError): self.d.runtime_config()
+            cfg.write_text("defaultAgent: other\n")
+            self.assertEqual(self.d.runtime_config()["defaultAgent"], "other")
+            self.assertEqual(command.call_count, 4)
+            self.plist.write_bytes(plistlib.dumps({"WorkingDirectory": str(self.source)}))
+            with self.assertRaises(FileNotFoundError): self.d.runtime_config()
+
+    def ready_window(self):
+        self.d.prepare(self.job)
+        self.job["maintenanceProtocol"] = 1
+        self.config["stabilitySec"] = 10
+        self.d.state["current"] = "base"
+        self.d.state["jobs"]["base"] = {"id":"base","commit":"abc","state":"published","maintenanceProtocol":1}
+        self.plist.write_bytes(plistlib.dumps({"WorkingDirectory": str(self.source),
+            "EnvironmentVariables": {"CODEBRIDGE_RELEASE_ID":"base","CODEBRIDGE_RELEASE_COMMIT":"abc"}}))
+        self.marker = self.d.root / "maintenance.json"
+        self.stale = self.busy = False
+        self.ticks = 0
+        self.samples = []
+        def http(url, token, data=None):
+            self.assertEqual(token, "othersecret")
+            env = plistlib.loads(self.plist.read_bytes())["EnvironmentVariables"]
+            response = dict(ok=True,feishuConnected=True,releaseId=env["CODEBRIDGE_RELEASE_ID"],
+                            commit=env["CODEBRIDGE_RELEASE_COMMIT"],activeCompactions=0,activeRunRequests=0)
+            if url.endswith("/deploy/readiness"):
+                self.samples.append((response["releaseId"], self.ticks, self.marker.exists()))
+                if self.marker.exists():
+                    marker = json.loads(self.marker.read_text())
+                    response.update(maintenance=True,maintenanceAck={
+                        "nonce": "wrong" if self.stale else marker.get("nonce"),
+                        "releaseId":marker["releaseId"],"ready":not self.busy})
+            return response
+        self.fake.http = http
+        self.d.restart = lambda *args: None
+        self.fake.sleep = lambda seconds: setattr(self,"ticks",self.ticks + seconds)
+
+    def test_maintenance_waits_for_its_own_ack_instead_of_blind_delay(self):
+        self.ready_window()
+        self.busy = True
+        def reply(seconds):
+            self.assertEqual(seconds, 0.2)
+            self.ticks += seconds
+            self.busy = False
+        self.fake.sleep = reply
+        self.d.drain(self.job)
+        self.assertEqual(self.ticks, 0.2)
+        self.stale = True
+        with self.assertRaisesRegex(m.DeployError, "did not acknowledge"):
+            self.d.drain(self.job)
+
+    def test_legacy_bridge_still_gets_full_maintenance_grace_period(self):
+        self.ready_window()
+        self.d.state["jobs"]["base"].pop("maintenanceProtocol")
+        self.d.drain(self.job)
+        self.assertEqual(self.ticks, 3)
+
+    def test_after_two_healthy_seconds_observe_serving_without_claiming_success(self):
+        self.ready_window()
+        def sleep(seconds):
+            self.ticks += seconds
+            if self.job.get("observing"):
+                self.assertFalse(self.marker.exists())
+                state = json.loads(self.d.state_path.read_bytes())
+                self.assertEqual(state["current"], "release")
+                self.assertEqual(state["jobs"]["release"]["state"], "verifying")
+                self.assertTrue(state["jobs"]["release"]["observing"])
+                self.assertNotIn("readyAt",self.job)
+        self.fake.sleep = sleep
+        with patch.object(m.time, "monotonic", side_effect=lambda:self.ticks):
+            self.d.publish(self.job)
+        self.assertEqual(self.job["state"], "published",self.job.get("error"))
+        self.assertEqual(self.ticks, 12)
+        self.assertEqual(self.samples[0], ("base",0,False))
+        self.assertTrue(any(x[0]=="release" and x[1]==2.5 and not x[2] for x in self.samples))
+        self.assertIn("toServing",self.job["timingsMs"])
+        self.assertLessEqual(self.job["servingAt"],self.job["readyAt"])
+        self.assertNotIn("observing", self.job)
+
+    def test_pid_flip_while_serving_redrains_before_rollback(self):
+        self.ready_window()
+        calls = []
+        def restart(*args):
+            self.assertTrue(self.marker.exists())
+            calls.append(self.job["state"])
+        self.d.restart = restart
+        self.d.pid = lambda *args: "567" if self.job.get("observing") else "123"
+        with patch.object(m.time,"monotonic",side_effect=lambda:self.ticks):
+            self.d.publish(self.job)
+        self.assertEqual(self.job["state"], "rolled_back",self.job.get("error"))
+        self.assertIn("rollbackDrain", self.job["timingsMs"])
+        self.assertEqual(self.d.state["current"], "base")
+        self.assertEqual(calls, ["switching", "rolling_back"])
+        self.assertFalse(self.marker.exists())
+
+    def test_unreachable_candidate_cannot_hold_its_own_rollback_hostage(self):
+        self.ready_window()
+        http = self.fake.http
+        failures = []
+        def offline(url, token, data=None):
+            if self.job.get("observing") and url.endswith("/deploy/readiness"):
+                failures.append(self.ticks)
+                raise m.BridgeUnavailable("candidate down")
+            return http(url,token,data)
+        self.fake.http = offline
+        with patch.object(m.time,"monotonic",side_effect=lambda:self.ticks):
+            self.d.publish(self.job)
+        self.assertEqual(self.job["state"], "rolled_back",self.job.get("error"))
+        self.assertGreaterEqual(failures[-1]-failures[0],3)
+        self.assertEqual(self.d.state["current"], "base")
+        self.assertFalse(self.marker.exists())
+
+    def test_drain_rechecks_after_ack_and_waits_for_runner_work_without_a_database_run(self):
+        self.ready_window()
+        http = self.fake.http
+        injected = False
+        def active(url, token, data=None):
+            nonlocal injected
+            response = http(url,token,data)
+            if not injected and url.endswith("/deploy/readiness"):
+                with contextlib.closing(sqlite3.connect(self.data/"orchestration.sqlite")) as db:
+                    db.execute("INSERT INTO runs(status,id) VALUES('running','race')")
+                    db.commit()
+                injected = True
+            if url.endswith("/health"):
+                self.assertGreaterEqual(self.ticks,1)
+                response["activeRunRequests"] = int(self.ticks < 1.2)
+            return response
+        def settle(seconds):
+            self.ticks += seconds
+            with contextlib.closing(sqlite3.connect(self.data/"orchestration.sqlite")) as db:
+                db.execute("UPDATE runs SET status='succeeded'")
+                db.commit()
+        self.fake.http = active
+        self.fake.sleep = settle
+        self.d.drain(self.job)
+        self.assertGreaterEqual(self.ticks,1.2)
+
+    def test_recovery_does_not_treat_negative_receipts_or_authorization_failures_as_outages(self):
+        self.ready_window()
+        self.job["observing"] = True
+        self.stale = True
+        with self.assertRaisesRegex(m.DeployError, "did not acknowledge"):
+            self.d.drain(self.job)
+        for status in [401,403,404,503]:
+            error = urllib.error.HTTPError("",status,"fixture",None,None)
+            with patch.object(m.urllib.request,"urlopen",side_effect=error):
+                with self.assertRaises(m.DeployError) as result:
+                    m.Adapter().http("http://127.0.0.1:1/deploy/readiness","dummy")
+                self.assertEqual(isinstance(result.exception,m.BridgeUnavailable),status==503)
+
+    def test_observer_crash_never_restarts_under_newly_running_work(self):
+        self.ready_window()
+        self.config["drainTimeoutSec"] = 0
+        self.job.update(state="verifying",observing=True,previousReleaseId="base")
+        self.plist.write_bytes(plistlib.dumps({"WorkingDirectory":str(self.source),"EnvironmentVariables":{
+            "CODEBRIDGE_RELEASE_ID":self.job["id"],"CODEBRIDGE_RELEASE_COMMIT":self.job["commit"]}}))
+        self.d.state["current"] = self.job["id"]
+        with contextlib.closing(sqlite3.connect(self.data/"orchestration.sqlite")) as db:
+            db.execute("INSERT INTO runs(status,id) VALUES('running','new')")
+            db.commit()
+        with patch.object(self.d, "restart") as restart:
+            self.d.recover()
+            restart.assert_not_called()
+        self.assertEqual(self.job["state"],"recovery_failed")
+        self.assertTrue(self.marker.is_file())
+        self.assertIn("drain timed out", self.job["error"])
 
     def test_readiness_timeout_preserves_last_failure(self):
         self.config["readinessTimeoutSec"] = 1
@@ -1457,6 +2194,134 @@ class Tests(unittest.TestCase):
                         self.assertNotIn("reviewedDatabaseInitialization", job)
                 if case == "existing-database": self.assertEqual(database.read_bytes(), b"must remain unchanged")
                 if database.exists() or database.is_symlink(): database.unlink()
+
+    def runner_reuse_fixture(self):
+        proof = {"protocol": 2, "piSdk": True, "codexProfiles": {"codex": "b"*64}}
+        raw = json.dumps(proof, separators=(",", ":"))
+        self.receipt = dict(releaseId="older", commit="a"*40, commandProtocol=2, ok=True,
+                            commandEvidenceDigest=m.hashlib.sha256(raw.encode()).hexdigest())
+        self.old_runner = self.d.root / "releases/older/app"
+        self.old_cli = self.old_runner / "packages/runner-host/dist/cli.js"
+        self.old_cli.parent.mkdir(parents=True)
+        self.old_cli.write_text("runtime")
+        rp = self.root / "runner.plist"
+        self.config["runnerPlist"] = str(rp)
+        rp.write_bytes(plistlib.dumps({"WorkingDirectory":str(self.old_runner),
+            "ProgramArguments":["/bin/sh",str(self.old_cli)],"EnvironmentVariables":{
+                "CODEBRIDGE_RELEASE_ID":"older", "CODEBRIDGE_RELEASE_COMMIT":"a"*40,
+                "CODEBRIDGE_COMMAND_EVIDENCE":raw}}))
+        self.d.state["jobs"]["older"] = dict(id="older", state="published", app=str(self.old_runner),
+            commit="a"*40, hashes=self.d.hashes(self.old_runner), commandEvidence=proof, runnerConfigHash="absent",
+            runnerLaunchHash=self.d.runner_launch_hash(plistlib.loads(rp.read_bytes())))
+        self.d.state["jobs"]["bridge"] = dict(id="bridge",state="published",commit="b"*40,
+            runnerReleaseId="older",runnerCommit="a"*40,commandEvidence=proof)
+        self.d.state["current"] = "bridge"
+        self.plist.write_bytes(plistlib.dumps({"WorkingDirectory":str(self.source),
+            "EnvironmentVariables":{"CODEBRIDGE_RELEASE_ID":"bridge","CODEBRIDGE_RELEASE_COMMIT":"b"*40}}))
+        self.old_bridge = plistlib.loads(self.plist.read_bytes())
+        app = self.d.root / "releases/release/app"
+        (app / "apps/bridge/dist").mkdir(parents=True)
+        (app / "apps/bridge/dist/cli.js").write_text("new Bridge")
+        (app / "package.json").write_text(json.dumps({"codebridgeCommandProtocol":2}))
+        shutil.copytree(self.old_runner / "packages", app / "packages")
+        self.job.update(app=str(app), commit="c"*40, hashes=self.d.hashes(app), runnerProtocol=1,
+                        commandEvidence=proof, lane="full")
+        self.runner_changes = b"apps/bridge/src/cli.ts\0"
+        def git(*args):
+            if "--no-renames" in args:
+                self.assertIn("a"*40,args)
+                if self.runner_changes is None:
+                    raise m.DeployError("historic Runner absent")
+                return self.runner_changes
+            return b""
+        self.d.git = git
+        self.d.runner_health = lambda: self.receipt
+
+    def test_bridge_only_release_preserves_a_pinned_runner_across_publish_and_rollback(self):
+        self.runner_reuse_fixture()
+        with patch.object(self.d, "verify"), patch.object(self.d, "command_evidence", return_value=self.job["commandEvidence"]):
+            self.d.publish(self.job)
+            self.assertEqual(self.job["state"], "published", self.job.get("error"))
+            self.assertEqual(self.job["runnerReleaseId"], "older")
+            self.assertEqual(self.job["lane"], "bridge")
+            self.assertNotIn("previousRunnerPlist", self.job)
+            self.d.rollback(self.job)
+            self.assertEqual(self.job["state"], "rolled_back")
+        self.assertFalse(any("runner.plist" in str(cmd) for cmd in self.fake.calls))
+
+    def test_runner_reuse_rejects_changed_graph_config_or_receipt(self):
+        self.runner_reuse_fixture()
+        def plan(**overrides):
+            job = {**self.job, **overrides}
+            self.d.compatible(job, self.old_bridge)
+            return job
+        retained = plan()
+        self.assertFalse(retained["restartRunner"])
+        for key, value in (("commandProtocol",1),("releaseId","wrong"),("commit","x"),("commandEvidenceDigest",None)):
+            with patch.dict(self.receipt, {key:value}):
+                self.assertTrue(plan()["restartRunner"])
+                with self.assertRaisesRegex(m.DeployError,"identity mismatch"):
+                    self.d.verify_runner(retained)
+        self.assertTrue(plan(runnerProtocol=None)["restartRunner"])
+        self.assertTrue(plan(commandEvidence={**self.job["commandEvidence"],"codexProfiles":{}})["restartRunner"])
+        for file in ("packages/core/src/index.ts","pnpm-lock.yaml","scripts/check-command-protocol.mjs","package.json"):
+            self.runner_changes = (file + "\0").encode()
+            self.assertTrue(plan()["restartRunner"])
+        self.runner_changes = None
+        self.assertTrue(plan()["restartRunner"])
+        self.runner_changes = b"apps/bridge/src/deployment.ts\0"
+        with patch.dict(self.d.state["jobs"]["older"], {"runnerConfigHash":"old"}):
+            self.assertTrue(plan()["restartRunner"])
+        with patch.dict(self.d.state["jobs"]["older"], {"runnerLaunchHash":"changed"}):
+            self.assertTrue(plan()["restartRunner"])
+        self.old_cli.write_text("different")
+        self.assertTrue(plan()["restartRunner"])
+
+    def test_session_repair_requires_matching_source_and_already_applied_schema(self):
+        root = Path(__file__).resolve().parents[1]
+        module = "packages/work-items/src/session-schema.ts"
+        sources = {p: (root/p).read_text() for p in (
+            module, "packages/work-items/src/index.ts", "apps/bridge/src/session-runtime-migration.ts")}
+        ddl = [(module, "+" + line) for line in sources[module].splitlines()
+               if "CREATE TRIGGER" in line or "PRAGMA user_version =" in line or
+               "INDEX IF NOT EXISTS session_turns_missing_kind" in line]
+        self.assertGreaterEqual(len(ddl), 5)
+        self.d.data = self.root / "session-review"
+        self.d.data.mkdir()
+        database = self.d.data / "orchestration.sqlite"
+        entry = root / "packages/work-items/dist/index.js"
+        if not entry.is_file():
+            self.skipTest("build work-items first")
+        subprocess.run([shutil.which("node"), "--input-type=module", "-e",
+                        "const {SqliteEventStore}=await import(process.argv[1]);new SqliteEventStore(process.argv[2]).close()",
+                        entry.as_uri(), str(database)], check=True, capture_output=True)
+        with m.read_state(database) as db:
+            objects = db.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+        check, file, receipt = self.reviewed_change(sources, {"scope":"applied-session-repair-v1",
+            "database":database.name, "schemaHash":m.hashlib.sha256(json.dumps(objects).encode()).hexdigest()}, ddl)
+        self.assertEqual(check()["appliedSessionRepairReview"],str(file))
+        for override in ({"schemaHash":"different"}, {"database":"wrong.sqlite"}, {"sourceHashes":{}},
+                         {"scope":"new-database-only"}):
+            m.atomic(file,{**receipt, **override})
+            with self.assertRaises(m.DeployError): check()
+        m.atomic(file, receipt)
+        ddl.append((module, "+ ALTER TABLE runs ADD COLUMN extra TEXT"))
+        with self.assertRaises(m.DeployError): check()
+        ddl.pop()
+        with contextlib.closing(sqlite3.connect(database)) as db:
+            db.execute("PRAGMA user_version = 0")
+            with self.assertRaises(m.DeployError): check()
+            db.execute("PRAGMA user_version = 1")
+            db.execute("PRAGMA ignore_check_constraints=ON")
+            db.execute("INSERT INTO runs (id,schema_version,work_item_id,mode,status,execution_kind,created_at,updated_at)"
+                       " VALUES('bad',1,'w','auto','succeeded','invalid','t','t')")
+            db.commit()
+            with self.assertRaisesRegex(m.DeployError, "does not match reviewed schema"): check()
+            db.execute("DELETE FROM runs WHERE id='bad'")
+            db.commit()
+            self.assertIn("appliedSessionRepairReview",check())
+            db.execute("DROP TRIGGER cb_events_update")
+            with self.assertRaises(m.DeployError): check()
 
     def test_schema_ddl_in_modified_file_blocks_publish(self):
         self.job["commit"] = "newcommit"

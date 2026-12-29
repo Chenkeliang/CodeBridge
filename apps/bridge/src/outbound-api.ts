@@ -1,5 +1,5 @@
 import { normalizeMentionRefs, normalizeNotificationNames, type AgentTaskTarget, type AlertClosureRequest, type AlertClosureResult } from "@codebridge/core";
-import { Hono } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
 import { createWorkItemApp } from "./work-item-api.js";
 import { type SqliteEventStore } from "@codebridge/work-items";
 import { OUTBOUND_ROUTES, type OutboundPublisher, type OutboundRoute } from "./outbound-publishers.js";
@@ -40,6 +40,7 @@ interface OutboundAppOptions {
   workItemStore?: SqliteEventStore;
   publishers?: () => OutboundPublisher[];
   followupSource?: (runId: string) => { chatId: string; topicId: string; sourceMessageId: string; creatorId: string } | undefined;
+  guardRequest?: MiddlewareHandler;
   taskTarget?: (runId: string) => AgentTaskTarget | undefined;
   taskFile?: (runId: string, filePath: string) => string | undefined;
 }
@@ -57,7 +58,7 @@ export function createBridgeApp(
   mcpApp?: Hono,
   skillApp?: Hono,
   publishers?: () => OutboundPublisher[],
-  taskOptions?: Pick<OutboundAppOptions, "taskTarget" | "taskFile" | "followupSource">,
+  taskOptions?: Pick<OutboundAppOptions, "taskTarget" | "taskFile" | "followupSource" | "guardRequest">,
 ) {
   const app = createOutboundApp(bridge, token, {
     workItemStore,
@@ -156,6 +157,8 @@ export function createOutboundApp(
     });
     await next();
   });
+
+  if (options.guardRequest) app.use("*", options.guardRequest);
 
   app.use("/outbound/*", async (c, next) => {
     // 发布者的收件人已在鉴权时定死，不需要也不可能有 runId。

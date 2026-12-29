@@ -48,6 +48,7 @@ export interface AgentTaskServiceOptions {
   onFollowupObservation?: (task: AgentTaskDefinition, observation?: FollowupObservation) => Promise<void>;
   readFollowupTopic?: (scope: { runId: string; chatId: string; topicId: string; sourceMessageId: string; creatorId: string }, current: () => boolean) => Promise<unknown>;
   isMaintenance?: () => boolean;
+  isSealed?: () => boolean;
   dataDir: string;
   now?: () => Date;
   log?: (message: string) => void;
@@ -479,8 +480,12 @@ export class AgentTaskService {
     await this.admit(attempt);
     return this.store.getAttempt(attempt.id)!;
   }
+  get hasPendingWork(): boolean {
+    return Boolean(this.ticking.size || this.projecting.size || this.admissions.size || this.sending.size);
+  }
+
   async tick(): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.options.isSealed?.()) return;
     const attempts = new Map<string, AgentTaskAttempt[]>();
     for (const attempt of this.store.unsettled()) {
       const group = attempts.get(attempt.taskId) ?? [];

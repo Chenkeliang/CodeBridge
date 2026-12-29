@@ -128,6 +128,11 @@ export class PersonalAssistant {
   private activeSends = new Set<string>();
   private activeOperations=new Set<string>();
   private checking=false;
+  private reviewing = false;
+
+  get hasPendingWork(): boolean {
+    return Boolean(this.sync || this.checking || this.reviewing || this.activeSends.size || this.activeOperations.size);
+  }
 
   constructor(private readonly deps: Dependencies) {}
 
@@ -339,11 +344,13 @@ export class PersonalAssistant {
     if (!settings.enabled || (!settings.intervalMinutes && !settings.work?.prepare && !settings.work?.reviewCards &&
         settings.work?.digestHour==null) || this.stopped) return;
     this.timer=setInterval(()=>{
-      if (this.sync || this.checking || this.deps.maintenance()) return;
+      if (this.sync || this.checking || this.reviewing || this.deps.maintenance()) return;
       if(settings.intervalMinutes && Date.now()-this.lastAttempt>=settings.intervalMinutes*60_000) {
         void this.refresh().catch(()=>{this.problem="同步未完成，已保留上次结果。请检查账号授权后重试。";});
       } else if(settings.work?.prepare || settings.work?.reviewCards || settings.work?.digestHour!=null) {
-        void this.revisit().then(()=>this.reminders()).catch(()=>{this.problem="跟进或提醒未能完成。请在工作台查看。";});
+        this.reviewing = true;
+        void this.revisit().then(()=>this.reminders()).catch(()=>{this.problem="跟进或提醒未能完成。请在工作台查看。";})
+          .finally(() => { this.reviewing = false; });
       }
     },60_000);
     this.timer.unref();

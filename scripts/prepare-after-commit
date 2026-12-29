@@ -1,0 +1,8 @@
+#!/bin/sh
+# Optional post-commit hook for the designated deployment source only.
+# The local client still prompts for administrator authentication.
+set -eu
+root=$(git rev-parse --show-toplevel)
+[ "$(git symbolic-ref --quiet --short HEAD || true)" = main ] || exit 0
+[ -z "$(git status --porcelain --untracked-files=all)" ] || exit 0
+exec python3 "$root/scripts/deploy-local.py" prepare --ref "$(git rev-parse --verify HEAD)"

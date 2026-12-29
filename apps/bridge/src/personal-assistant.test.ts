@@ -81,6 +81,18 @@ function fixture(assignment?:(source:import("./personal-sources.js").Source,owne
 }
 
 describe("Personal work inbox",()=>{
+  it("reports active synchronization to the maintenance barrier even before a model starts",async()=>{
+    const f=fixture();
+    await f.enable();
+    let finish!:()=>void;
+    const wait=new Promise<void>(r=>{finish=r;});
+    f.personalPage.mockImplementationOnce(async()=>{await wait;return {messages:[]};});
+    const sync=f.assistant.refresh();
+    expect(f.assistant.hasPendingWork).toBe(true);
+    finish();
+    await sync;
+    expect(f.assistant.hasPendingWork).toBe(false);
+  });
   it.each(["dismissed","handled"] as const)("keeps manual %s after a late version or assignment and restart",async action=>{
     let assigned=false;
     const f=fixture(()=>assigned?"active":undefined);

@@ -8,6 +8,7 @@
   "references": [
     { "path": "../core" },
     { "path": "../backends" },
-    { "path": "../runner-client" }
+    { "path": "../runner-client" },
+    { "path": "../agent-registry" }
   ]
 }

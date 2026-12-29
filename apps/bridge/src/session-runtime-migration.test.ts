@@ -108,6 +108,134 @@ function insertDomainEvents(
 }
 
 describe("Session runtime migration", () => {
+  it("does not touch an unknown future schema", () => {
+    const file = path.join(createDataDir(), "future.sqlite");
+    const db = new DatabaseSync(file);
+    try {
+      db.exec("PRAGMA user_version = 2");
+      expect(() => new SqliteEventStore(file)).toThrow("Unsupported session data version 2");
+      expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+      expect(db.prepare("SELECT name FROM sqlite_schema").all()).toEqual([]);
+    } finally { db.close(); }
+  });
+
+  it("skips fully migrated archives, but notices late data and cursor-independent drift", () => {
+    const { store, catalog, workItem, session, dataDir, run } = createFixture();
+    const migration = new SessionRuntimeMigration(catalog, store);
+    const check = () => migration.run({ batchSize: 1000 });
+    const db = new DatabaseSync(path.join(dataDir, "orchestration.sqlite"));
+    try {
+      catalog.updateSession(session.id, { archived: true });
+      expect(check().migratedSessions).toBe(1);
+      expect(check()).toMatchObject({ migratedSessions: 0, skippedSessions: 1 });
+      const late = store.createWorkItem({
+        title: "Late", mode: "auto", conversationId: "late", riskLevel: "read_only",
+      });
+      catalog.createSession({ agentId: "pi", taskRecordId: late.id, title: "Late" });
+      expect(check()).toMatchObject({ migratedSessions: 1, skippedSessions: 1 });
+      db.prepare("UPDATE runs SET status='failed' WHERE id=?").run(run.id);
+      expect(check().migratedSessions).toBe(1);
+      expect(store.getSessionRuntime(session.id)).toMatchObject({
+        activeRunId: null, queueState: "paused", queuePauseReason: "failed",
+      });
+      expect(check()).toMatchObject({ migratedSessions: 0, skippedSessions: 2 });
+      db.prepare("UPDATE session_runtime SET queue_state='ready' WHERE session_id=?").run(session.id);
+      expect(check().migratedSessions).toBe(1);
+      expect(store.getSessionRuntime(session.id)?.queueState).toBe("paused");
+      expect(store.getWorkItem(workItem.id)?.sessionId).toBe(session.id);
+    } finally { db.close(); store.close(); catalog.close(); }
+  });
+
+  it("keeps the repair marker transactional and heals late legacy writes after an interrupted upgrade", () => {
+    const { store, catalog, workItem, run, dataDir } = createFixture();
+    const file = path.join(dataDir, "orchestration.sqlite");
+    const db = new DatabaseSync(file);
+    const reopen = () => new SqliteEventStore(file);
+    try {
+      new SessionRuntimeMigration(catalog, store).run({ batchSize: 1000 });
+      store.close();
+      db.exec(`
+        DROP TRIGGER cb_events_update;
+        DROP INDEX session_turns_missing_kind;
+        PRAGMA user_version=0;
+        UPDATE runs SET workflow_revision='legacy';
+        UPDATE domain_events SET execution_kind='flow' WHERE run_id IS NULL;
+        UPDATE session_turns SET message_json=json_remove(message_json,'$.executionKind');
+        CREATE TRIGGER reject_missing_kind BEFORE UPDATE ON session_turns
+          BEGIN SELECT RAISE(ABORT, 'fixture interrupted'); END;
+      `);
+      expect(reopen).toThrow("fixture interrupted");
+      expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 0 });
+      expect(db.prepare("SELECT execution_kind FROM runs WHERE id=?").get(run.id)).toEqual({ execution_kind: "agent" });
+      db.exec("DROP TRIGGER reject_missing_kind");
+      const restored = reopen();
+      try {
+        expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+        expect(restored.getRun(run.id)?.executionKind).toBe("flow");
+        expect(restored.listEvents(workItem.id).every(e => e.executionKind === (e.runId ? "flow" : null))).toBe(true);
+        db.exec("UPDATE domain_events SET execution_kind='agent' WHERE run_id IS NOT NULL");
+        expect(restored.listEvents(workItem.id).filter(e => e.runId).every(e => e.executionKind === "flow")).toBe(true);
+        expect(db.prepare("SELECT json_extract(message_json, '$.executionKind') AS kind FROM session_turns")
+          .get()).toEqual({ kind: "agent" });
+      } finally { restored.close(); }
+    } finally { db.close(); store.close(); catalog.close(); }
+  });
+
+  it("does not rewrite history on a second startup, even after reopening the database", () => {
+    const { store, catalog, session, workItem, run, dataDir } = createFixture();
+    const options = { batchSize: 1000 };
+    new SessionRuntimeMigration(catalog, store).run(options);
+    const stamp = store.getWorkItem(workItem.id)?.updatedAt;
+    const before = store.getSessionRuntime(session.id);
+    const id = store.getRun(run.id)?.turnId;
+    store.close();
+    const reopened = new SqliteEventStore(path.join(dataDir, "orchestration.sqlite"));
+    try {
+      expect(reopened.countAllChanges()).toBe(0);
+      expect(new SessionRuntimeMigration(catalog, reopened).run(options).projectedEvents).toBe(0);
+      expect(reopened.countAllChanges()).toBe(0);
+      expect(reopened.getWorkItem(workItem.id)?.updatedAt).toBe(stamp);
+      expect(reopened.getSessionRuntime(session.id)).toEqual(before);
+      expect(reopened.getRun(run.id)?.turnId).toBe(id);
+    } finally { reopened.close(); catalog.close(); }
+  });
+
+  it("repairs missing run bindings and stale execution kinds even when projection is current", () => {
+    const f = createFixture();
+    const { catalog, session, run, dataDir } = f;
+    new SessionRuntimeMigration(catalog, f.store).run({ batchSize: 1000 });
+    const turnId = f.store.getRun(run.id)!.turnId;
+    const cursor = f.store.getProjectionCursor(session.id);
+    f.store.close();
+    const dbPath = path.join(dataDir, "orchestration.sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.prepare("UPDATE runs SET turn_id=NULL,session_id=NULL WHERE id=?").run(run.id);
+    db.prepare("UPDATE session_runtime SET active_run_id=NULL WHERE session_id=?").run(session.id);
+    db.prepare("UPDATE domain_events SET execution_kind='flow' WHERE run_id=? OR run_id IS NULL").run(run.id);
+    db.close();
+    const store = new SqliteEventStore(dbPath);
+    try {
+      expect(new SessionRuntimeMigration(catalog,store).run({batchSize:1000}).projectedEvents).toBe(0);
+      expect(store.getProjectionCursor(session.id)).toBe(cursor);
+      expect(store.getRun(run.id)).toMatchObject({sessionId:session.id,turnId});
+      expect(store.getSessionRuntime(session.id)?.activeRunId).toBe(run.id);
+      expect(store.listEvents(f.workItem.id).every(event=>event.executionKind===(event.runId ? "agent" : null))).toBe(true);
+    } finally { store.close(); catalog.close(); }
+  });
+
+  it("still checks dispatch evidence for a fully bound run", () => {
+    const f = createFixture();
+    const migration = new SessionRuntimeMigration(f.catalog, f.store);
+    try {
+      migration.run({batchSize:1000});
+      insertDomainEvents(path.join(f.dataDir,"orchestration.sqlite"), [{
+        sequence: 3, workItemId:f.workItem.id, runId:f.run.id, type:"TURN_DISPATCHED",
+        actor:"system", target:"different-turn", payload:{turn_id:"different-turn"},
+      }]);
+      expect(()=>migration.run({batchSize:1000})).toThrow(/Conflicting session turn binding/);
+    } finally { f.store.close(); f.catalog.close(); }
+  });
+
   it.each(["feishu", "telegram"] as const)("keeps the original %s turn across two startups", channel => {
     const catalog = new SessionCatalogStore(":memory:");
     const dbPath = path.join(createDataDir(), "turns.sqlite");

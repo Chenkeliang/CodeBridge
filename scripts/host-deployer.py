@@ -2,11 +2,13 @@
 """Independent localhost deployment supervisor. Run with --config /absolute/config.json."""
 import argparse
 import contextlib
+import copy
 import ctypes
 import datetime
 import fcntl
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import os
@@ -20,6 +22,7 @@ import sqlite3
 import stat
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -43,9 +46,28 @@ class DeployError(Exception):
     pass
 
 
+class BridgeUnavailable(DeployError):
+    """No usable transport to the candidate, distinct from a negative or mismatched acknowledgement."""
+
+
+@contextlib.contextmanager
+def measure(job, name):
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        elapsed = round((time.monotonic() - start) * 1000)
+        stages = job.setdefault("timingsMs", {})
+        stages[name] = stages.get(name, 0) + elapsed
+
+
 ACP_INSTANCE = "acp-instance-v1"
 SLACK_DM = "slack-dm-v1"
 PAIRED_BOTS = "paired-bots-v1"
+WEB_ASSET = re.compile(r"assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8,}\.[a-zA-Z0-9]+")
+WEB_DIST = "apps/web/dist/"
+GROUP_AGENT = "group-agent-v1"
+GROUP_REVIEW = "group-review-v1"
 PAIRED_REVIEW_FILES = {
     "apps/bridge/src/slack-journal.ts", "apps/bridge/src/slack.ts", "apps/bridge/src/bot-accounts.ts",
     "apps/bridge/src/paired-session.ts", "apps/bridge/src/cli.ts", "apps/bridge/src/catalog.ts",
@@ -129,6 +151,21 @@ def atomic(path, value, binary=False):
 
 
 class Adapter:
+    def web_file(self, port, name):
+        # Only public, local static files. No auth headers, cfg requests, or redirects.
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+        try:
+            connection.request("GET", "/workbench/" + name, headers={"Cache-Control": "no-cache"})
+            response = connection.getresponse()
+            if response.status != 200:
+                raise DeployError("Web asset probe failed")
+            return (response.getheader("x-codebridge-runtime"), response.getheader("x-codebridge-web"),
+                    hashlib.sha256(response.read()).hexdigest())
+        except (OSError, http.client.HTTPException):
+            raise DeployError("Web asset unavailable") from None
+        finally:
+            connection.close()
+
     def read_secret(self, service):
         # Never via command(): its stdout is copied into the active build-stage log.
         try:
@@ -187,7 +224,10 @@ class Adapter:
             endpoint = urllib.parse.urlsplit(url)
             target = (endpoint.hostname or "") + (":" + str(endpoint.port) if endpoint.port else "") + endpoint.path
             reason = "HTTP " + str(error.code) if getattr(error, "code", None) else type(error).__name__
-            raise DeployError("HTTP verification or notification failed: " + target + " (" + reason + ")") from None
+            unreachable = (error.code >= 500 if isinstance(error, urllib.error.HTTPError)
+                           else isinstance(error, (OSError, http.client.HTTPException)))
+            failure = BridgeUnavailable if endpoint.path == "/deploy/readiness" and unreachable else DeployError
+            raise failure("HTTP verification or notification failed: " + target + " (" + reason + ")") from None
 
     def sleep(self, seconds):
         time.sleep(seconds)
@@ -218,11 +258,15 @@ class Deployer:
             self.lock_file.close()
             raise DeployError("deployer already running")
         self.mutex = threading.RLock()
+        self._web_reserve = self._backend_reserve = None
+        self._closing = False
         self.state_path = self.root / "state.json"
         self.state = json.loads(self.state_path.read_text()) if self.state_path.exists() else {
             "jobs": {}, "messages": {}, "current": None, "notifications": []}
         if recover:
             self.recover()
+            for name in list(self.state.get("webReserves", {})):
+                self.retire_web_reserve(self.root / name)
 
     def save(self):
         with self.mutex:
@@ -256,29 +300,40 @@ class Deployer:
                     raise DeployError("invalid release id")
                 latest = max((j for j in self.state["jobs"].values() if j.get("operationSource") == "local"),
                              key=lambda j: j["requestedAt"], default=None)
-                current = self.state["jobs"].get(self.state["current"])
+                selected = self.selected_id()
+                current = self.state["jobs"].get(selected)
+                bridge = self.state["jobs"].get(self.state["current"], {})
                 job = self.state["jobs"].get(release_id) if release_id else latest or current
                 if release_id and job is None:
                     raise DeployError("release not found")
                 result = {"state": job["state"] if job else "none",
                         "releaseId": job["id"] if job else None, "commit": job.get("commit") if job else None,
                         "stage": job.get("stage") if job else None, "error": job.get("error") if job else None,
-                        "currentReleaseId": self.state["current"], "currentCommit": current.get("commit") if current else None}
+                        "currentReleaseId": selected, "currentCommit": current.get("commit") if current else None,
+                        "bridgeReleaseId": self.state["current"], "webReleaseId": selected,
+                        "runnerReleaseId": bridge.get("runnerReleaseId"),
+                        "runnerCommit": bridge.get("runnerCommit")}
                 if job and job.get("kind") == "codex-cli":
                     result.update(kind="codex-cli", targetVersion=job["targetVersion"], previousVersion=job.get("previousVersion"))
+                if job:
+                    result.update(self.release_metrics(job))
                 return result
         if peer_uid != 0:
             raise PermissionError("local release changes require macOS administrator authorization")
-        if action not in ("prepare", "cancel", "rollback", "upgrade-codex"):
+        if action not in ("prepare", "prepare-only", "activate", "cancel", "rollback", "upgrade-codex"):
             raise DeployError("unknown local deployment action")
         request_id = request.get("requestId")
         if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
             raise DeployError("local request id is required")
-        if action == "prepare":
+        if action == "activate":
+            if not isinstance(request.get("releaseId"), str) or not request["releaseId"]:
+                raise DeployError("prepared release id required")
+            request = {"action":"publish", "releaseId":request["releaseId"]}
+        if action in ("prepare", "prepare-only"):
             ref = request.get("ref")
             if not isinstance(ref, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", ref):
                 raise DeployError("local publish requires an exact commit hash")
-            request = {"action": "prepare", "ref": ref, "publishAfterPrepare": True}
+            request = {"action": "prepare", "ref": ref, "publishAfterPrepare": action == "prepare"}
         if action == "upgrade-codex":
             version = request.get("version")
             if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
@@ -369,24 +424,38 @@ class Deployer:
                     if job["state"] != "prepared":
                         raise DeployError("最新发布 " + job["id"] + " 尚不可发布：" + MESSAGES.get(job["state"], job["state"]))
                 else:
-                    job = job or self.state["jobs"].get(self.state["current"])
-                    if not job or job["id"] != self.state["current"] or not job.get("previousPlist"):
+                    job = job or self.state["jobs"].get(self.selected_id())
+                    if (not job or job["id"] != self.selected_id()
+                            or not (job.get("previousPlist") or (job.get("lane") == "web" and job.get("previousWebId")))):
                         raise DeployError("only the current release with a known previous version can roll back")
-                    self.require_rollback_readers(job)
+                    if job.get("lane") != "web":
+                        self.require_rollback_readers(job)
                 if not local:
                     job["messageId"] = identity["messageId"]
                     job["operationSource"] = "feishu"
+                job.setdefault("acceptedAt", job["requestedAt"])
                 job["requestedAt"] = time.time()
+                if action == "publish":
+                    job["activationAt"] = job["requestedAt"]
+                if action == "rollback":
+                    job["publishedMetrics"] = {k: job[k] for k in
+                        ("acceptedAt", "preparedAt", "activationAt", "servingAt", "readyAt", "timingsMs") if k in job}
+                    job.pop("activationAt", None)
+                    job["rollbackAcceptedAt"] = job["requestedAt"]
+                    job["timingsMs"] = {}
+                    job.pop("servingAt", None)
+                    job.pop("readyAt", None)
                 job["manualRollback"] = action == "rollback"
                 job["cancelRequested"] = False
-                job.update(state="draining", updatedAt=time.time())
+                web_rollback = job["manualRollback"] and job.get("lane") == "web"
+                job.update(state="rolling_back" if web_rollback else "draining", updatedAt=time.time())
                 launch = self.publish
             if local:
                 job["operationSource"] = "local"
                 self.state.setdefault("localAudit", []).append({
                     "at": time.time(), "peerUid": identity["peerUid"], "serviceUid": os.getuid(),
                     "requestId": identity["requestId"],
-                    "action": "publish" if action == "prepare" else action,
+                    "action": "publish" if action == "prepare" and request.get("publishAfterPrepare") else action,
                     **({"targetVersion": job["targetVersion"]} if job.get("kind") == "codex-cli" else {}),
                     "releaseId": job["id"], "commit": job.get("commit") or job.get("ref"),
                 })
@@ -394,9 +463,15 @@ class Deployer:
                       "state": job["state"] if job else "none"}
             if job:
                 result["releaseId"] = job["id"]
+                if job.get("lane") == "web" and job["state"] == "draining":
+                    result["message"] = "正在核对工作台资源，服务保持在线。"
+                if action == "status":
+                    result.update(self.release_metrics(job))
+                    if job.get("observing") and job.get("servingAt") and job["state"] == "verifying":
+                        result["message"] = "新版本已恢复接单，正在观察服务稳定性。"
                 if action == "upgrade-codex":
                     result.update(kind="codex-cli", targetVersion=job["targetVersion"], message="已受理本机 Codex 升级，可用 status 查询进度。")
-                elif local and action == "prepare":
+                elif local and action == "prepare" and request.get("publishAfterPrepare"):
                     result["message"] = "已受理本机发布，可用 status 查询进度。"
                 elif action == "cancel" and job.get("cancelRequested") and job["state"] != "cancelled":
                     result["message"] = "已收到取消请求，将在安全检查点停止，不会切换服务。"
@@ -426,8 +501,544 @@ class Deployer:
     def git(self, *args):
         return self.a.command([self.c.get("gitPath", "/usr/bin/git"), "-C", str(self.source), *args])
 
+    def selected_id(self):
+        return self.state.get("webCurrent") or self.state["current"]
+
+    def web_only_diff(self, baseline, commit):
+        paths = self.git("diff", "--no-renames", "--name-only", "-z", baseline, commit, "--").decode().split("\0")
+        # A deletion or rename out of the allowed tree must also be considered.
+        return bool(paths[0]) and all(path == "apps/web/index.html" or
+                                     path.startswith(("apps/web/src/", "apps/web/public/"))
+                                     for path in paths if path)
+
+    def plan_web(self, job, package):
+        if package.get("codebridgeWebProtocol") != 1:
+            return
+        job["webProtocol"] = 1
+        runtime = self.state["jobs"].get(self.state["current"], {})
+        current = self.state["jobs"].get(self.selected_id(), {})
+        if (runtime.get("state") != "published" or runtime.get("webProtocol") != 1
+                or current.get("state") != "published"
+                or not self.web_only_diff(current["commit"], job["commit"])):
+            return
+        # A custom directory, disabled Web or old host has no managed Web receipt.
+        if not self.probe_web(current, runtime["id"], optional=True):
+            return
+        job.update(lane="web", runtimeId=runtime["id"], previousWebId=current["id"],
+                   previousCommit=current["commit"], restartRunner=False)
+
+    def probe_web(self, selected, runtime_id, *, optional=False):
+        port = self.c.get("apiPort", 19790)
+        files = selected["hashes"]
+        try:
+            runtime, served, digest = self.a.web_file(port, "")
+        except DeployError:
+            if optional and not self.state.get("webCurrent"):
+                return False
+            raise
+        if optional and runtime is None and not self.state.get("webCurrent"):
+            return False
+        if (runtime != runtime_id or served != selected["id"]
+                or digest != files.get(WEB_DIST + "index.html")):
+            raise DeployError("Web release identity or entry mismatch")
+        # Verify both entry points and an on-demand chunk through the live static route.
+        assets = [f[len(WEB_DIST):] for f in sorted(files) if f.startswith(WEB_DIST)
+                  and WEB_ASSET.fullmatch(f[len(WEB_DIST):])]
+        entries = [s for s in assets if s.startswith("assets/index-") and s.endswith((".js", ".css"))]
+        if not any(s.endswith(".js") for s in entries):
+            raise DeployError("Web entry bundle missing")
+        lazy = next((s for s in assets if s.endswith(".js") and s not in entries), None)
+        for name in entries + ([lazy] if lazy else []):
+            if self.a.web_file(port, name) != (runtime_id, served, files[WEB_DIST + name]):
+                raise DeployError("Web asset mismatch")
+        return True
+
+    def retain_web(self, selected):
+        app = self.root / "releases" / selected["id"] / "app"
+        if str(app) != selected["app"] or app.resolve() != app:
+            raise DeployError("invalid Web release path")
+        directory = self.root / "web" / "assets"
+        if directory.resolve() != directory:
+            raise DeployError("invalid Web asset directory")
+        dist = app / WEB_DIST
+        expected_files = {file for file in selected["hashes"] if file.startswith(WEB_DIST)}
+        if (not dist.is_dir() or dist.resolve() != dist or WEB_DIST + "index.html" not in expected_files
+                or {f.relative_to(app).as_posix() for f in dist.rglob("*") if f.is_symlink() or f.is_file()} != expected_files):
+            raise DeployError("Web inventory changed")
+        for file, expected in selected["hashes"].items():
+            if not file.startswith(WEB_DIST):
+                continue
+            path = app / file
+            if path.resolve() != path or not path.is_file():
+                raise DeployError("invalid Web artifact")
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise DeployError("Web artifact changed")
+            name = file[len(WEB_DIST):]
+            if not WEB_ASSET.fullmatch(name):
+                continue
+            retained = directory / Path(name).name
+            if os.path.lexists(retained):
+                if retained.is_symlink() or not retained.is_file() or retained.read_bytes() != data:
+                    raise DeployError("Web asset name collision")
+            else:
+                atomic(retained, data, True)
+
+    def select_web(self, job, target):
+        runtime = job["runtimeId"]
+        if (runtime != self.state["current"] or self.selected_id() not in (job["id"], job["previousWebId"])
+                or (target["id"] != runtime and target.get("runtimeId") != runtime)):
+            raise DeployError("Web baseline changed")
+        marker = self.root / "web" / (runtime + ".json")
+        if marker.resolve() != marker:
+            raise DeployError("invalid Web selection file")
+        atomic(marker, {"runtimeId": runtime, "id": target["id"]})
+        self.probe_web(target, runtime)
+        if target["id"] == job["id"]:
+            previous = self.state["jobs"][job["previousWebId"]]
+            old_chunk = next((f for f in previous["hashes"] if f.startswith(WEB_DIST)
+                              and f.endswith(".js") and f not in target["hashes"]
+                              and WEB_ASSET.fullmatch(f[len(WEB_DIST):])), None)
+            if old_chunk and self.a.web_file(self.c.get("apiPort", 19790), old_chunk[len(WEB_DIST):]) != (
+                    runtime, target["id"], previous["hashes"][old_chunk]):
+                raise DeployError("Previous Web asset unavailable")
+        self.state["webCurrent"] = target["id"] if target["id"] != runtime else None
+
+    def rollback_web(self, job):
+        try:
+            self.change(job, "rolling_back")
+            previous = self.state["jobs"][job["previousWebId"]]
+            self.retain_web(previous)
+            self.select_web(job, previous)
+            self.finish_release(job, "rolled_back", maintenance=False)
+        except Exception:
+            job["error"] = "Web restore failed; verify the selected Web entry"
+            self.change(job, "recovery_failed")
+        self.notify(job)
+
+    def publish_web(self, job):
+        switched = False
+        try:
+            if job.get("manualRollback"):
+                return self.rollback_web(job)
+            if (self.state["current"] != job["runtimeId"] or self.selected_id() != job["previousWebId"]
+                    or os.path.lexists(self.root / "maintenance.json")
+                    or not self.web_only_diff(job["previousCommit"], job["commit"])):
+                raise DeployError("Web baseline changed; prepare again")
+            previous = self.state["jobs"][job["previousWebId"]]
+            with measure(job, "checkArtifacts"):
+                self.probe_web(previous, job["runtimeId"])
+                self.retain_web(previous)
+                if self.hashes(Path(job["app"])) != job["hashes"]:
+                    raise DeployError("prepared Web files changed")
+            with self.mutex:
+                self.abort(job)
+                self.change(job, "switching")
+                switched = True
+            with measure(job, "switchAndProbeWeb"):
+                self.retain_web(job)
+                self.select_web(job, job)
+            self.finish_release(job, "published", maintenance=False)
+            self.notify(job)
+        except Exception as error:
+            job["error"] = str(error) if isinstance(error, DeployError) else "Web publish failed"
+            if switched:
+                self.rollback_web(job)
+            else:
+                self.change(job, "cancelled" if job.get("cancelRequested") else "failed")
+                self.notify(job)
+
+    @staticmethod
+    def release_metrics(job):
+        return {key: job[key] for key in ("acceptedAt", "preparedAt", "servingAt", "readyAt", "timingsMs", "buildCache", "lane",
+                                          "testCoverage", "testCache", "dependencyCache", "nextWebCache", "observing",
+                                          "publishedMetrics", "rollbackAcceptedAt", "activationAt", "validationReuse", "webBundleFrom", "nextBackendCache")
+                if key in job}
+
+    def finish_release(self, job, state, *, maintenance=True):
+        # Persist the selected version before lifting maintenance, including on crash recovery.
+        job.pop("observing", None)
+        job["stage"] = state
+        self.change(job, state)
+        if maintenance:
+            self.clear_maintenance(job)
+        job["readyAt"] = time.time()
+        if state == "published":
+            job.setdefault("servingAt", job["readyAt"])
+            job.setdefault("timingsMs", {}).setdefault("toServing", round(
+                (job["servingAt"] - job.get("acceptedAt", job["requestedAt"])) * 1000))
+            job["timingsMs"]["activationToServing"] = round((job["servingAt"] - job.get("activationAt", job.get("acceptedAt", job["requestedAt"]))) * 1000)
+        start = job["requestedAt"] if job.get("manualRollback") else job.get("acceptedAt", job["requestedAt"])
+        job.setdefault("timingsMs", {})["total"] = round((job["readyAt"] - start) * 1000)
+        job["timingsMs"]["publish"] = round((job["readyAt"] - job.get("publishStartedAt", job["requestedAt"])) * 1000)
+        self.save()
+
+    def seed_build(self, job, app, package):
+        """Reuse only compiled files from a verified, compatible release, never its live dependencies."""
+        if package.get("scripts", {}).get("build") != "node scripts/build-workspace.mjs":
+            return
+        job["buildCache"] = "cold"
+        # TypeScript rechecks the source contents. Protect the emitting graph, toolchain
+        # and file inventory. Browser sources have no emitted TS artifacts; Vite always builds.
+        key = hashlib.sha256()
+        for field in ("nodePath", "pnpmPath"):
+            binary = Path(self.c[field]).resolve()
+            st = binary.stat()
+            key.update(str((binary, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)).encode())
+        bundle = key.copy()
+        for file in sorted(app.rglob("*")):
+            if not file.is_file():
+                continue
+            name = file.relative_to(app).as_posix()
+            if not name.startswith("apps/bridge/src/"):
+                bundle.update(name.encode() + b"\0" + hashlib.sha256(file.read_bytes()).digest())
+            if (name.startswith(("docs/", "apps/web/src/", "apps/web/public/"))
+                    or name.endswith(".md") or name == "apps/web/index.html"):
+                continue
+            key.update(name.encode() + b"\0")
+            if not re.fullmatch(r"(?:packages/[\w-]+|apps/bridge)/src/.+\.ts", name):
+                key.update(hashlib.sha256(file.read_bytes()).digest())
+        job["buildKey"] = key.hexdigest()
+        job["bundleKey"] = bundle.hexdigest()
+        baseline = self.selected_id() if job.get("lane") == "web" else self.state["current"]
+        previous = self.state["jobs"].get(baseline)
+        if (not previous or previous.get("state") != "published"
+                or previous.get("buildKey") != job["buildKey"]):
+            return
+        old = self.root / "releases" / previous["id"] / "app"
+        if str(old) != previous.get("app") or old.resolve() != old:
+            return
+        hashes = previous.get("hashes", {})
+        compiled = {}
+        for name, expected in hashes.items():
+            if job.get("lane") == "web" and not name.startswith(("packages/core/", "apps/web/")):
+                continue
+            if name != "apps/web/tsconfig.tsbuildinfo" and not re.fullmatch(
+                    r"(?:packages/[\w-]+|apps/bridge)/(?:dist/.+|tsconfig\.tsbuildinfo)", name):
+                continue
+            path = old / name
+            if (".." in path.parts or path.resolve() != path or not path.is_file()
+                    or os.path.lexists(app / name)):
+                return
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != expected:
+                return
+            compiled[name] = data
+        if not compiled or not any(name.endswith(".tsbuildinfo") for name in compiled):
+            return
+        for name, data in compiled.items():
+            dest = app / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("xb") as f:
+                f.write(data)
+            if name.endswith(".tsbuildinfo"):
+                # Commit times may go backwards. Always let TypeScript check source versions.
+                os.utime(dest, (1, 1))
+        job["buildCache"] = "verified"
+
+    WEB_MODULES = ("node_modules", "apps/web/node_modules", "packages/core/node_modules")
+    FROZEN_INSTALL = ("install", "--frozen-lockfile", "--prefer-offline", "--package-import-method=clone-or-copy")
+    WEB_INSTALL = FROZEN_INSTALL + ("--filter", ".", "--filter", "@codebridge/web...")
+
+    @staticmethod
+    def dependency_stamp(base, *, validate_links=True):
+        # This is a one-use, daemon-private install, never a running release or
+        # a candidate's working tree. No application code runs in the reserve.
+        # Detect replacement, writes (including restored mtimes) and new links.
+        stamp = hashlib.sha256()
+        def visit(directory, prefix=""):
+            with os.scandir(directory) as stream:
+                for entry in sorted(stream, key=lambda item: item.name):
+                    meta = entry.stat(follow_symlinks=False)
+                    if meta.st_uid != os.getuid():
+                        raise DeployError("foreign dependency")
+                    name = prefix + entry.name
+                    stamp.update(str((name, meta.st_mode, meta.st_dev, meta.st_ino,
+                                      meta.st_nlink, meta.st_size, meta.st_ctime_ns, meta.st_mtime_ns)).encode())
+                    if stat.S_ISLNK(meta.st_mode):
+                        link = os.readlink(entry.path)
+                        if os.path.isabs(link) or (validate_links and base not in Path(entry.path).resolve().parents):
+                            raise DeployError("external dependency link")
+                        stamp.update(os.fsencode(link))
+                    elif stat.S_ISDIR(meta.st_mode):
+                        visit(entry.path, name + "/")
+                    elif not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                        raise DeployError("shared dependency file")
+        visit(base)
+        return stamp.digest()
+
+    def retire_web_reserve(self, base):
+        # A name alone is not ownership evidence. Never glob user directories
+        # or follow a link, including after an unclean controller shutdown.
+        if base.parent != self.root or not re.fullmatch(r"web-reserve-[a-z0-9_]{8,32}", base.name):
+            return False
+        with self.mutex:
+            identity = self.state.get("webReserves", {}).get(base.name)
+        if not identity:
+            return False
+        try:
+            if os.path.lexists(base):
+                meta = base.lstat()
+                if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid()
+                        or meta.st_mode & 0o077 or identity != [meta.st_dev, meta.st_ino]):
+                    return False
+                shutil.rmtree(base)
+            with self.mutex:
+                self.state["webReserves"].pop(base.name, None)
+                self.save()
+            return True
+        except OSError:
+            return False  # Keep a failed cleanup registered for the next start.
+
+    def close_web_reserve(self):
+        with self.mutex:
+            self._closing = True
+            reserves = (self._web_reserve, self._backend_reserve)
+            self._web_reserve = self._backend_reserve = None
+        for reserve in reserves:
+            if reserve:
+                self.retire_web_reserve(reserve[0])
+
+    def take_web_reserve(self, job, app, *, backend=False):
+        job["dependencyCache"] = "cold"
+        with self.mutex:
+            if backend:
+                reserve, self._backend_reserve = self._backend_reserve, None
+            else:
+                reserve, self._web_reserve = self._web_reserve, None
+        if not reserve:
+            return
+        base, issuer, key, stamp = reserve
+        try:
+            if issuer != (self.state["current"] if backend else job["previousWebId"]) or key != job["buildKey"]:
+                return
+            try:
+                modules = self.WEB_MODULES
+                if backend:
+                    modules = ["node_modules", *(str(p.relative_to(base)) for directory in ("apps", "packages")
+                                               for p in (base / directory).glob("*/node_modules"))]
+                if (base.resolve() != base or self.dependency_stamp(base, validate_links=False) != stamp
+                        or any(not (base / rel).is_dir() or os.path.lexists(app / rel) for rel in modules)):
+                    job["dependencyCache"] = "invalidated"
+                    return
+            except (DeployError, OSError, RuntimeError):
+                job["dependencyCache"] = "invalidated"
+                return
+            # Move, never link. The candidate must still pass a frozen pnpm
+            # install to regenerate command wrappers for its own absolute path.
+            for rel in modules:
+                os.rename(base / rel, app / rel)
+            job["dependencyCache"] = "private"
+        finally:
+            if not self.retire_web_reserve(base):
+                job["dependencyCleanup"] = "deferred"
+
+    def reserve_next_web_install(self, job, *, backend=False):
+        if job.get("state") != "published" or not job.get("webInstall") or not job.get("buildKey"):
+            return
+        start = time.monotonic()
+        slot = old = None
+        outcome = "unmanaged"
+        try:
+            app = Path(job["app"])
+            if not backend and job.get("lane") != "web" and not self.probe_web(job, job["id"], optional=True):
+                return
+            slot = base = Path(tempfile.mkdtemp(prefix="web-reserve-", dir=self.root))
+            meta = base.lstat()
+            with self.mutex:
+                self.state.setdefault("webReserves", {})[base.name] = [meta.st_dev, meta.st_ino]
+                self.save()
+            for name, digest in job["hashes"].items():
+                if not re.fullmatch(r"(?:(?:apps|packages)/[\w-]+/)?package\.json|pnpm-(?:lock|workspace)\.yaml", name):
+                    continue
+                raw = (app / name).read_bytes()
+                if hashlib.sha256(raw).hexdigest() != digest:
+                    raise DeployError("changed workspace manifest")
+                target = base / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
+            # No missing packages may be fetched and no repository hooks or
+            # lifecycle commands may run while preparing a future candidate.
+            adapter = copy.copy(self.a)
+            adapter.log_path = None
+            install = self.FROZEN_INSTALL if backend else self.WEB_INSTALL
+            adapter.command([self.c["pnpmPath"], *install, "--offline", "--ignore-scripts",
+                             "--ignore-pnpmfile"], cwd=str(base))
+            if not all((base / rel).is_dir() for rel in self.WEB_MODULES):
+                raise DeployError("incomplete Web dependencies")
+            stamp = self.dependency_stamp(base)
+            with self.mutex:
+                if (not self._closing and self.selected_id() == job["id"] and job["state"] == "published"
+                        and not any(j["state"] in self.ACTIVE for j in self.state["jobs"].values())):
+                    new = (slot, job["id"], job["buildKey"], stamp)
+                    if backend:
+                        old, self._backend_reserve = self._backend_reserve, new
+                    else:
+                        old, self._web_reserve = self._web_reserve, new
+                    slot = None
+                    outcome = "ready"
+                else:
+                    outcome = "superseded"
+        except Exception as error:
+            # Warming a future release is optional. Its failure cannot enter
+            # this release's rollback path or invalidate a published version.
+            outcome = "unavailable:" + type(error).__name__
+        finally:
+            for unused in (slot, old[0] if old else None):
+                if unused and not self.retire_web_reserve(unused):
+                    outcome = "cleanup_failed"
+            with self.mutex:
+                if job["state"] == "published" and not job.get("manualRollback"):
+                    label = "nextBackend" if backend else "nextWeb"
+                    job[label + "Cache"] = outcome
+                    job.setdefault("timingsMs", {})[label + "Install"] = round((time.monotonic() - start) * 1000)
+                    try:
+                        self.save()
+                    except OSError:
+                        job[label + "Cache"] = "metrics_unsaved"
+
+    def seed_web_bundle(self, job, app):
+        previous = self.state["jobs"].get(self.selected_id(), {})
+        if (job.get("buildCache") != "verified" or not job.get("bundleKey")
+                or previous.get("bundleKey") != job["bundleKey"]
+                or previous.get("state") != "published" or previous.get("test") != "passed"):
+            return False
+        origin = self.root / "releases" / previous["id"] / "app"
+        if origin.resolve() != origin or str(origin) != previous.get("app") or os.path.lexists(app / WEB_DIST):
+            return False
+        expected = {k:v for k,v in previous["hashes"].items() if k.startswith(WEB_DIST)}
+        if WEB_DIST + "index.html" not in expected:
+            return False
+        data = {}
+        for name, digest in expected.items():
+            path = origin / name
+            if ".." in path.parts or path.resolve() != path or not path.is_file():
+                return False
+            data[name] = path.read_bytes()
+            if hashlib.sha256(data[name]).hexdigest() != digest:
+                return False
+        for name, content in data.items():
+            target = app / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as stream:
+                stream.write(content)
+        job["webBundleFrom"] = previous["id"]
+        return True
+
+    def previous_web_tests(self, job):
+        """Trust only the last published Web suite from the same validated toolchain."""
+        prior = self.state["jobs"].get(job.get("previousWebId"), {})
+        if (job.get("buildCache") != "verified" or prior.get("buildKey") != job.get("buildKey")
+                or prior.get("state") != "published" or prior.get("test") != "passed"
+                or not prior.get("webReceiptHash") or prior.get("id") != self.selected_id()):
+            return {}
+        receipt = self.root / "releases" / prior["id"] / "web-verified.json"
+        try:
+            if receipt.resolve() != receipt or not receipt.is_file() or receipt.stat().st_size > 1_000_000:
+                return {}
+            content = receipt.read_bytes()
+            if hashlib.sha256(content).hexdigest() != prior["webReceiptHash"]:
+                return {}
+            data = json.loads(content)
+            if isinstance(data, dict) and isinstance(data.get("fingerprints"), dict):
+                return {"suite": data.get("suite"), "fingerprints": data["fingerprints"]}
+        except (ValueError, OSError, RuntimeError):
+            return {}
+        return {}
+
+    def check_web_tests(self, job, app, previous):
+        file = app.parent / "web-verified.json"
+        if not file.is_file() or file.resolve() != file or file.stat().st_size > 1_000_000:
+            raise DeployError("Web test receipt missing")
+        raw = file.read_bytes()
+        data = json.loads(raw)
+        tests = {p.relative_to(app).as_posix() for p in (app / "apps/web/src").rglob("*.test.*")
+                 if p.is_file() and p.suffix in (".ts", ".tsx")}
+        inputs, ran = data.get("fingerprints"), data.get("selected")
+        if (not isinstance(inputs, dict) or not isinstance(ran, list) or not ran or set(inputs) != tests
+                or not set(ran).issubset(tests) or len(set(ran)) != len(ran)
+                or not re.fullmatch("[0-9a-f]{64}", data.get("suite", ""))
+                or type(data.get("assertions")) is not int or data["assertions"] < len(ran)
+                or type(data.get("elapsedMs")) is not int or data["elapsedMs"] < 0):
+            raise DeployError("invalid Web test receipt")
+        for name in tests.difference(ran):
+            key = inputs[name]
+            if (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key)
+                    or previous.get("suite") != data["suite"] or previous["fingerprints"].get(name) != key):
+                raise DeployError("unverified Web test reuse")
+        job["webReceiptHash"] = hashlib.sha256(raw).hexdigest()
+        job["testCoverage"] = dict(totalFiles=len(tests), executedFiles=len(ran), reusedFiles=len(tests)-len(ran),
+                                   executedAssertions=data["assertions"])
+        job["testCache"] = "verified" if len(ran) < len(tests) else "cold"
+        job["timingsMs"]["test"] = data["elapsedMs"]  # Nested in build, never add these two durations.
+
+    def bridge_checks(self, job, app, files):
+        prior = self.state["jobs"].get(self.state["current"], {})
+        if (not job.get("webBundleFrom") or prior.get("state") != "published"
+                or prior.get("test") != "passed" or prior.get("backendSuite") != job["backendSuite"]
+                or not prior.get("completeSuite")):
+            return []
+        changed = [f for f in files if prior["hashes"].get(f) != files[f]]
+        if not changed or any(not f.startswith("apps/bridge/src/") or f.endswith(".test.ts") for f in changed):
+            return []
+        plan = app.parent / "bridge-input.json"
+        atomic(plan, dict(changes=changed, files=list(files)))
+        try:
+            chosen = json.loads(self.a.command([self.c["nodePath"], "scripts/bridge-release-checks.mjs",
+                                                str(plan)], cwd=str(app), timeout=30))
+            if isinstance(chosen, list) and chosen and all(name in files and name.endswith(".test.ts") for name in chosen):
+                return chosen
+        except (DeployError, ValueError, TypeError):
+            job["testCache"] = "plan_unavailable"
+        return []
+
+    def verification_inputs(self):
+        # An immediate prepare+publish can share the checks in this call only.
+        # A later publish always revalidates the network receipt and live profiles.
+        result = []
+        for name in ("config.yaml", "codex-network-acceptance.json"):
+            file = self.data / name
+            if file.is_symlink():
+                raise DeployError("unexpected verification input link")
+            result.append(hashlib.sha256(file.read_bytes()).digest() if file.exists() else None)
+        return tuple(result)
+
+    def validation_key(self, job):
+        if not job.get("backendSuite") or not (self.data / "config.yaml").is_file():
+            return None
+        try:
+            inputs = self.verification_inputs()
+            binaries = [self.c["nodePath"], self.c["pnpmPath"]]
+            if self.c.get("runnerPlist"):
+                binaries.append(self.c["runnerPlist"])
+            for command, *args in self.runtime_config()["binaries"]:
+                # Package launchers and relative paths can resolve a different
+                # program between prepare and publish. Always probe them again.
+                if not command or Path(command).name in ("npx", "pnpm", "npm", "bunx"):
+                    return None
+                binaries.extend([command, *args])
+            h = hashlib.sha256(json.dumps([job["id"], job["commit"], job["buildKey"],
+                                           self.state.get("current")], sort_keys=True).encode())
+            for value in inputs:
+                h.update(value or b"missing")
+            for name in binaries:
+                path = Path(name)
+                if not path.is_absolute() or not path.is_file():
+                    return None
+                h.update(os.fsencode(path.resolve()) + b"\\0")
+                h.update(hashlib.sha256(path.read_bytes()).digest())
+            return h.hexdigest() if self.verification_inputs() == inputs else None
+        except (OSError, KeyError, ValueError, TypeError, DeployError, subprocess.SubprocessError):
+            return None
+
+    @staticmethod
+    def receipt_key(job):
+        return hashlib.sha256(json.dumps([job["hashes"], job.get("commandEvidence")], sort_keys=True).encode()).hexdigest()
+
     def prepare(self, job):
         try:
+            job.setdefault("acceptedAt", job["requestedAt"])
+            job["lane"] = "full"
             for key in ("nodePath", "pnpmPath"):
                 if not Path(self.c[key]).is_absolute() or not os.access(self.c[key], os.X_OK):
                     raise DeployError("missing executable: " + key)
@@ -440,8 +1051,9 @@ class Deployer:
             commit = self.git("rev-parse", "--verify", ref + "^{commit}").decode().strip()
             app = self.root / "releases" / job["id"] / "app"
             app.mkdir(parents=True)
-            archive = self.git("archive", "--format=tar", commit)
-            with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            with measure(job, "archive"):
+                archive = self.git("archive", "--format=tar", commit)
+            with measure(job, "extract"), tarfile.open(fileobj=io.BytesIO(archive)) as tar:
                 for member in tar.getmembers():
                     destination = (app / member.name).resolve()
                     if app not in destination.parents or member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
@@ -449,38 +1061,121 @@ class Deployer:
                 tar.extractall(app)
             job.update(commit=commit, app=str(app))
             package = json.loads((app / "package.json").read_text())
+            if package.get("codebridgeMaintenanceAck") == 1:
+                job["maintenanceProtocol"] = 1
+            if package.get("codebridgeRunnerReceipt") == 1:
+                job["runnerProtocol"] = 1
             if not all(package.get("scripts", {}).get(k) for k in ("build", "test")):
                 raise DeployError("release requires build and test scripts")
             if not (app / "pnpm-lock.yaml").is_file():
                 raise DeployError("frozen lockfile missing")
-            checks = [("install", "--frozen-lockfile"), ("run", "build"), ("run", "test")]
-            if package.get("scripts", {}).get("check:codex-network"):
-                checks.append(("run", "check:codex-network", "--config", str(self.data / "config.yaml")))
+            self.plan_web(job, package)
+            sources = (self.hashes(app) if job["lane"] != "web" and package.get("codebridgeReleaseChecks") == 1 else {})
+            with measure(job, "cache"):
+                self.seed_build(job, app, package)
+            scripts = package["scripts"]
+            web = job["lane"] == "web"
+            fast = (package.get("codebridgeWebChecks") == 1 and scripts["build"] == "node scripts/build-workspace.mjs"
+                    and scripts["test"] == "vitest run" and not any(scripts.get(k) for k in ("pretest", "posttest", "prebuild", "postbuild")))
+            install = self.FROZEN_INSTALL if fast else ("install", "--frozen-lockfile")
+            if (fast and job.get("webProtocol") == 1 and package.get("packageManager") == "pnpm@10.34.1"
+                    and not any(os.path.lexists(app / name) for name in (".npmrc", ".pnpmfile.cjs", "patches"))):
+                job["webInstall"] = True
+            previous_tests = {}
+            if web and fast:
+                if job.get("webInstall"):
+                    with measure(job, "dependencyCheck"):
+                        self.take_web_reserve(job, app)
+                previous_tests = self.previous_web_tests(job)
+                atomic(app.parent / "web-input.json", previous_tests)
+                checks = [self.WEB_INSTALL,
+                          ("run", "build", "--web", "--verify-web", str(app.parent))]
+            elif web:
+                checks = [install, ("run", "build", "--web"), ("run", "test", "apps/web/src")]
+            else:
+                if job.get("webInstall") and package.get("codebridgeReleaseChecks") == 1:
+                    job["backendInstall"] = True
+                    with measure(job, "dependencyCheck"):
+                        self.take_web_reserve(job, app, backend=True)
+                test = ("run", "test", "--pool=threads", "--minWorkers=1", "--maxWorkers=4") if fast else ("run", "test")
+                build = ("run", "build")
+                if fast and package.get("codebridgeReleaseChecks") == 1 and self.seed_web_bundle(job, app):
+                    build += ("--verified-web",)
+                if fast and sources:
+                    inventory = sorted(f for f in sources if re.fullmatch(r"(?:apps|packages|scripts)/.+\.test\.tsx?", f))
+                    env = {k:os.environ.get(k) for k in ("LANG","TZ","LC_ALL","NODE_ENV","NODE_OPTIONS","CI")}
+                    job["backendSuite"] = hashlib.sha256(json.dumps([job["buildKey"], inventory, env]).encode()).hexdigest()
+                checks = [install, build, test]
+                if scripts.get("check:codex-network"):
+                    checks.append(("run", "check:codex-network", "--config", str(self.data / "config.yaml")))
+            immediate = fast and not web and job["publishAfterPrepare"]
+            checked = ticket = None
             for args in checks:
                 self.abort(job)
                 job["stage"] = "install" if args[0] == "install" else args[1]
+                if job["stage"] == "test" and job.get("backendSuite"):
+                    selected = self.bridge_checks(job, app, sources)
+                    args += (*selected, "--reporter=default", "--reporter=json",
+                             "--outputFile.json=" + str(app.parent / "bridge-results.json"))
                 log_path = app.parent / (job["stage"] + ".log")
                 atomic(log_path, b"", True)
+                if not immediate and job["stage"] == "check:codex-network":
+                    ticket = self.validation_key(job)
+                if immediate and job["stage"] == "check:codex-network":
+                    checked = self.verification_inputs()
                 self.a.log_path = log_path
                 self.save()
                 try:
-                    self.a.command([self.c["pnpmPath"], *args], cwd=str(app))
+                    with measure(job, job["stage"]):
+                        self.a.command([self.c["pnpmPath"], *args], cwd=str(app))
                 finally:
                     self.a.log_path = None
             self.abort(job)
-            if not (app / "apps/bridge/dist/cli.js").is_file():
+            if job.get("backendSuite"):
+                report = json.loads((app.parent / "bridge-results.json").read_bytes())
+                passed = {str(Path(row["name"]).relative_to(app)) for row in report["testResults"]
+                          if row["status"] == "passed" and row["assertionResults"]
+                          and all(a["status"] == "passed" for a in row["assertionResults"])}
+                if not report["success"] or not inventory or passed != set(selected or inventory):
+                    raise DeployError("incomplete backend test coverage")
+                job["completeSuite"] = not selected
+                job["testCoverage"] = dict(totalFiles=len(inventory), executedFiles=len(passed),
+                                           reusedFiles=len(inventory)-len(passed), executedAssertions=report["numPassedTests"])
+                job["testCache"] = "verified" if selected else "cold"
+            if web and fast:
+                self.check_web_tests(job, app, previous_tests)
+            if web and not (app / WEB_DIST / "index.html").is_file():
+                raise DeployError("Web build output missing")
+            if not web and not (app / "apps/bridge/dist/cli.js").is_file():
                 raise DeployError("Bridge build output missing")
-            if package.get("codebridgeCommandProtocol") is not None:
+            if not web and package.get("codebridgeCommandProtocol") is not None:
                 job["stage"] = "command-protocol"
-                job["commandEvidence"] = self.command_evidence(app, package)
-            job["hashes"] = self.hashes(app)
+                if immediate and checked is None:
+                    checked = self.verification_inputs()
+                with measure(job, "protocol"):
+                    job["commandEvidence"] = self.command_evidence(app, package)
+            with measure(job, "seal"):
+                job["hashes"] = self.hashes(app)
+                if any(job["hashes"].get(name) != digest for name, digest in sources.items()):
+                    raise DeployError("candidate source changed during preparation")
+                if job.get("webBundleFrom"):
+                    donor = self.state["jobs"][job["webBundleFrom"]]["hashes"]
+                    if ({k:v for k,v in job["hashes"].items() if k.startswith(WEB_DIST)}
+                            != {k:v for k,v in donor.items() if k.startswith(WEB_DIST)}):
+                        raise DeployError("reused Web bundle changed")
+            if ticket and self.validation_key(job) == ticket:
+                job["validationReceipt"] = [ticket, self.receipt_key(job)]
             job["build"] = job["test"] = "passed"
             job["preparedAt"] = time.time()
+            job["timingsMs"]["prepare"] = round((job["preparedAt"] - job["acceptedAt"]) * 1000)
             atomic(app.parent / "manifest.json", job)
             if job["publishAfterPrepare"]:
                 # Reserve the existing worker without exposing a publishable gap.
                 self.change(job, "draining")
-                self.publish(job)
+                if checked is None:
+                    self.publish(job)
+                else:
+                    self.publish(job, checked=checked)
             else:
                 self.change(job, "prepared")
                 self.notify(job)
@@ -508,17 +1203,38 @@ class Deployer:
             raise DeployError("invalid command protocol evidence") from error
 
     def hashes(self, app):
+        result = {}
         for directory, dirs, files in os.walk(app, followlinks=False):
             dirs[:] = [name for name in dirs if name != "node_modules"]
             for name in dirs + files:
                 path = Path(directory) / name
                 if path.is_symlink() and app not in path.resolve().parents:
                     raise DeployError("release contains an external symlink")
-        return {str(p.relative_to(app)): hashlib.sha256(p.read_bytes()).hexdigest()
-                for p in sorted(app.rglob("*")) if p.is_file() and "node_modules" not in p.relative_to(app).parts}
+            for name in files:
+                path = Path(directory) / name
+                if path.is_file():
+                    result[str(path.relative_to(app))] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return result
+
+    def bridge_acknowledged(self, runtime, marker):
+        url = "http://127.0.0.1:" + str(self.c.get("apiPort", 19790)) + "/deploy/readiness"
+        result = self.a.http(url, self.secret(self.c["runnerToken"]))
+        ack = result.get("maintenanceAck")
+        if (result.get("ok") is not True or result.get("maintenance") is not True
+                or result.get("releaseId") != runtime["id"] or result.get("commit") != runtime["commit"]
+                or not isinstance(ack, dict) or ack.get("releaseId") != marker["releaseId"]
+                or ack.get("nonce") != marker["nonce"] or not isinstance(ack.get("ready"), bool)):
+            raise DeployError("Bridge did not acknowledge this maintenance window")
+        return ack["ready"]
 
     def drain(self, job):
+        runtime = self.state["jobs"].get(self.state["current"], {})
+        acknowledged = runtime.get("maintenanceProtocol") == 1 and job.get("kind") != "codex-cli"
         marker = {"releaseId": job["id"], "since": job["requestedAt"]}
+        if acknowledged:
+            marker["nonce"] = uuid.uuid4().hex
+            if job.get("observing"):
+                marker["recovering"] = True
         if job.get("kind") == "codex-cli":
             staged = self.root / ("maintenance." + job["id"] + ".json")
             atomic(staged, marker)
@@ -541,11 +1257,29 @@ class Deployer:
             self.require_runtime_readers(job.get("app"))
         with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
             active_ids = [row[0] for row in db.execute("SELECT id FROM runs WHERE status = ?", ("running",))]
-        self.a.sleep(max(3, self.c.get("ackGraceSec", 3)))
+        if not acknowledged:
+            self.a.sleep(max(3, self.c.get("ackGraceSec", 3)))
         deadline = time.monotonic() + self.c.get("drainTimeoutSec", 300)
         since = datetime.datetime.fromtimestamp(job["requestedAt"] - 120, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        unavailable_since = None
         while True:
             self.abort(job)
+            ready = not acknowledged
+            if acknowledged:
+                try:
+                    ready = self.bridge_acknowledged(runtime, marker)
+                    unavailable_since = None
+                except BridgeUnavailable:
+                    if not job.get("observing"):
+                        raise
+                    # A crashed candidate cannot acknowledge its own rollback.
+                    # Recheck throughout a legacy grace window and still require
+                    # empty durable queues and a positive, idle Runner receipt.
+                    if unavailable_since is None:
+                        unavailable_since = time.monotonic()
+                    ready = time.monotonic() - unavailable_since >= max(3, self.c.get("ackGraceSec", 3))
+            # Read durable work *after* sealing ingress. A callback can have
+            # handed its Run to SQLite just before the Bridge answered.
             db_path = self.data / "orchestration.sqlite"
             if not db_path.is_file():
                 raise DeployError("orchestration database missing")
@@ -570,16 +1304,22 @@ class Deployer:
             for journal in journals:
                 with read_state(journal) as db:
                     pending += bool(db.execute("SELECT 1 FROM inbox WHERE state='sending' LIMIT 1").fetchone())
-            if running == 0 and pending == 0:
-                if not job.get("commandEvidence") and job.get("kind") != "codex-cli":
+            if running == 0 and pending == 0 and ready:
+                if not acknowledged and not job.get("commandEvidence") and job.get("kind") != "codex-cli":
                     return
-                token = self.secret(self.c["runnerToken"])
-                runner = self.a.http(self.c.get("runnerUrl", "http://127.0.0.1:19789").rstrip("/") + "/health", token)
-                if runner.get("activeCompactions", 0) == 0:
+                runner = self.runner_health()
+                if acknowledged:
+                    for key in ("activeCompactions", "activeRunRequests"):
+                        if type(runner.get(key)) is not int or runner[key] < 0:
+                            raise DeployError("Runner activity receipt missing")
+                if (runner.get("ok") is True and runner.get("activeCompactions", 0) == 0
+                        and runner.get("activeRunRequests", 0) == 0):
+                    if acknowledged and json.loads((self.root / "maintenance.json").read_bytes()) != marker:
+                        raise DeployError("maintenance window changed while draining")
                     return
             if time.monotonic() >= deadline:
                 raise DeployError("drain timed out; no services were switched")
-            self.a.sleep(1)
+            self.a.sleep(0.2 if acknowledged and not running and not pending else 1)
 
     def service(self, kind="bridge"):
         return "gui/" + str(os.getuid()) + "/" + self.c.get(kind + "Label", "com.codebridge." + kind)
@@ -728,7 +1468,28 @@ class Deployer:
             raise DeployError("Runner not ready")
         return initial_slack
 
-    def verify(self, release_id=None, commit=None, *, bootstrap=None):
+    def observe_serving_release(self, job):
+        # First persist rollback intent. A crash after unlinking the marker must
+        # drain the newly admitted work before attempting a rollback.
+        file = self.root / "maintenance.json"
+        marker = json.loads(file.read_bytes())
+        if (marker.get("releaseId") != job["id"] or not marker.get("nonce")
+                or not self.bridge_acknowledged(job, marker)):
+            raise DeployError("candidate maintenance acknowledgement pending")
+        self.verify_runner(job)
+        with self.mutex:
+            job.update(observing=True, stage="observing")
+            self.state["current"] = job["id"]
+            self.state["webCurrent"] = None
+            self.save()
+            self.clear_maintenance(job)
+            job["servingAt"] = time.time()
+            start = job.get("acceptedAt", job["requestedAt"])
+            job.setdefault("timingsMs", {})["toServing"] = round((job["servingAt"] - start) * 1000)
+            self.save()
+
+    def verify(self, release_id=None, commit=None, *, bootstrap=None, snapshot=False, candidate=None):
+        duration = 0 if snapshot else self.c.get("stabilitySec", 10)
         deadline = time.monotonic() + self.c.get("readinessTimeoutSec", 90)
         stable_since, previous_pid = None, None
         last_error = "no successful health sample"
@@ -742,13 +1503,22 @@ class Deployer:
                 if not bridge_pid or not runner_pid:
                     raise DeployError("Bridge PID missing")
                 if pid != previous_pid:
+                    if candidate and candidate.get("observing"):
+                        raise DeployError("release processes changed during observation")
                     stable_since, previous_pid = time.monotonic(), pid
-                if time.monotonic() - stable_since >= self.c.get("stabilitySec", 10):
+                elapsed = time.monotonic() - stable_since
+                if candidate and duration > 2 and not candidate.get("observing") and elapsed >= 2:
+                    self.observe_serving_release(candidate)
+                    stable_since = time.monotonic()
+                    deadline = max(deadline, stable_since + duration + 2)
+                elif elapsed >= duration:
                     if bootstrap is not None:
                         bootstrap.update(observed)
                     return initial_slack
-                last_error = "processes did not remain stable for " + str(self.c.get("stabilitySec", 10)) + " seconds"
+                last_error = "processes did not remain stable for " + str(duration) + " seconds"
             except DeployError as error:
+                if candidate and candidate.get("observing"):
+                    raise
                 last_error = str(error)
                 stable_since, previous_pid = None, None
             self.a.sleep(0.5)
@@ -790,6 +1560,7 @@ class Deployer:
         """
         file = self.data / "config.yaml"
         if not file.exists() and not file.is_symlink():
+            self._config_cache = None
             return {}
         if file.is_symlink() or not file.is_file():
             raise DeployError("runtime configuration is not a regular file")
@@ -798,8 +1569,17 @@ class Deployer:
         if not directory:
             raise DeployError("cannot identify active Bridge for runtime configuration")
         parser = Path(directory) / "packages/core/node_modules/yaml"
+        # Parse exactly the bytes fingerprinted here. The installed YAML module
+        # can change across releases even when config.yaml has not changed.
+        source = file.read_bytes()
+        key = (directory, parser.resolve(strict=True), hashlib.sha256((parser / "package.json").read_bytes()).digest(),
+               hashlib.sha256(source).digest())
+        cache = getattr(self, "_config_cache", None)
+        if cache and cache[0] == key:
+            return cache[1]
+        self._config_cache = None
         script = """
-          const doc = require(process.argv[1]).parse(require('node:fs').readFileSync(process.argv[2], 'utf8')) ?? {};
+          const doc = require(process.argv[1]).parse(require('node:fs').readFileSync(0, 'utf8')) ?? {};
           if (typeof doc !== 'object' || Array.isArray(doc) ||
               (doc.slack !== undefined && typeof doc.slack?.enabled !== 'boolean' && doc.slack?.enabled !== undefined))
             throw Error('unknown config');
@@ -810,11 +1590,13 @@ class Deployer:
             return {channel:'bot-'+b.provider+'-'+b.id, agentId:b.agentId, enabled:b.enabled===true};
           });
           process.stdout.write(JSON.stringify({
+            binaries:Object.values(doc.backends ?? {}).filter(b=>['claude-code','codex'].includes(b?.type))
+              .map(b=>[b.acpCommand ?? null, ...(b.acpArgs ?? []).filter(x=>/[.][cm]?js$/.test(x))]),
             bots, legacy:Object.keys(doc.backends ?? {}), defaultAgent:doc.defaultAgent,
             slack:doc.slack?.enabled === true, slackAgent:doc.slack?.agentId
           }));
         """
-        result = subprocess.run([self.c["nodePath"], "-e", script, str(parser), str(file)],
+        result = subprocess.run([self.c["nodePath"], "-e", script, str(parser)], input=source,
                                 cwd=self.root, env={"PATH": "/usr/bin:/bin"},
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10)
         config = json.loads(result.stdout)
@@ -822,6 +1604,7 @@ class Deployer:
         if (len(bots) > 32 or any(not BOT_CHANNEL.fullmatch(b["channel"]) for b in bots)
                 or len({b["channel"].split("-", 2)[2] for b in bots}) != len(bots)):
             raise DeployError("invalid bot addresses")
+        self._config_cache = (key, config)
         return config
 
     def required_runtime_features(self):
@@ -838,6 +1621,25 @@ class Deployer:
                 required.add(ACP_INSTANCE)
             agent(task.get("agentId"))
 
+        # Older readers would add group defaults back to restricted members.
+        groups = self.data / "group-grants.sqlite"
+        if groups.exists() or groups.is_symlink():
+            with read_state(groups) as db:
+                if columns(db, "grants"):
+                    for (payload,) in db.execute("SELECT body FROM grants"):
+                        policy = json.loads(payload)
+                        if policy.get("agents"):
+                            required.add(GROUP_AGENT)
+                        if (any(key in policy for key in ("accessRequestDelivery", "requestableReads", "ownerWriteRequests", "readLeases"))
+                                or any("expiresAt" in entry for grants in policy.get("userAllows", {}).values() for entry in grants)):
+                            required.add(GROUP_REVIEW)
+                if columns(db, "proposal_journal"):
+                    for (payload,) in db.execute("SELECT body FROM proposal_journal"):
+                        # Historical journals also contain bare state strings.
+                        if any(isinstance(row, dict) and (row.get("accessReview") or (row.get("processing") or {}).get("direct"))
+                               and row.get("state") in ("pending", "executing", "unknown", "verify_pending")
+                               for row in json.loads(payload).values()):
+                            required.add(GROUP_REVIEW)
         for bot in config.get("bots", []):
             # A pre-feature writer can strip even a paused account on the next save.
             required.add(PAIRED_BOTS)
@@ -1070,7 +1872,68 @@ class Deployer:
             if len(rows) > 1 or (rows and json.loads(rows[0][0]) != original):
                 raise DeployError("approval state changed since migration; reconcile proposals before rollback")
 
-    def review_schema_change(self, job, baseline, changes, ddl):
+    @staticmethod
+    def scan_session_data(db, expected_hash):
+        objects = db.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+        expected = {("trigger", "cb_" + name) for name in
+                    ("events_insert", "events_update", "runs_insert", "runs_update", "runs_delete")}
+        expected.update({("index", "runs_missing_flow"), ("index", "session_turns_missing_kind"),
+                         ("index", "session_block_flows")})
+        if (db.execute("PRAGMA user_version").fetchone() != (1,)
+                or not expected.issubset({row[:2] for row in objects})
+                or hashlib.sha256(json.dumps(objects).encode()).hexdigest() != expected_hash
+                or db.execute("PRAGMA quick_check").fetchone() != ("ok",)
+                # Some SQLite versions skip CHECK constraints on a read-only connection.
+                # Validate the repaired invariants on this one upgrade, never on each boot.
+                or db.execute("""SELECT 1 FROM runs WHERE execution_kind IS NULL OR execution_kind NOT IN ('agent','flow')
+                    OR (workflow_revision IS NOT NULL AND execution_kind IS NOT 'flow') LIMIT 1""").fetchone()
+                or db.execute("""SELECT 1 FROM domain_events e LEFT JOIN runs r ON r.id=e.run_id
+                    WHERE e.execution_kind IS NOT r.execution_kind LIMIT 1""").fetchone()
+                or db.execute("""SELECT 1 FROM session_turns
+                    WHERE json_extract(message_json,'$.executionKind') IS NULL LIMIT 1""").fetchone()):
+            raise DeployError("session repair does not match reviewed schema")
+
+    def session_preflight(self, job, stack):
+        path = self.root / "reviews" / (job["commit"] + ".json")
+        if not os.path.lexists(path):
+            return None
+        _, review = self.review_document(job["commit"])
+        if review["scope"] != "applied-session-repair-v1":
+            return None
+        file = self.data / "orchestration.sqlite"
+        identity = file.lstat()
+        db = stack.enter_context(read_state(file))
+        db.rollback()
+        guard = dict(db=db, file=file, identity=identity, schema=review["schemaHash"])
+        self.refresh_session_scan(guard)
+        return guard
+
+    def refresh_session_scan(self, guard, *, final=False):
+        # data_version is local to one connection. Never compare two handles
+        # or retain a read transaction during drain (it would pin a WAL snapshot).
+        db = guard["db"]
+        if not os.path.samestat(guard["identity"], guard["file"].lstat()):
+            raise DeployError("session database replaced during verification")
+        version = db.execute("PRAGMA data_version").fetchone()
+        if guard.get("version") == version:
+            if final:
+                schema = db.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+                if (hashlib.sha256(json.dumps(schema).encode()).hexdigest() != guard["schema"]
+                        or db.execute("PRAGMA data_version").fetchone() != version):
+                    raise DeployError("session schema changed at switch")
+            return
+        if final:
+            raise DeployError("session data changed at switch; revalidate before retrying")
+        db.execute("BEGIN")
+        try:
+            self.scan_session_data(db, guard["schema"])
+        finally:
+            db.rollback()
+        # A concurrent commit invalidates this scan. After drain the caller
+        # either gets a stable pass or aborts the switch.
+        guard["version"] = version
+
+    def review_schema_change(self, job, baseline, changes, ddl, guard=None):
         failure = "database schema change requires a separately reviewed migration"
         path, review = self.review_document(job["commit"])
         hashes = review.get("sourceHashes")
@@ -1081,7 +1944,16 @@ class Deployer:
         scope = review["scope"]
         historic = scope in ("applied-proposal-journal-v1", "applied-temporary-agents-v1")
         journal = "apps/bridge/src/slack-journal.ts"
-        if scope == "new-paired-journals-v1":
+        if scope == "applied-session-repair-v1":
+            schema = "packages/work-items/src/session-schema.ts"
+            if (ddl_files != {schema} or set(hashes) != {schema, "packages/work-items/src/index.ts",
+                                                          "apps/bridge/src/session-runtime-migration.ts"}
+                    or review.get("database") != "orchestration.sqlite"
+                    or any(re.search(r"\b(?:TABLE|DROP|ALTER)\b", line, re.I) or not re.match(r"^\+\s*(CREATE (?:INDEX|TRIGGER) IF NOT EXISTS |"
+                                        r'if \(!version\) database.exec\("PRAGMA user_version = 1"\);$)', line)
+                           for _, line in ddl)):
+                raise DeployError(failure)
+        elif scope == "new-paired-journals-v1":
             if (ddl_files != {journal} or set(hashes) != PAIRED_REVIEW_FILES or
                     "database" in review or "databases" in review):
                 raise DeployError(failure)
@@ -1097,6 +1969,16 @@ class Deployer:
             if hashlib.sha256(content).hexdigest() != digest:
                 raise DeployError(failure)
             sources[name] = content.decode()
+        if scope == "applied-session-repair-v1":
+            if guard is None:
+                with read_state(self.data / "orchestration.sqlite") as db:
+                    self.scan_session_data(db, review.get("schemaHash"))
+            else:
+                if guard["schema"] != review.get("schemaHash"):
+                    raise DeployError("session approval changed")
+                self.refresh_session_scan(guard, final=True)
+            job["appliedSessionRepairReview"] = str(path)
+            return
         if historic:
             return self.check_historic_schema(job, review, path, sources, ddl)
         # Fresh files only. A removed table or even one non-idempotent operation
@@ -1140,7 +2022,73 @@ class Deployer:
         approved = {"databases": databases} if multiple else {"database": databases[0]}
         job["reviewedDatabaseInitialization"] = {**approved, "receipt": str(path)}
 
-    def compatible(self, job, old):
+    def runner_health(self):
+        url = self.c.get("runnerUrl", "http://127.0.0.1:19789").rstrip("/")
+        return self.a.http(url + "/health", self.secret(self.c["runnerToken"]))
+
+    def verify_runner(self, job):
+        if not job.get("commandEvidence"):
+            return
+        runner = self.runner_health()
+        if (runner.get("ok") is not True
+                or runner.get("releaseId") != job.get("runnerReleaseId", job["id"])
+                or runner.get("commit") != job.get("runnerCommit", job["commit"])
+                or runner.get("commandProtocol") != job["commandEvidence"]["protocol"]
+                or (job.get("runnerEvidenceDigest") and
+                    runner.get("commandEvidenceDigest") != job["runnerEvidenceDigest"])):
+            raise DeployError("Runner command protocol or release identity mismatch")
+
+    def runner_launch_hash(self, runner):
+        binary = Path(self.c["nodePath"]).resolve()
+        info = binary.stat()
+        identity = (binary, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        return hashlib.sha256(plistlib.dumps(runner) + str(identity).encode()).hexdigest()
+
+    def can_retain_runner(self, job, runner, directory):
+        # Compare to the running Runner, which can predate several Bridge releases.
+        env = runner.get("EnvironmentVariables", {})
+        release = env.get("CODEBRIDGE_RELEASE_ID")
+        commit = env.get("CODEBRIDGE_RELEASE_COMMIT")
+        proof = env.get("CODEBRIDGE_COMMAND_EVIDENCE")
+        current = self.state["jobs"].get(self.state["current"], {})
+        installed = self.state["jobs"].get(release, {})
+        if (not release or not commit or not isinstance(proof, str)
+                or release != current.get("runnerReleaseId") or commit != current.get("runnerCommit")
+                or installed.get("state") != "published" or installed.get("commit") != commit
+                or installed.get("app") != str(directory) or directory != self.root / "releases" / release / "app"
+                or installed.get("commandEvidence") != job["commandEvidence"]
+                or installed.get("runnerConfigHash") != job["runnerConfigHash"]
+                or runner["ProgramArguments"][0] != self.c["nodePath"]
+                or installed.get("runnerLaunchHash") != self.runner_launch_hash(runner)
+                or hashlib.sha256(proof.encode()).hexdigest() != job["runnerEvidenceDigest"]):
+            return False
+        try:
+            paths = self.git("diff", "--no-renames", "--name-only", "-z", commit, job["commit"], "--").decode()
+        except (DeployError, UnicodeDecodeError):
+            # A previous Runner commit may be absent after a reviewed source history rebuild.
+            # The primary Bridge diff and schema review are mandatory and already ran above.
+            return False
+        allowed = ("apps/bridge/src/", "apps/web/src/", "apps/web/public/", "docs/")
+        if any(name and not (name.startswith(allowed) or name in (
+                "apps/web/index.html", "CHANGELOG.md", "README.md", "README.zh-CN.md"))
+               for name in paths.split("\0")):
+            return False
+        def assets(release_job):
+            return {file: digest for file, digest in release_job.get("hashes", {}).items()
+                    if file.startswith("packages/") and "/dist/" in file and file.endswith((".js", ".json"))}
+        old = assets(installed)
+        if "packages/runner-host/dist/cli.js" not in old or old != assets(job):
+            return False
+        for name, digest in old.items():
+            path = directory / name
+            if path.resolve() != path or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                return False
+        live = self.runner_health()
+        return (live.get("ok") is True and live.get("releaseId") == release and live.get("commit") == commit
+                and live.get("commandProtocol") == job["commandEvidence"]["protocol"]
+                and live.get("commandEvidenceDigest") == job["runnerEvidenceDigest"])
+
+    def compatible(self, job, old, guard=None):
         self.check_initial_channels(job, old)
         env = old.get("EnvironmentVariables", {})
         baseline = env.get("CODEBRIDGE_RELEASE_COMMIT")
@@ -1187,15 +2135,20 @@ class Deployer:
         for line in patch.splitlines():
             if line.startswith("+++ b/"):
                 current_file = line[6:]
-            elif line.startswith(("+", "-")) and not line.startswith(("+++", "---")) and re.search(r"\b(CREATE|ALTER|DROP)\s+TABLE\b", line, re.I):
-                ddl.append((current_file, line))
+            elif line.startswith(("+", "-")) and not line.startswith(("+++", "---")):
+                if (re.search(r"\b(CREATE|ALTER|DROP)\s+TABLE\b", line, re.I)
+                        or (current_file == "packages/work-items/src/session-schema.ts"
+                            and re.search(r"\b(?:(?:CREATE|DROP)\s+(?:UNIQUE\s+)?(?:INDEX|TRIGGER)\b|"
+                                          r"PRAGMA\s+user_version\s*=)", line, re.I))):
+                    ddl.append((current_file, line))
         if ddl:
-            self.review_schema_change(job, baseline, changes, ddl)
+            self.review_schema_change(job, baseline, changes, ddl, guard)
         self.require_task_features(job.get("app"))
         bridge_only = ("apps/bridge/", "apps/web/", "packages/channel-feishu/", "packages/run-executor/",
                        "packages/session-coordinator/", "packages/work-items/", "docs/", "scripts/")
         job["restartRunner"] = any(not (name.endswith(".md") or name.startswith(bridge_only))
                                    or name.endswith("package.json") for name in changes)
+        frozen = False
         if self.c.get("runnerPlist"):
             runner = plistlib.loads(Path(self.c["runnerPlist"]).read_bytes())
             args = runner.get("ProgramArguments", [])
@@ -1211,30 +2164,64 @@ class Deployer:
             if not frozen:
                 job["restartRunner"] = True
         if job.get("commandEvidence"):
-            job["restartRunner"] = True
+            raw = json.dumps(job["commandEvidence"], separators=(",", ":"))
+            cfg = self.data / "config.yaml"
+            job["runnerConfigHash"] = hashlib.sha256(cfg.read_bytes()).hexdigest() if cfg.is_file() else "absent"
+            if job.get("runnerProtocol") == 1:
+                job["runnerEvidenceDigest"] = hashlib.sha256(raw.encode()).hexdigest()
+            job["restartRunner"] = not (frozen and job.get("runnerEvidenceDigest")
+                                         and self.can_retain_runner(job, runner, directory))
+            if not job["restartRunner"]:
+                job["lane"] = "bridge"
+        if job["restartRunner"] and job.get("id"):
+            job.update(runnerReleaseId=job["id"], runnerCommit=job["commit"])
+        elif frozen:
+            env = runner.get("EnvironmentVariables", {})
+            job.update(runnerReleaseId=env.get("CODEBRIDGE_RELEASE_ID"), runnerCommit=env.get("CODEBRIDGE_RELEASE_COMMIT"))
         if job["restartRunner"] and not self.c.get("runnerPlist"):
             raise DeployError("Runner restart requires runnerPlist configuration")
         self.require_runtime_readers(job.get("app"), None if job["restartRunner"] or not self.c.get("runnerPlist") else directory)
 
-    def publish(self, job):
+    def publish(self, job, *, checked=None):
+        job["publishStartedAt"] = time.time()
+        if job.get("lane") == "web":
+            self.publish_web(job)
+            self.reserve_next_web_install(job)
+            return
+        stack = contextlib.ExitStack()
+        guard = None
         switched = False
         try:
             if not job.get("manualRollback"):
                 package_path = Path(job["app"]) / "package.json"
                 package = json.loads(package_path.read_text()) if package_path.is_file() else {}
-                if package.get("scripts", {}).get("check:codex-network"):
-                    self.a.command([self.c["pnpmPath"], "run", "check:codex-network", "--config",
-                                    str(self.data / "config.yaml")], cwd=job["app"])
+                app = Path(job["app"])
                 current = self.state["jobs"].get(self.state["current"], {})
                 if current.get("commandEvidence") and package.get("codebridgeCommandProtocol") is None:
                     raise DeployError("candidate removes an installed command protocol")
+                cached = job.get("validationReceipt")
+                age = time.time() - job.get("preparedAt", 0)
+                if checked is None and cached and 0 <= age < 120:
+                    key = self.validation_key(job)
+                    if key and cached == [key, self.receipt_key(job)]:
+                        checked = self.verification_inputs()
+                        job["validationReuse"] = True
+                if checked is not None and self.verification_inputs() != checked:
+                    raise DeployError("verification inputs changed during preparation")
+                if checked is None and (package.get("codebridgeCommandProtocol") is not None
+                                        or package.get("scripts", {}).get("check:codex-network")):
+                    with measure(job, "recheckArtifacts"):
+                        if self.hashes(app) != job["hashes"]:
+                            raise DeployError("prepared release files changed")
+                if checked is None and package.get("scripts", {}).get("check:codex-network"):
+                    with measure(job, "recheckNetwork"):
+                        self.a.command([self.c["pnpmPath"], "run", "check:codex-network", "--config",
+                                        str(self.data / "config.yaml")], cwd=job["app"])
                 if package.get("codebridgeCommandProtocol") is not None:
                     prepared = job.get("commandEvidence")
-                    app = Path(job["app"])
-                    if self.hashes(app) != job["hashes"]:
-                        raise DeployError("prepared release files changed")
-                    if not prepared or self.command_evidence(app, package) != prepared:
-                        raise DeployError("command protocol evidence missing or changed after preparation")
+                    with measure(job, "recheckProtocol"):
+                        if not prepared or (checked is None and self.command_evidence(app, package) != prepared):
+                            raise DeployError("command protocol evidence missing or changed after preparation")
                     for field in ("codexProfiles", "claudeProfiles"):
                         old_profiles = current.get("commandEvidence", {}).get(field, {})
                         if not set(old_profiles).issubset(prepared.get(field, {})):
@@ -1242,11 +2229,20 @@ class Deployer:
             if not job.get("manualRollback"):
                 current = self.state["jobs"].get(self.state["current"], {})
                 observed = {}
-                initial_slack = self.verify(current.get("id"), current.get("commit"), bootstrap=observed)
+                with measure(job, "verifyPrevious"):
+                    fast_ack = current.get("maintenanceProtocol") == 1 and job.get("maintenanceProtocol") == 1
+                    initial_slack = self.verify(current.get("id"), current.get("commit"), bootstrap=observed,
+                                                snapshot=fast_ack)
                 if isinstance(initial_slack, bool):
                     job.update(observed, initialSlack=initial_slack)
                     self.check_initial_channels(job, plistlib.loads(Path(self.c["bridgePlist"]).read_bytes()))
-            self.drain(job)
+                with measure(job, "preflightDatabase"):
+                    guard = self.session_preflight(job, stack)
+            with measure(job, "drain"):
+                self.drain(job)
+            if guard:
+                with measure(job, "recheckDatabase"):
+                    self.refresh_session_scan(guard)
             with self.mutex:
                 self.abort(job)
                 manual_rollback = bool(job.get("manualRollback"))
@@ -1258,16 +2254,27 @@ class Deployer:
             with self.mutex:
                 self.abort(job)
                 app = Path(job["app"])
-                if self.hashes(app) != job["hashes"]:
-                    raise DeployError("prepared release files changed")
+                with measure(job, "checkArtifacts"):
+                    if self.hashes(app) != job["hashes"]:
+                        raise DeployError("prepared release files changed")
+                    if checked is not None and self.verification_inputs() != checked:
+                        raise DeployError("verification inputs changed while draining")
+                    if job.get("validationReuse") and (not 0 <= time.time() - job["preparedAt"] < 120
+                            or self.validation_key(job) != cached[0]):
+                        raise DeployError("prepared validation expired or changed while draining")
                 plist_path = Path(self.c["bridgePlist"])
                 old_bytes = plist_path.read_bytes()
                 old = plistlib.loads(old_bytes)
-                self.compatible(job, old)
+                with measure(job, "compatibility"):
+                    if guard:
+                        self.compatible(job, old, guard)
+                    else:
+                        self.compatible(job, old)
                 backup = self.root / "releases" / job["id"] / "previous.plist"
                 atomic(backup, old_bytes, True)
                 job["previousPlist"] = str(backup)
                 job["previousReleaseId"] = self.state["current"]
+                job["previousWebId"] = self.state.get("webCurrent")
                 job["previousCommit"] = old.get("EnvironmentVariables", {}).get("CODEBRIDGE_RELEASE_COMMIT")
                 if job["restartRunner"]:
                     runner_bytes = Path(self.c["runnerPlist"]).read_bytes()
@@ -1285,6 +2292,7 @@ class Deployer:
                     runner_new["EnvironmentVariables"].pop("CODEBRIDGE_COMMAND_EVIDENCE", None)
                     if job.get("commandEvidence"):
                         runner_new["EnvironmentVariables"]["CODEBRIDGE_COMMAND_EVIDENCE"] = json.dumps(job["commandEvidence"], separators=(",", ":"))
+                    job["runnerLaunchHash"] = self.runner_launch_hash(runner_new)
                 self.change(job, "switching")
                 switched = True
                 if job["restartRunner"]:
@@ -1293,21 +2301,24 @@ class Deployer:
                 new["ProgramArguments"] = [self.c["nodePath"], str(app / "apps/bridge/dist/cli.js"), "start", "--data-dir", str(self.data)]
                 new["WorkingDirectory"] = str(app)
                 new["EnvironmentVariables"] = dict(old.get("EnvironmentVariables", {}), CODEBRIDGE_RELEASE_ID=job["id"], CODEBRIDGE_RELEASE_COMMIT=job["commit"])
+                if job.get("webProtocol") == 1:
+                    new["EnvironmentVariables"]["CODEBRIDGE_WEB_ROOT"] = str(self.root)
+                else:
+                    new["EnvironmentVariables"].pop("CODEBRIDGE_WEB_ROOT", None)
                 atomic(plist_path, plistlib.dumps(new), True)
             if job.get("restartRunner"):
-                self.restart("runner")
-            self.restart()
+                with measure(job, "restartRunner"):
+                    self.restart("runner")
+            with measure(job, "restartBridge"):
+                self.restart()
             self.change(job, "verifying")
-            self.verify(job["id"], job["commit"])
-            if job.get("commandEvidence"):
-                token = self.secret(self.c["runnerToken"])
-                runner = self.a.http(self.c.get("runnerUrl", "http://127.0.0.1:19789").rstrip("/") + "/health", token)
-                if (runner.get("releaseId") != job["id"] or runner.get("commit") != job["commit"]
-                        or runner.get("commandProtocol") != job["commandEvidence"]["protocol"]):
-                    raise DeployError("Runner command protocol or release identity mismatch")
-            self.state["current"] = job["id"]
-            self.change(job, "published")
-            self.clear_maintenance()
+            with measure(job, "verifyCandidate"):
+                self.verify(job["id"], job["commit"], candidate=job if fast_ack else None)
+            self.verify_runner(job)
+            with self.mutex:
+                self.state["current"] = job["id"]
+                self.state["webCurrent"] = None
+                self.finish_release(job, "published", maintenance=not job.get("observing"))
             self.notify(job)
         except Exception as error:
             job["error"] = str(error) if isinstance(error, DeployError) else "publish failed"
@@ -1317,6 +2328,11 @@ class Deployer:
                 self.change(job, "cancelled" if job.get("cancelRequested") else "failed")
                 self.clear_maintenance()
                 self.notify(job)
+        finally:
+            stack.close()
+        self.reserve_next_web_install(job)
+        if job.get("backendInstall"):
+            self.reserve_next_web_install(job, backend=True)
 
     def health_status(self):
         probe_ready = False
@@ -1330,7 +2346,7 @@ class Deployer:
                 probe_ready = False
         with self.mutex:
             return {"ok": True, "active": any(j["state"] in self.ACTIVE for j in self.state["jobs"].values()),
-                    "pid": os.getpid(), "currentReleaseId": self.state["current"], "codexUpgrade": probe_ready}
+                    "pid": os.getpid(), "currentReleaseId": self.selected_id(), "codexUpgrade": probe_ready}
 
     def clear_maintenance(self, job=None):
         marker = self.root / "maintenance.json"
@@ -1582,14 +2598,24 @@ class Deployer:
         self.notify(job)
 
     def rollback(self, job):
+        if job.get("lane") == "web":
+            return self.rollback_web(job)
         try:
+            if job.get("observing"):
+                marker = self.root / "maintenance.json"
+                if os.path.lexists(marker) and (marker.is_symlink() or json.loads(marker.read_bytes()).get("releaseId") != job["id"]):
+                    raise DeployError("maintenance belongs to another operation")
+                with measure(job, "rollbackDrain"):
+                    self.drain(job)
+                job.pop("observing")
             self.require_rollback_readers(job)
         except Exception as error:
             marker = self.root / "maintenance.json"
             if not marker.exists():
                 atomic(marker, {"releaseId": job["id"], "since": time.time()})
             detail = str(error) if isinstance(error, DeployError) else "cannot verify previous readers"
-            job["error"] = "rollback blocked by reader compatibility; maintenance remains enabled: " + detail
+            reason = "pending work" if job.get("observing") else "reader compatibility"
+            job["error"] = "rollback blocked by " + reason + "; maintenance remains enabled: " + detail
             self.change(job, "recovery_failed")
             self.notify(job)
             return
@@ -1601,9 +2627,12 @@ class Deployer:
                 self.restart("runner")
             self.restart()
             self.verify(job.get("previousReleaseId"), job.get("previousCommit"))
+            self.verify_runner(self.state["jobs"].get(job.get("previousReleaseId"), {}))
+            if job.get("previousWebId"):
+                self.probe_web(self.state["jobs"][job["previousWebId"]], job["previousReleaseId"])
             self.state["current"] = job.get("previousReleaseId")
-            self.change(job, "rolled_back")
-            self.clear_maintenance()
+            self.state["webCurrent"] = job.get("previousWebId")
+            self.finish_release(job, "rolled_back")
         except Exception:
             job["error"] = "rollback health verification failed; maintenance remains enabled"
             self.change(job, "recovery_failed")
@@ -1628,10 +2657,23 @@ class Deployer:
                 continue
             if job["state"] in ("switching", "verifying", "rolling_back"):
                 self.rollback(job)
+            elif (job["state"] == "draining" and job.get("manualRollback")
+                  and job["id"] == self.selected_id()):
+                if job.get("lane") == "web":
+                    self.rollback_web(job)
+                else:
+                    # No plist changed yet. Preserve the serving version and let
+                    # the reconciliation below verify any outstanding marker.
+                    job["manualRollback"] = False
+                    job.update(job.pop("publishedMetrics", {}))
+                    job.pop("rollbackAcceptedAt", None)
+                    job["error"] = "rollback interrupted before switching"
+                    self.change(job, "published")
             elif job["state"] in ("preparing", "draining"):
                 self.change(job, "failed")
                 job["error"] = "deployer interrupted before switching"
-                self.clear_maintenance()
+                if job.get("lane") != "web":
+                    self.clear_maintenance()
                 self.notify(job)
 
         marker = self.root / "maintenance.json"
@@ -1653,6 +2695,7 @@ class Deployer:
                         expected_commit = job.get("commit") if job["state"] == "published" else job.get("previousCommit")
                     if job.get("kind") != "codex-cli":
                         self.verify(expected_id, expected_commit)
+                        self.verify_runner(self.state["jobs"].get(expected_id, {}))
                     self.clear_maintenance(job)
             except Exception:
                 # Keep maintenance if reconciliation cannot prove the live version healthy.
@@ -1809,6 +2852,7 @@ def main():
     finally:
         stop.set()
         server.server_close()
+        deployer.close_web_reserve()
         if local_server is not None:
             local_server.shutdown()
             local_server.server_close()

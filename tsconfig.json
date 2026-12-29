@@ -11,6 +11,7 @@
     { "path": "./packages/work-items" },
     { "path": "./packages/session-coordinator" },
     { "path": "./packages/policy" },
+    { "path": "./packages/mcp-runtime" },
     { "path": "./packages/run-executor" },
     { "path": "./packages/project-catalog" },
     { "path": "./packages/session-catalog" },

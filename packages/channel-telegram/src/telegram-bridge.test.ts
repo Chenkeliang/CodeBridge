@@ -92,6 +92,37 @@ describe("TelegramBridge inbound commands", () => {
     expect(JSON.stringify(sendMessage.mock.calls)).not.toContain("自动开启新会话");
   });
 
+  it("keeps the current offset if a deployment starts during a long poll and counts the update until settled", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(),"telegram-deploy-"));
+    tmpDirs.push(dataDir);
+    const config = defaultConfig();
+    config.telegram = { botToken: "123:token", pollingTimeoutSec:25 };
+    let paused = false;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const update = {update_id:33};
+    const getUpdates = vi.fn().mockImplementationOnce(async () => { paused = true; return [update]; })
+      .mockResolvedValueOnce([update])
+      .mockImplementation(async (_offset, _timeout, signal) => {
+        await new Promise<void>(resolve=>signal.addEventListener("abort",()=>resolve(),{once:true}));
+        return [];
+      });
+    const bridge = new TelegramBridge({config,dataDir,pausePolling:()=>paused,
+      api:{getMe:vi.fn().mockResolvedValue({username:"bridge_bot"}),getUpdates} as never});
+    const received = vi.spyOn(bridge,"handleUpdate").mockImplementation(()=>held);
+    await bridge.connect();
+    try {
+      await vi.waitFor(()=>expect(paused).toBe(true));
+      expect(received).not.toHaveBeenCalled();
+      paused = false;
+      await vi.waitFor(()=>expect(received).toHaveBeenCalledOnce());
+      expect(getUpdates.mock.calls[1]![0]).toBe(getUpdates.mock.calls[0]![0]);
+      expect(getUpdates.mock.calls[2]![0]).toBe(34);
+      expect(bridge.hasPendingWork).toBe(true);
+      release();
+      await vi.waitFor(()=>expect(bridge.hasPendingWork).toBe(false));
+    } finally { release(); await bridge.disconnect(); }
+  });
   it("registers native commands before polling", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fcb-telegram-"));
     tmpDirs.push(dataDir);

@@ -2,16 +2,22 @@
   "name": "@graychennpm/codebridge",
   "version": "0.1.0",
   "private": true,
+  "packageManager": "pnpm@10.34.1",
   "codebridgeTaskFeatures": ["bounded-followups", "typed-followup-recipients", "attempt-review-id"],
   "codebridgeRuntimeFeatures": ["acp-instance-v1", "slack-dm-v1", "paired-bots-v1"],
   "codebridgeCommandProtocol": 2,
+  "codebridgeWebProtocol": 1,
+  "codebridgeRunnerReceipt": 1,
+  "codebridgeMaintenanceAck": 1,
+  "codebridgeWebChecks": 1,
+  "codebridgeReleaseChecks": 1,
   "description": "自托管多通道 ACP 网关：从飞书或 Telegram 远程驱动本机 Cursor、Claude Code、Codex",
   "license": "MIT",
   "engines": {
     "node": ">=22.19.0"
   },
   "scripts": {
-    "build": "pnpm -r run build",
+    "build": "node scripts/build-workspace.mjs",
     "dev": "pnpm --filter @codebridge/bridge dev",
     "test": "vitest run",
     "test:watch": "vitest",

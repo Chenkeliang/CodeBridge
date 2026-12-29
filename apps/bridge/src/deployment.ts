@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { DeployerPortSchema, isSecretRef, resolveSecretRef, type SecretOptions } from "@codebridge/core";
 import path from "node:path";
 import os from "node:os";
-import type { Hono } from "hono";
+import type { Hono, MiddlewareHandler } from "hono";
 import type { FeishuMessage } from "@codebridge/channel-feishu";
 import type { SqliteEventStore } from "@codebridge/work-items";
 
@@ -55,6 +55,7 @@ export class DeploymentService {
     secrets?: SecretOptions;
     feishuConnected?: () => boolean;
     activeRuns?: () => number;
+    pendingAcknowledgement?: () => boolean;
   } = {}) {}
 
   private get configPath(): string {
@@ -71,14 +72,59 @@ export class DeploymentService {
     const config = this.readConfig();
     return Boolean(config && fs.existsSync(path.join(config.rootDir ?? path.dirname(this.configPath), "maintenance.json")));
   }
+  private inFlight = 0;
+  private sealedNonce?: string;
+
+  async track<T>(work: () => Promise<T>): Promise<T> {
+    this.inFlight++;
+    try { return await work(); }
+    finally { this.inFlight--; }
+  }
+
+  // Keep completion callbacks available while draining, then refuse new
+  // submissions once the process has acknowledged this exact window.
+  isSealed(): boolean {
+    if (!this.sealedNonce && !this.isMaintenance()) return false;
+    const marker = this.maintenanceMarker();
+    if (marker && (marker.recovering || marker.nonce === this.sealedNonce)) return true;
+    this.sealedNonce = undefined;
+    return false;
+  }
+
+  readonly guardRequest: MiddlewareHandler = async (c, next) => {
+    if (["GET", "HEAD", "OPTIONS"].includes(c.req.method) || c.req.path === "/deploy/command") return next();
+    if (this.isSealed()) return c.json({ error: "deployment_in_progress", message: "服务正在切换，请稍后重试。" }, 503);
+    return this.track(next);
+  };
+
+  private maintenanceMarker() {
+    const config = this.readConfig();
+    if (!config) return;
+    const file = path.join(config.rootDir ?? path.dirname(this.configPath), "maintenance.json");
+    try {
+      if (!fs.lstatSync(file).isFile()) return;
+      const marker = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (typeof marker?.releaseId !== "string" || typeof marker?.nonce !== "string" ||
+          !/^[0-9a-f]{32}$/.test(marker.nonce)) return;
+      return { releaseId: marker.releaseId as string, nonce: marker.nonce as string, recovering: marker.recovering === true };
+    } catch {
+      // Missing or unreadable markers cannot acknowledge a switch.
+      return;
+    }
+  }
   readiness() {
+    const maintenance = this.isMaintenance();
+    const marker = maintenance && this.maintenanceMarker();
+    const activeRuns = this.options.activeRuns?.() ?? 0;
+    const ready = !activeRuns && this.inFlight === 0 && !this.options.pendingAcknowledgement?.();
+    if (marker && ready) this.sealedNonce = marker.nonce;
     return {
       ok: true,
       releaseId: process.env.CODEBRIDGE_RELEASE_ID ?? "bootstrap",
       commit: process.env.CODEBRIDGE_RELEASE_COMMIT ?? "bootstrap",
       feishuConnected: this.options.feishuConnected?.() ?? false,
-      activeRuns: this.options.activeRuns?.() ?? 0,
-      maintenance: this.isMaintenance(),
+      activeRuns, maintenance,
+      ...(marker ? { maintenanceAck: { ...marker, ready } } : {}),
     };
   }
   async command(command: DeploymentCommand, context: { actorId: string; chatId: string; messageId: string }): Promise<string> {

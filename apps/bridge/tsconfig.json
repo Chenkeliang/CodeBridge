@@ -10,6 +10,14 @@
     { "path": "../../packages/channel-feishu" },
     { "path": "../../packages/work-items" },
     { "path": "../../packages/session-catalog" },
-    { "path": "../../packages/agent-registry" }
+    { "path": "../../packages/agent-registry" },
+    { "path": "../../packages/channel-telegram" },
+    { "path": "../../packages/router" },
+    { "path": "../../packages/policy" },
+    { "path": "../../packages/mcp-runtime" },
+    { "path": "../../packages/project-catalog" },
+    { "path": "../../packages/run-executor" },
+    { "path": "../../packages/runner-client" },
+    { "path": "../../packages/session-coordinator" }
   ]
 }

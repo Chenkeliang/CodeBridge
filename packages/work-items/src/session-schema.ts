@@ -38,24 +38,6 @@ export function initializeSessionRuntimeSchema(
     "ALTER TABLE domain_events ADD COLUMN execution_kind TEXT CHECK (execution_kind IN ('agent', 'flow') OR execution_kind IS NULL)",
   );
   database.exec(`
-    UPDATE runs
-    SET execution_kind = 'flow'
-    WHERE workflow_revision IS NOT NULL;
-
-    UPDATE domain_events
-    SET execution_kind = (
-      SELECT runs.execution_kind
-      FROM runs
-      WHERE runs.id = domain_events.run_id
-    )
-    WHERE run_id IS NOT NULL;
-
-    UPDATE domain_events
-    SET execution_kind = NULL
-    WHERE run_id IS NULL;
-  `);
-
-  database.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS work_items_one_per_session
       ON work_items(session_id) WHERE session_id IS NOT NULL;
 
@@ -90,6 +72,8 @@ export function initializeSessionRuntimeSchema(
       ON runs(session_id)
       WHERE session_id IS NOT NULL
         AND status IN ('queued', 'running', 'waiting');
+    CREATE INDEX IF NOT EXISTS runs_session_created
+      ON runs(session_id, created_at) WHERE session_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS runs_running_lease_expiry
       ON runs(lease_expires_at)
       WHERE status = 'running' AND lease_expires_at IS NOT NULL;
@@ -201,23 +185,6 @@ export function initializeSessionRuntimeSchema(
       ON channel_turn_delivery (channel, status);
   `);
 
-  database.exec(`
-    UPDATE session_turns
-    SET message_json = json_set(
-      message_json,
-      '$.executionKind',
-      CASE
-        WHEN json_extract(message_json, '$.flowInvocationSource') IN ('request', 'binding')
-          OR json_extract(message_json, '$.plan') IS NOT NULL
-        THEN 'flow'
-        ELSE 'agent'
-      END
-    )
-    WHERE json_extract(message_json, '$.executionKind') IS NULL;
-  `);
-
-  removeMisprojectedAgentFlowBlocks(database);
-
   // 迁移已有库：session_runtime 表在此处才被 CREATE，故 provider_session_id
   // 的 ALTER 必须在建表之后执行（新库该列已内联在 CREATE TABLE 中）。
   addColumn(
@@ -240,6 +207,74 @@ export function initializeSessionRuntimeSchema(
     CREATE INDEX IF NOT EXISTS channel_delivery_surface_message
       ON channel_turn_delivery(channel, surface_message_id);
   `);
+  repairHistoricalData(database);
+}
+
+// Version the expensive historical repair, not the presence of a session binding.
+// Older writers can still supply stale derived fields after a downgrade. Keep the
+// event invariant local to affected rows and index the remaining exceptional cases.
+function repairHistoricalData(database: DatabaseSync): void {
+  database.exec("SAVEPOINT session_data");
+  try {
+    const { user_version: version } = database.prepare("PRAGMA user_version").get() as { user_version: number };
+    if (version !== 0 && version !== 1) throw new Error("Unsupported session data version " + version);
+    const guards = database.prepare(
+      `SELECT count(*) AS n FROM sqlite_schema WHERE
+        (type='trigger' AND name IN ('cb_events_insert','cb_events_update','cb_runs_insert','cb_runs_update','cb_runs_delete'))
+        OR (type='index' AND name IN ('runs_missing_flow','session_turns_missing_kind','session_block_flows'))`,
+    ).get() as { n: number };
+    if (!version || guards.n !== 8) {
+      database.exec(`
+        UPDATE domain_events
+        SET execution_kind = (SELECT execution_kind FROM runs WHERE id = domain_events.run_id)
+        WHERE execution_kind IS NOT (SELECT execution_kind FROM runs WHERE id = domain_events.run_id);
+      `);
+      for (const [name, event, run] of [
+        ["insert", "INSERT", "INSERT"],
+        ["update", "UPDATE OF run_id, execution_kind", "UPDATE OF execution_kind"],
+      ]) {
+        database.exec(`
+          CREATE TRIGGER IF NOT EXISTS cb_events_${name} AFTER ${event} ON domain_events
+          WHEN NEW.execution_kind IS NOT (SELECT execution_kind FROM runs WHERE id=NEW.run_id)
+          BEGIN
+            UPDATE domain_events SET execution_kind=(SELECT execution_kind FROM runs WHERE id=NEW.run_id)
+            WHERE event_id=NEW.event_id;
+          END;
+          CREATE TRIGGER IF NOT EXISTS cb_runs_${name} AFTER ${run} ON runs
+          BEGIN
+            UPDATE domain_events SET execution_kind=(SELECT execution_kind FROM runs WHERE id=NEW.id)
+            WHERE run_id=NEW.id AND execution_kind IS NOT (SELECT execution_kind FROM runs WHERE id=NEW.id);
+          END;
+        `);
+      }
+      database.exec(`
+        CREATE TRIGGER IF NOT EXISTS cb_runs_delete AFTER DELETE ON runs
+        BEGIN
+          UPDATE domain_events SET execution_kind=NULL WHERE run_id=OLD.id AND execution_kind IS NOT NULL;
+        END;
+        CREATE INDEX IF NOT EXISTS runs_missing_flow ON runs(id)
+          WHERE workflow_revision IS NOT NULL AND execution_kind IS NOT 'flow';
+        CREATE INDEX IF NOT EXISTS session_turns_missing_kind ON session_turns(turn_id)
+          WHERE json_extract(message_json, '$.executionKind') IS NULL;
+        CREATE INDEX IF NOT EXISTS session_block_flows ON session_timeline_blocks(run_id,block_id)
+          WHERE kind IN ('flow_step', 'flow_run', 'flow_failure');
+      `);
+    }
+    database.exec(`
+      UPDATE runs SET execution_kind='flow'
+      WHERE workflow_revision IS NOT NULL AND execution_kind IS NOT 'flow';
+      UPDATE session_turns SET message_json=json_set(message_json, '$.executionKind',
+        CASE WHEN json_extract(message_json, '$.flowInvocationSource') IN ('request', 'binding')
+          OR json_extract(message_json, '$.plan') IS NOT NULL THEN 'flow' ELSE 'agent' END)
+      WHERE json_extract(message_json, '$.executionKind') IS NULL;
+    `);
+    removeMisprojectedAgentFlowBlocks(database);
+    if (!version) database.exec("PRAGMA user_version = 1");
+    database.exec("RELEASE session_data");
+  } catch (error) {
+    database.exec("ROLLBACK TO session_data; RELEASE session_data");
+    throw error;
+  }
 }
 
 export function removeMisprojectedAgentFlowBlocks(

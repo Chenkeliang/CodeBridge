@@ -8,6 +8,7 @@ export interface SessionRuntimeMigrationConflict {
 
 export interface SessionRuntimeMigrationResult {
   migratedSessions: number;
+  skippedSessions: number;
   projectedEvents: number;
   conflicts: SessionRuntimeMigrationConflict[];
 }
@@ -41,7 +42,7 @@ export class SessionRuntimeMigration {
 
     let projectedEvents = 0;
     let batches = 0;
-    for (const binding of bindings) {
+    for (const binding of preview.pending) {
       this.store.bindWorkItemToSession(binding.sessionId, binding.workItemId);
       this.store.backfillRunTurns(binding.sessionId, binding.workItemId);
       this.store.ensureRuntimeFromRuns(binding.sessionId);
@@ -59,7 +60,8 @@ export class SessionRuntimeMigration {
     }
 
     return {
-      migratedSessions: bindings.length,
+      migratedSessions: preview.pending.length,
+      skippedSessions: bindings.length - preview.pending.length,
       projectedEvents,
       conflicts: [],
     };

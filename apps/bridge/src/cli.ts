@@ -142,6 +142,8 @@ program
       configPath: path.join(dataDir, "deployer", "config.json"),
       feishuConnected: () => bridge?.isConnected ?? false,
       activeRuns: () => workItemStore.listRunsByStatus(["running"]).length,
+      pendingAcknowledgement: () => Boolean(bridge?.hasPendingWork || telegram?.hasPendingWork ||
+        connections?.isApplying() || runExecutor.hasActiveExecutions || tasks?.hasPendingWork || personal?.hasPendingWork),
     });
     let alertMonitor: FeishuAlertMonitor | undefined;
     let connections: ChannelConnections | undefined;
@@ -181,6 +183,7 @@ program
         else collaboration.recordReply(message, sent, reply);
       },
       onDeploymentMessage: (message) => deployment.handleFeishuMessage(message),
+      isSealed: () => deployment.isSealed(),
       prepareAlertReply: (message, topicId) => alertMonitor?.prepareReply(message, topicId),
       onAlertReaction: async (reaction) => { await alertMonitor?.prepareReaction(reaction); },
       isAlertMessage: (chatId, messageId) => alertMonitor?.isAlertMessage(chatId, messageId) ?? false,
@@ -199,6 +202,7 @@ program
     const createTelegram = (current: typeof config) => new TelegramBridge({
       config: current, dataDir, onLog: (m) => console.log(m),
       isMaintenance: () => Boolean(connections?.isApplying("telegram")),
+      pausePolling: () => deployment.isMaintenance(),
     });
     let bridge: FeishuBridge | undefined = surfaces.feishu ? createFeishu(config) : undefined;
     let telegram: TelegramBridge | undefined = surfaces.telegram ? createTelegram(config) : undefined;
@@ -652,6 +656,9 @@ program
           staticDirectory:
             config.web.staticDirectory ??
             path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web/dist"),
+          managed: !config.web.staticDirectory && process.env.CODEBRIDGE_WEB_ROOT && process.env.CODEBRIDGE_RELEASE_ID
+            ? { root: process.env.CODEBRIDGE_WEB_ROOT, runtimeId: process.env.CODEBRIDGE_RELEASE_ID }
+            : undefined,
           token: config.runner.token,
         })
       : undefined;
@@ -807,6 +814,7 @@ program
           task.pendingReviewAttemptId !== undefined ? "本轮执行结果不明，跟进已暂停，请核对后恢复。" : observation?.summary ?? task.followup!.lastSummary ?? `已登记后台跟进，截止 ${task.followup!.deadlineAt}`, task.followup!.origin.sourceMessageId);
       },
       isMaintenance: () => deployment.isMaintenance() || Boolean(connections?.isApplying()),
+      isSealed: () => deployment.isSealed(),
       send: async (target, text) => {
         if (target.channel === "feishu" && bridge?.isConnected) await bridge.sendOutboundMarkdown(target.chatId!, text, target.topicId);
         else if (target.channel === "telegram" && telegram?.isConnected) await telegram.sendOutboundMarkdown(`telegram:${target.chatId}`, text, target.topicId);
@@ -840,7 +848,7 @@ program
         return assignedCase(source,owner,incidents,(chat,id)=>tasks.hasActiveFollowup(chat,id));
       },
       maintenance: () => deployment.isMaintenance() || Boolean(connections?.isApplying("feishu")),
-      infer: async (model, prompt) => {
+      infer: (model, prompt) => deployment.track(async () => {
         let text = "", done = false;
         for await (const event of runnerClient.run({
           runId: "personal_" + crypto.randomUUID(),
@@ -854,7 +862,7 @@ program
         }
         if (!done) throw new Error("personal_answer_incomplete");
         return text;
-      },
+      }),
     }) : undefined;
     const shutdown = async () => {
       clearInterval(refreshInstances);
@@ -958,7 +966,7 @@ sessionCatalogApp,
 mcpApp,
 skillApp,
 () => publisherStore.current(),
-{ followupSource: runId => {
+{ guardRequest: deployment.guardRequest, followupSource: runId => {
     const target = tasks.followupReadTarget(runId);
     const origin = taskStore.forRun(runId)?.definition.followup?.origin;
     if (!target || !origin?.isGroup || !target.chatId || !target.topicId) return;

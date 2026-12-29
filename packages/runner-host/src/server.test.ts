@@ -2,6 +2,7 @@ import type { PiSession } from "@codebridge/backends";
 import { defaultConfig, type AgentEvent, type RunContext, type RunRequest } from "@codebridge/core";
 import { RunnerClient } from "@codebridge/runner-client";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -77,6 +78,35 @@ function setupAgentSetupService(overrides: Partial<{
     }),
   };
 }
+
+it("reports in-flight direct Runner calls until their stream settles", async () => {
+  let finish!: () => void;
+  const wait = new Promise<void>(r=>{finish=r;});
+  const app = createRunnerApp({ registryIds: [], activeCompactions:0, async *executeRun() {
+    await wait; yield {type:"done",exitCode:0};
+  } } as unknown as RunnerHost,"fixture");
+  const headers = { authorization:"Bearer fixture","Content-Type":"application/json" };
+  const request = await app.request("/runs",{method:"POST",headers,body:JSON.stringify({runId:"direct"})});
+  const status = async () => (await app.request("/health",{headers})).json();
+  expect(await status()).toMatchObject({activeRunRequests:1});
+  finish();
+  await request.text();
+  expect(await status()).toMatchObject({activeRunRequests:0});
+});
+
+it("attests the startup command evidence only on authenticated health requests", async () => {
+  const raw = JSON.stringify({ protocol: 2, piSdk: true, codexProfiles: { example: "a".repeat(64) } });
+  vi.stubEnv("CODEBRIDGE_COMMAND_EVIDENCE", raw);
+  try {
+    const app = createRunnerApp({ registryIds: [], activeCompactions: 0 } as unknown as RunnerHost, "test");
+    expect((await app.request("/health")).status).toBe(401);
+    const health = await (await app.request("/health", { headers: { authorization: "Bearer test" } })).json();
+    expect(health).toMatchObject({ commandProtocol: 2, commandEvidenceDigest: createHash("sha256").update(raw).digest("hex") });
+    expect(JSON.stringify(health)).not.toContain("example");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 
 describe("RunnerHost doctor auth probes", () => {
   it("reports each configured ACP backend's auth probe, and never aborts on a failing/throwing probe", async () => {
