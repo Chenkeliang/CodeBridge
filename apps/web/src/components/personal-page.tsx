@@ -308,7 +308,7 @@ function Item({item,clock,model,work,related,onRelated,onCard,onOperation,busy,r
     });
   }
   async function send() {
-    if(!approval || expired || text!==item.draft || !acknowledged)return;
+    if(!approval?.canSend || expired || text!==item.draft || !acknowledged)return;
     if(await decision({title:"确认用本人身份回复？",detail:
       `发送账号  ${approval.account}\n目标  ${target}\n原文  ${item.text}\n\n将发送以下内容\n${text}`,
       confirmLabel:"确认发送到飞书",cancelLabel:"返回修改"})===null)return;
@@ -435,14 +435,14 @@ function Item({item,clock,model,work,related,onRelated,onCard,onOperation,busy,r
         {approval && !expired && <div className="pa-approval">
           <p>{approval.account} → {target}</p>
           <small>本次核对有效至 {when(approval.expiresAt)}</small>
-          <label><input type="checkbox" checked={acknowledged} disabled={!!busy}
-            onChange={e=>acknowledge(e.target.checked)}/>我已核实内容、对象和上下文，仍需回复</label>
+          {approval.canSend ? <label><input type="checkbox" checked={acknowledged} disabled={!!busy}
+            onChange={e=>acknowledge(e.target.checked)}/>我已核实内容、对象和上下文，仍需回复</label> : <p>仅拟稿或未核实本人发送权限。请核对后在原会话自行回复。</p>}
         </div>}
         <div className="pa-line"><small>{text.length} / 240</small>
           {approval && !expired ? <div className="pa-actions">
             {work?.reviewCards && <Button variant="outline" disabled={!!busy} onClick={()=>void sendCard()}>转私聊审核</Button>}
-            <Button variant="secondary" disabled={!!busy || !acknowledged || text!==item.draft} onClick={()=>void send()}>
-            <Send size={15}/>审核并发送</Button></div> :
+            {approval.canSend && <Button variant="secondary" disabled={!!busy || !acknowledged || text!==item.draft} onClick={()=>void send()}>
+            <Send size={15}/>审核并发送</Button>}</div> :
             <Button disabled={!model||!!busy||!text.trim()} variant="secondary" onClick={()=>void review("edit")}>核验这条回复</Button>}
         </div>
       </div>}
@@ -517,7 +517,7 @@ function Preferences({snapshot,busy,change,onBack,save}:{
   return <div className="pa-settings">
     <div className="pa-line"><h2>助手设置</h2><Button variant="ghost" size="sm" disabled={busy} onClick={onBack}><X size={16}/>关闭</Button></div>
     {!snapshot.ownerConfigured && <p className="pa-explain">主机尚未绑定飞书应用和唯一所有者。请先完成主机配置，再用本人账号授权飞书 CLI。</p>}
-    <TaskField label="专用模型" hint="从本机 Pi 选择或输入供应商/模型名。留空只整理事项。">
+    <TaskField label="专用模型" hint="选择 Pi 模型，或输入 codex-low/模型名使用本机 Codex 无工具会话（low）。留空只整理事项。">
       <input list="pa-models" autoComplete="off" placeholder="provider/model" aria-label="助手专用模型" value={form.model}
         onChange={e=>update({model:e.target.value,checkReplies:!!e.target.value.trim()&&form.checkReplies})}/>
       <datalist id="pa-models">{models.map(m=><option value={m} key={m}/>)}</datalist>
@@ -543,6 +543,7 @@ function Preferences({snapshot,busy,change,onBack,save}:{
     <section className="pa-settings-group">
       <h3>查证与回复</h3>
       <label><input type="checkbox" checked={work.prepare} disabled={!form.model&&!work.prepare} onChange={e=>applyWork({prepare:e.target.checked})}/>同步后为新问题提前核查、拟稿</label>
+      <label><input type="checkbox" checked={!!work.draftOnly} onChange={e=>applyWork({draftOnly:e.target.checked})}/>本人账号只拟稿，不代发</label>
       <label><input type="checkbox" checked={work.reviewCards} onChange={e=>applyWork({reviewCards:e.target.checked})}/>在飞书私聊给我发审核卡和跟进提醒</label>
       <p className="pa-explain">联系人不会得到你的工具权限。业务操作只发给本人逐单确认，发送回复另外审核。</p>
       <details className="pa-rules" onToggle={e=>{if(e.currentTarget.open&&!offers&&!loadingRules)void listChecks();}}>

@@ -25,6 +25,7 @@ fs.appendFileSync("trace",phase+"\n");
 const response={ok:true,phase,requestId:e.requestId,targetRef:"sample",status:"ready",
   publicSummary:"演练记录的订阅已取消，本地状态尚未同步。",expiresInSec:300};
 if(title)response.publicSummary=title+" · "+(readonly?"模拟查询完成。":"演练记录待处理。");
+if(phase==="inspect") response.verified=true;
 if(phase==="inspect" && done) Object.assign(response,{status:"no_op",publicSummary:"演练记录已同步，无需重复处理。"});
 if(phase==="preview") Object.assign(response,{freezeHash:"demo-v1",expectedCount:count,checks:[{passed:true}],
   privatePreview:"演练单 DEMO-01 · 将本地状态改为已取消，仅影响一条记录。回查状态和回执，不合并账号。",

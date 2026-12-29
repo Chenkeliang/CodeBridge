@@ -1,3 +1,4 @@
+import { invocationInput, matchesRoles, clarifyRoles } from "./group-invocation.js";
 import { Ajv } from "ajv";
 import type { AppConfig, PersonalAssistantSettings, PersonalFinding, PersonalOffer } from "@codebridge/core";
 import { enforceOutputGate, resolveRequireMention, resolveSecretRef } from "@codebridge/core";
@@ -30,6 +31,7 @@ function validateInput(item:CatalogItem,input:unknown,text:string,group=false) {
   const identifiers = new Set(text.match(/\b(?:[A-Za-z][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*|\d{4,})\b/g)??[]);
   if (group && identifiers.size>1 && [...identifiers].some(id=>!fields.some(([,value])=>String(value)===id)))
     throw new CheckPaused("有多个编号无法与查询字段逐一对应，请先核对。");
+  if(group && !matchesRoles(item,input as Record<string,unknown>,text))throw new CheckPaused(clarifyRoles);
   const labels=item.manifest.inputSchema.properties as Record<string,{title?:string}>|undefined;
   for(const [key,value] of fields) {
     if(!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key) || Object.hasOwn(Object.prototype,key) ||
@@ -38,7 +40,7 @@ function validateInput(item:CatalogItem,input:unknown,text:string,group=false) {
     const token=String(value);
     if(!/^[\p{L}\p{N}][\p{L}\p{N}_.:-]{0,95}$/u.test(token) || token.includes("..") ||
        !new RegExp("(?<![A-Za-z0-9_-])"+token.replaceAll(".","\\.")+"(?![A-Za-z0-9_-])","u").test(text))throw reject();
-    if(group && fields.length>1) {
+    if(group && fields.length>1 && !(item.manifest.adapter.kind==="cli" && item.manifest.adapter.numericRoles?.[key])) {
       const title=labels?.[key]?.title;
       const names=[key,...(title && /^[\p{L}\p{N}_ -]{1,48}$/u.test(title)?[title]:[])];
       const matches=[...text.matchAll(new RegExp("(?:^|[^\\p{L}\\p{N}_])(?:"+names.join("|")+")\\s*[:：=]?\\s*([\\p{L}\\p{N}_.:-]+)","gu"))];
@@ -256,7 +258,7 @@ export class PersonalChecks {
         new CliCapabilityAdapter(id,{command:endpoint.command,groupSha256:endpoint.sha256,timeoutMs:endpoint.timeoutMs}):
         new HttpCapabilityAdapter(id,{groupProtocol:true,url:endpoint.url,timeoutMs:endpoint.timeoutMs,
           headers:{authorization:"Bearer "+resolveSecretRef(endpoint.authSecretRef)}})]);
-      const {output}=await runtime.execute(id,{input:{envelope,input:check.input},context:{environment}});
+      const {output}=await runtime.execute(id,{input:invocationInput(item,envelope,check.input),context:{environment}});
       const result=output as Record<string,unknown>;
       const gate=enforceOutputGate(item.manifest,result?.publicSummary);
       const validResult=result?.ok===true && result.phase==="inspect" && result.requestId===requestId &&

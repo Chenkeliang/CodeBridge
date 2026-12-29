@@ -2,6 +2,8 @@
 
 ## Unreleased — source after npm 0.1.0
 
+- Separate personal draft review from permission to send. Check message and comment grants independently, support signed local CLI requests with labeled identifiers, and verify the result after approving a group read.
+
 - Track in-flight group checks and original approvals in the personal inbox. Verify quoted and multi-mention read requests separately from reply and operation permissions. Keep assistant scheduling independent of Web. Direct previews can require private confirmation for a single request.
 
 - Keep managed Web updates online, verify old and new assets, and reuse eligible test results from the previously published Web version. Recheck all backend tests for shared or security-sensitive changes and verify scoped results for eligible read-only Bridge updates.

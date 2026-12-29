@@ -90,7 +90,7 @@ Screenshots use sample data. Select a thumbnail to enlarge it. [Try the interact
 
 - **Host permissions.** The Runner uses your local account and tools. The default `auto_allow` policy approves ACP permission requests automatically. Check [agent permissions](docs/commands.md#permissions-and-runtime-limits) and choose trusted projects.
 - **Group access.** In **Collaboration → Capability catalog** (协作 → 能力目录), review the available capabilities before granting them to a group or member. Controlled writes are disabled by default. [Temporary personal agent access](docs/zh-CN/feishu-collaboration.md#群内临时使用个人-agent) uses your host login. Reserve it for trusted people.
-- **Personal assistant.** Turning off the Workbench leaves an enabled assistant running. Disable the assistant in its own settings to stop background checks. Use the original group or DM card for an existing approval.
+- **Personal assistant.** Turning off the Workbench leaves an enabled assistant running. Disable the assistant in its own settings to stop background checks. Draft-only mode and missing reply permissions hide the personal send action. Use the original group or DM card for an existing approval.
 - **Connectivity and privacy.** Keep the Mac awake and online for remote use. Chat platforms, model providers and configured tools may receive messages or context. The Workbench has no separate login. Keep it off the public internet. [Security details](SECURITY.md).
 
 ## Managed updates

@@ -82,7 +82,7 @@ console.log(JSON.stringify(answer));
     sender:{id:actor,sender_type:"user",name:"同事"},create_time:Date.now()});
   const messages:Array<ReturnType<typeof msg> & {reply_to?:string}>=[msg("om_known","先前的会话")];
   const personalReply=vi.fn<PersonalTransport["personalReply"]>(async()=>({message_id:"om_out",chat_id:"oc_pair"}));
-  const transport:PersonalTransport={personalAccount:async()=>"Owner",personalReply,personalPage:async q=>{
+  const transport:PersonalTransport={personalCanReply:async()=>true,personalAccount:async()=>"Owner",personalReply,personalPage:async q=>{
     if(q.kind==="tasks")return{items:[]};
     if(q.kind==="message")return{messages:messages.filter(r=>r.message_id===q.id)};
     if(q.kind==="chat")return{messages:messages.filter(r=>r.chat_id===q.chat)};

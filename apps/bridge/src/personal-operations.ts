@@ -1,3 +1,4 @@
+import { invocationInput } from "./group-invocation.js";
 import type { PersonalOperationStatus } from "@codebridge/core";
 import { enforceOutputGate, resolveSecretRef } from "@codebridge/core";
 import { CapabilityRuntime, CliCapabilityAdapter, HttpCapabilityAdapter, type PolicyEngine } from "@codebridge/policy";
@@ -66,7 +67,7 @@ export async function operationCall(req:ActionRequest,phase:"preview"|"execute"|
       headers:{authorization:"Bearer "+secret}});
   };
   const runtime=new CapabilityRuntime([adapter()]);
-  const {output}=await runtime.execute(m.id,{input:{envelope,input},context:{environment}});
+  const {output}=await runtime.execute(m.id,{input:invocationInput(action,envelope,input),context:{environment}});
   const res=output as Record<string,unknown>;
   if(!res || res.requestId!==requestId || res.phase!==phase ||
      (phase!=="preview" && res.idempotencyKey!==plan!.key)) reject();

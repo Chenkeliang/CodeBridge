@@ -1,3 +1,5 @@
+import { createHmac, randomBytes } from "node:crypto";
+import { invocationInput, matchesRoles } from "./group-invocation.js";
 import { afterEach, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
@@ -2176,6 +2178,35 @@ function decisionFixture(mode:"read"|"requester"|"owner"="requester", extra={}) 
   return {...f,ask,access,decide,replies,notices,choices};
 }
 
+it("requires explicit distinct roles and a private key for opted-in CLI invocations",()=>{
+  const f=fixture();
+  const dir=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"cb-cli-proof-")));
+  cleanups.push(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const command=path.join(dir,"tool");
+  fs.writeFileSync(command,"#!/bin/sh\nexit 1\n",{mode:0o700});
+  const item=f.publish("read",false,{
+    inputSchema:{type:"object",properties:{source:{type:"string"},target:{type:"string"}},
+      required:["source","target"],additionalProperties:false},
+    adapter:{kind:"cli",command,invocationProof:"hmac-v1",numericRoles:{source:["原编号"],target:["新编号"]}},
+  });
+  const input={source:"12345",target:"67890"}, envelope={phase:"inspect",actorId:a};
+  expect(matchesRoles(item,input,"新编号 67890，原编号：12345")).toBe(true);
+  for(const bad of ["12345 和 67890","原编号 67890 新编号 12345","原编号 12345 新编号 67890 123456",
+    "原编号 12345 新编号 67890 原编号 12345"])
+    expect(matchesRoles(item,input,bad)).toBe(false);
+  expect(matchesRoles(item,{...input,target:input.source},"原编号 12345 新编号 12345")).toBe(false);
+  expect(invocationInput(undefined,envelope,input)).toEqual({envelope,input});
+  expect(()=>invocationInput(item,envelope,input)).toThrow();
+  const file=path.join(dir,".invocation-key"),key=randomBytes(32);
+  fs.writeFileSync(file,key,{mode:0o600});
+  const signed=invocationInput(item,envelope,input);
+  expect(signed.mac).toBe(createHmac("sha256",key).update(signed.payload!).digest("hex"));
+  expect(JSON.parse(signed.payload!)).toMatchObject({envelope,input,digest:item.digest});
+  expect(invocationInput(item,envelope,input).mac).not.toBe(signed.mac);
+  fs.chmodSync(file,0o644);
+  expect(()=>invocationInput(item,envelope,input)).toThrow();
+});
+
 it("tracks the inspection window, then hands off to the persisted proposal",async()=>{
   const f=decisionFixture(), m=f.ask();
   const run=vi.mocked(fetch).getMockImplementation()!;
@@ -2287,6 +2318,22 @@ it.each(["owner","read"] as const)("routes %s to the owner DM, not the requester
   const grant=f.dir.grants.read(chat)!;
   expect(grant.grantVersion).toBe(1);
   expect(grant.userAllows[a]![0]!.readOnly).toBe(mode==="read");
+});
+
+it.each(["escalate","blocked","failed","unknown","ready","no_op"])("distinguishes read permission from %s business result",async status=>{
+  const f=decisionFixture(), m=f.ask(b,false,"请查这笔");
+  await f.rt.answer(m,topic);
+  const run=vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementationOnce(async(...args)=>{
+    const data=await (await run(...args)).json() as Record<string,unknown>;
+    return Response.json({...data,status,verified:status==="no_op"});
+  });
+  await f.rt.handleCardAction(f.access(1));
+  expect(f.phases).toEqual(["inspect"]);
+  expect(f.dir.effective(f.dir.grants.read(chat)!,b).get("repair")?.readOnly).toBe(true);
+  expect(f.replies[0]).not.toContain("已获准并完成查询");
+  expect(f.replies[0]).toContain(status==="no_op"?"无需修改":status==="escalate"?"进一步排查":status==="failed"?"未完成":"尚未核实");
+  expect(Object.values(f.rt.proposals.read())[0]?.state).toBe(status==="no_op"?"verified":"failed");
 });
 
 it.each([0,1,2,3,4,5])("authorizes only requested reads and resumes the original query once, decision %i",async index=>{

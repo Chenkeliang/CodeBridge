@@ -10,6 +10,7 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import fs from "node:fs/promises";
+import { isolatedCodex } from "./isolated-codex.js";
 import { fileAttachmentPromptSuffix, partitionAttachments } from "./attachment-prompt.js";
 import type { CliSessionSummary, ProviderSessionHistoryEvent } from "./session-discovery.js";
 
@@ -665,6 +666,8 @@ export function groupSystemPrompt(prompt: string) {
 /** Direct inference only. No AgentSession, resource loader, tools, local history or workspace. */
 export async function answerCollaborationQuestion(prompt: string, configured?: string, personal = false): Promise<string> {
   if (personal && !configured) throw new Error("个人助手尚未指定模型");
+  if (personal && configured?.startsWith("codex-low/"))
+    return isolatedCodex(prompt,configured.slice("codex-low/".length),personalPolicy);
   const runtime = await createPiModelRuntime();
   const settings = SettingsManager.create(getAgentDir(), getAgentDir());
   const provider = settings.getDefaultProvider();

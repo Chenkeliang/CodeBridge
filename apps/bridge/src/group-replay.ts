@@ -1,3 +1,4 @@
+import { invocationInput, matchesRoles, clarifyRoles } from "./group-invocation.js";
 import {createHash,randomUUID} from "node:crypto";
 import {Ajv} from "ajv";
 import {enforceOutputGate,resolveSecretRef,type AppConfig,type GroupReplayHistory,type GroupReplayPlan} from "@codebridge/core";
@@ -126,7 +127,7 @@ async function inspect(ctx:ReplayContext,item:CatalogItem,source:{app:string;env
     actorId:source.user,requestId,environment:source.environment,capabilityId:m.id,revision:m.version,phase:"inspect",
     replay:{sourceMessageId:source.id,initiator:"local"}};
   ctx.directory.catalog.audit("replay_inspect",source.chat,{actor:"local",subject:source.user,requestId,operation:m.id,source:source.id});
-  const {output}=await new CapabilityRuntime([adapter]).execute(m.id,{input:{envelope,input},context:{environment:source.environment}});
+  const {output}=await new CapabilityRuntime([adapter]).execute(m.id,{input:invocationInput(item,envelope,input),context:{environment:source.environment}});
   ensure(record(output)&&output.requestId===requestId&&output.phase==="inspect"&&output.ok===true,"未得到可核实的工具响应。");
   const result=enforceOutputGate(m,output.publicSummary);
   ensure(!result.blocked,"查询结果未通过群内输出校验，已拦截。");
@@ -161,6 +162,7 @@ export function groupReplay(ctx:ReplayContext){
       };
       const {s,item,source}=await verify();
       ensure(t.expires>Date.now(),changed);
+      ensure(matchesRoles(item,t.input,source.text),clarifyRoles);
       const result=await inspect(ctx,item,{...s,chat,user,id:t.id,topic:source.topic},t.input);
       await verify();
       return result;

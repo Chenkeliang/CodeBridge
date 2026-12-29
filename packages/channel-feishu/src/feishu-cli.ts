@@ -177,6 +177,17 @@ export class FeishuCli {
   }
 
   // Separate from read(): neither the group command endpoint nor a Run can select this identity.
+  // Read local grants only. Never probe permission by sending a message.
+  async personalCanReply(owner:string, kind:"im"|"comment"):Promise<boolean> {
+    try {
+      const status=JSON.parse(await this.execute(["--profile","codebridge","auth","status","--json"],undefined,10000,true));
+      const user=status?.identities?.user;
+      const scope=kind==="im"?"im:message.send_as_user":"docs:document.comment:create";
+      return status?.appId===this.options.appId && user?.available===true && user.openId===owner &&
+        typeof user.scope==="string" && user.scope.split(/[\s,]+/).includes(scope);
+    } catch { return false; }
+  }
+
   async personalAccount(owner: string): Promise<string> {
     const info = JSON.parse(await this.execute(["--profile", "codebridge", "whoami", "--as", "user"], undefined, 10_000, true));
     if (!/^ou_\w+$/.test(owner) || info.profile !== "codebridge" || info.identity !== "user" ||

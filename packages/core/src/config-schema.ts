@@ -185,6 +185,7 @@ export const PersonalAssistantSchema = z.object({
   work: z.object({
     prepare: z.boolean(),
     reviewCards: z.boolean(),
+    draftOnly: z.boolean().optional(),
     followMinutes: z.number().int().min(15).max(10080),
     digestHour: z.number().int().min(0).max(23).nullable(),
     quietStart: z.number().int().min(0).max(23),

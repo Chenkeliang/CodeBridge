@@ -25,7 +25,7 @@ const button = (text:string)=>[...rootNode.querySelectorAll("button")].find(el=>
 const click = async (text:string)=>act(async()=>{button(text).click();});
 const planned = () => vi.mocked(request).mockResolvedValueOnce({
   context:[{from:question.from,mine:false,text:question.text,time:question.time}],
-  item:draft,approval:{account:"本人",model:"local/demo",expiresAt:Date.now()+300_000,token:"test-approval"},
+  item:draft,approval:{canSend:true,account:"本人",model:"local/demo",expiresAt:Date.now()+300_000,token:"test-approval"},
 });
 let root:ReturnType<typeof createRoot>;
 async function open(items:PersonalItem[]) {
@@ -68,6 +68,15 @@ it("shows inbox placeholders on first read and exposes no sync or send action wh
   expect(request).toHaveBeenCalledTimes(1);
 });
 
+it("shows a draft without a send control when scope is absent",async()=>{
+  await open([question]);
+  await click(question.title);
+  vi.mocked(request).mockResolvedValueOnce({context:[],item:draft,approval:{
+    token:"",account:"本人",canSend:false,model:"local/demo",expiresAt:Date.now()+300000}});
+  await click("帮我拟回复");
+  expect(button("审核并发送")).toBeUndefined();
+  expect(rootNode.textContent).toContain("在原会话自行回复");
+});
 it("never treats review or editing as delivery and requires an explicit confirmation of the exact draft",async()=>{
   await open([question]);
   await click(question.title);

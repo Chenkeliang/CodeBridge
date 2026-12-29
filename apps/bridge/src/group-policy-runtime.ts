@@ -1,3 +1,4 @@
+import { invocationInput, matchesRoles, clarifyRoles } from "./group-invocation.js";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -1381,7 +1382,7 @@ export class GroupPolicyRuntime {
           }),
     ]);
     const { output } = await runtime.execute(id, {
-      input: { envelope, input: r.input },
+      input: invocationInput(item,envelope,r.input),
       context: { environment: p.environment },
     });
     let data = output;
@@ -3117,6 +3118,8 @@ export class GroupPolicyRuntime {
           return profile ? reply : results.length ? results.map((x) => x.summary).join("\n") : intent.answer;
         }
         const form = forms.find(x => x.manifest.id === intent.id);
+        if (!offer && isRecord(intent.input) && typeof intent.id==="string" && (form || allowed.has(intent.id)) &&
+            !matchesRoles(form??packages.get(intent.id),intent.input,native.text))return clarifyRoles;
         if (form && intent.phase === "request_access" && isRecord(intent.input))
           return await this.direct.requestReadAccess(m,r,form,intent.input);
         const b = typeof intent.id === "string" && allowed.get(intent.id);

@@ -113,6 +113,18 @@ it("keeps bot group lookup and authorized user directory search as explicit sepa
   expect(vi.mocked(spawn).mock.calls[1]![1]).toEqual(expect.arrayContaining(["--as", "user", "--query", "示例成员甲"]));
 });
 
+it("checks exact user grants for each reply type without sending",async()=>{
+  const user={available:true,openId:"ou_local",scope:"im:message:readonly im:message.send_as_user"};
+  mockOutput({appId:"cli_bot",identities:{user}});
+  expect(await cli.personalCanReply("ou_local","im")).toBe(true);
+  expect(await cli.personalCanReply("ou_other","im")).toBe(false);
+  expect(await cli.personalCanReply("ou_local","comment")).toBe(false);
+  mockOutput({appId:"cli_bot",identities:{user:{...user,scope:"im:message.send_as_user_extra docs:document.comment:create"}}});
+  expect(await cli.personalCanReply("ou_local","im")).toBe(false);
+  expect(await cli.personalCanReply("ou_local","comment")).toBe(true);
+  expect(vi.mocked(spawn).mock.calls.every(c=>c[1]?.includes("status"))).toBe(true);
+});
+
 it("binds the private CLI to a matching codebridge user and never passes draft text as argv", async () => {
   const info={identity:"user",appId:"cli_bot",profile:"codebridge",available:true,onBehalfOf:{openId:"ou_local",userName:"Local"}};
   mockOutput(info);

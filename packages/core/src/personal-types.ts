@@ -70,7 +70,7 @@ export interface PersonalReview {
   observation?: string;
   context: Array<{ from: string; text: string; time: number; mine: boolean }>;
   // Single-use approval appears only after both evidence and freshness checks pass.
-  approval?: { token: string; expiresAt: number; account: string; model: string };
+  approval?: { canSend: boolean; token: string; expiresAt: number; account: string; model: string };
 }
 export interface PersonalLocalResult {
   title: string;

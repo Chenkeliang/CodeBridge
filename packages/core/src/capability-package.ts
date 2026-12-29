@@ -83,7 +83,11 @@ export const CapabilityPackageSchema = z
     proposalTtlSec: z.number().int().positive().max(300).default(300),
     inputSchema: z.record(z.unknown()),
     adapter: z.discriminatedUnion("kind", [
-      z.object({ ...options, kind: z.literal("cli"), command: z.string().regex(/^\/[^\0\r\n]+$/) }).strict(),
+      z.object({
+        ...options, kind: z.literal("cli"), command: z.string().regex(/^\/[^\0\r\n]+$/),
+        invocationProof: z.literal("hmac-v1").optional(),
+        numericRoles: z.record(identifier, z.array(z.string().regex(/^[\p{L}\p{N}_ -]{1,40}$/u)).min(1).max(12)).optional(),
+      }).strict(),
       z.object({
         ...options,
         kind: z.literal("mcp"),
@@ -117,6 +121,12 @@ export const CapabilityPackageSchema = z
   })
   .strict()
   .superRefine((m, ctx) => {
+    if (m.adapter.kind==="cli" && m.adapter.numericRoles) {
+      const roles=Object.keys(m.adapter.numericRoles);
+      if (!m.adapter.invocationProof || m.visibility!=="group" || !m.supportedPhases.includes("inspect") ||
+          roles.length<2 || roles.length>8 || roles.some(key=>!Array.isArray(m.inputSchema.required) || !m.inputSchema.required.includes(key)))
+        ctx.addIssue({code:"custom",path:["adapter","numericRoles"],message:"Require signed, labeled group identifiers"});
+    }
     if (m.caseScope) {
       const http = m.adapter.kind === "http" ? m.adapter : undefined;
       const read = /^(env:CODEBRIDGE_GROUP_CASE_READ_|keychain:codebridge\.group\.case-read\.)/;

@@ -189,7 +189,13 @@ export class PersonalAssistant {
       return account;
     };
     const account = await identify();
-    return { ...state, account, active, identify, cli, sources:new PersonalSources(cli,state.owner,active) };
+    const canSend=async (source:Source)=>{
+      if(state.settings.work?.draftOnly || source.target.kind==="task")return false;
+      const allowed=await cli.personalCanReply(state.owner,source.target.kind);
+      active();
+      return allowed;
+    };
+    return { ...state, account, active, identify, canSend, cli, sources:new PersonalSources(cli,state.owner,active) };
   }
 
   private rows(scope: string) {
@@ -773,6 +779,8 @@ export class PersonalAssistant {
     await this.checkFindings(row,owner,settings,row.draft);
     await access.identify();
     if(row.preview.deadline<=Date.now() || this.deps.channel?.()!==channel)throw stale();
+    const canSend=await access.canSend(row.source);
+    this.unclaimed(row.source,owner);
     const token=randomUUID();
     // Rotate the Web nonce before minting a private card. A previous tab can never send with it.
     const saved=this.put(scope,{...row,preview:{...row.preview,tokenHash:hash(token)}});
@@ -783,11 +791,11 @@ export class PersonalAssistant {
     const proof=row.evidence?.join("\n")??"";
     await new PersonalNotices(this.database(),scope).issue(channel,owner,ref,{
       kind:"personal_reply",fields:[["发送账号",account||"本人飞书"],["送达",recipient]],
-      sections:[["对方原文",row.source.text],["核实依据",proof],["将发送的正文",row.draft]],
-      hint:(row.preview.progress==="following"?"发出后仍会保留跟进。":row.preview.progress==="waiting"?"发出后会等对方补充。":"确认仅发这一条。")+
+      sections:[["对方原文",row.source.text],["核实依据",proof],[canSend?"将发送的正文":"仅供本人参考的草稿",row.draft]],
+      hint:!canSend?"当前仅拟稿，请核对后自行回复。":(row.preview.progress==="following"?"发出后仍会保留跟进。":row.preview.progress==="waiting"?"发出后会等对方补充。":"确认仅发这一条。")+
         "需要修改请直接引用这张卡片，写出替换后的完整正文。修改后须再次确认。",
-    },[{label:"确认本人发送",action:"approve",token},{label:"修改回复",action:"edit"},
-      {label:"继续核查",action:"continue"},{label:"我来处理",action:"take"},{label:"取消发送",action:"dismiss"}]);
+    },[...(canSend?[{label:"确认本人发送",action:"approve" as const,token}]:[]),{label:"修改回复",action:"edit"},
+      {label:"继续核查",action:"continue"},{label:"我来处理",action:"take"},{label:canSend?"取消发送":"收起草稿",action:"dismiss"}]);
     return this.snapshot();
   }
 
@@ -1204,8 +1212,10 @@ export class PersonalAssistant {
     const progress=replyProgress(draft.text,findings?.some(f=>f.businessComplete===false)?false:undefined);
     next.preview={tokenHash:hash(token),context:contextHash(state),deadline:expiresAt,settings:access.revision,
       progress:progress==="handled"?draft.progress??progress:progress};
+    const canSend=await access.canSend(source);
+    this.unclaimed(source,owner);
     const item=visible(this.put(scope,next));
-    return {context,item,approval:{token,expiresAt,account:account || "已核实的本人账号",model:settings.model}};
+    return {context,item,approval:{canSend,token:canSend||botCandidate?token:"",expiresAt,account:account || "已核实的本人账号",model:settings.model}};
   }
 
   /** Recheck the exact reviewed text, account and thread, then durably claim one send before I/O. */
@@ -1235,6 +1245,8 @@ export class PersonalAssistant {
     await this.checkFindings(row,access.owner,access.settings,text);
     const state=await sources.inspect(source,row.history);
     await identify();
+    if(!app && !await access.canSend(source))
+      throw new PersonalProblem("当前仅拟稿或无法核实本人发送权限，未发送，请在原会话自行回复。",403);
     this.unclaimed(source,access.owner);
     if (state.answered && !(row.manual && row.ownerResponse===state.answered.version) || state.changed ||
         state.otherBot || preview.context!==contextHash(state) || preview.deadline<=Date.now() ||

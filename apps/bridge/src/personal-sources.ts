@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { FeishuCli } from "@codebridge/channel-feishu";
 import type { AppConfig, PersonalAssistantSettings, PersonalItem, PersonalKind, PersonalSnapshot } from "@codebridge/core";
 
-export type PersonalTransport = Pick<FeishuCli, "personalAccount" | "personalPage" | "personalReply">;
+export type PersonalTransport = Pick<FeishuCli, "personalAccount" | "personalCanReply" | "personalPage" | "personalReply">;
 type Query = Parameters<PersonalTransport["personalPage"]>[0];
 type Raw = Record<string, unknown>;
 type Target =

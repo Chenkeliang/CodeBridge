@@ -29,6 +29,7 @@ function fixture(assignment?:(source:import("./personal-sources.js").Source,owne
   const input=message("demo",question,"ou_peer",{mentions:[{id:owner}]});
   const records=[input];
   const tasks:Array<Record<string,unknown>>=[],comments:Array<Record<string,unknown>>=[];
+  const personalCanReply=vi.fn(async()=>true);
   const personalAccount=vi.fn(async (id:string)=>{if (id!==owner)throw Error("identity");return "本人";});
   const personalPage=vi.fn<PersonalTransport["personalPage"]>(async query=>{
     if(query.kind==="tasks")return {items:tasks};
@@ -65,7 +66,7 @@ function fixture(assignment?:(source:import("./personal-sources.js").Source,owne
     const service=new PersonalAssistant({dataDir,store,assignment,isOwner:x=>x===owner,maintenance:()=>false,
       channel:()=>channel,checks,
       catalog:{listSessions:()=>[]},workItems:{listContextTurns:context},infer,
-      transport:()=>({personalAccount,personalPage,personalReply})});
+      transport:()=>({personalCanReply,personalAccount,personalPage,personalReply})});
     cleanup.push(()=>service.close());
     return service;
   };
@@ -78,7 +79,7 @@ function fixture(assignment?:(source:import("./personal-sources.js").Source,owne
   };
   const draft=async(item:PersonalItem)=>
     assistant.review(item.id,item.revision,{facts:fact});
-  return {dataDir,assistant,store,personalAccount,personalReply,personalPage,enable,infer,records,tasks,comments,context,create,draft,channel,checks,pin,work,card};
+  return {dataDir,assistant,store,personalCanReply,personalAccount,personalReply,personalPage,enable,infer,records,tasks,comments,context,create,draft,channel,checks,pin,work,card};
 }
 
 describe("Personal work inbox",()=>{
@@ -93,6 +94,25 @@ describe("Personal work inbox",()=>{
     finish();
     await sync;
     expect(f.assistant.hasPendingWork).toBe(false);
+  });
+  it.each([true,false])("keeps drafts but suppresses unapproved Web and card sends, draft-only=%s",async draftOnly=>{
+    const f=fixture();
+    f.personalCanReply.mockResolvedValue(draftOnly);
+    const [row]=await f.enable({work:{...f.work,prepare:false,draftOnly}});
+    const r=await f.draft(row!);
+    expect(r.approval?.canSend).toBe(false);
+    expect(r.item.draft).toBeTruthy();
+    await f.assistant.requestCard(row!.id,r.item.revision);
+    expect(JSON.stringify(f.channel.sendCaseChoices.mock.calls)).not.toContain("确认本人发送");
+    expect(f.personalReply).not.toHaveBeenCalled();
+  });
+  it("refuses a revoked scope before claiming an uncertain send",async()=>{
+    const f=fixture();
+    const r=await f.draft((await f.enable())[0]!);
+    f.personalCanReply.mockResolvedValue(false);
+    await expect(f.assistant.send(r.item.id,r.item.revision,r.approval!.token,r.item.draft!)).rejects.toThrow("未发送");
+    expect(f.assistant.snapshot().items[0]?.status).toBe("review");
+    expect(f.personalReply).not.toHaveBeenCalled();
   });
   it("joins a later proposal outside the incremental search window, including after expiry",async()=>{
     let state:Assignment|undefined;

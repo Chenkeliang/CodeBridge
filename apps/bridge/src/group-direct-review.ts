@@ -17,7 +17,7 @@ type Port = {
   stage(m:FeishuMessage,row:Pending,text:string):string;
   queue(id:string,row:Pending,text:string,cardText?:string):void;
   deliverPending():Promise<unknown>;
-  inspect(row:Pending,id:string):Promise<{summary:string}>;
+  inspect(row:Pending,id:string):Promise<{summary:string;status?:unknown;verified?:unknown}>;
   permittedChat(chat:string):boolean;
   summary(text:string):string;
   blocked(text:string):boolean;
@@ -276,8 +276,15 @@ export function directReview(port: Port) {
         const people=await ctx.members(r.chat);
         if (!people.some(x=>x.id===r.actor) || !validOwner()) throw Error("actor changed");
         port.current(r);
-        text=result.summary+"\n已获准并完成查询，未执行修改。";
-        r.state="verified";
+        if(result.verified===true && (result.status==="ready" || result.status==="no_op")) {
+          text=result.summary+(result.status==="no_op"?"\n已获准查询，无需修改。":"\n已获准并完成查询，未执行修改。");
+          r.state="verified";
+        } else {
+          r.state="failed";
+          text=result.status==="escalate"?"查询已获准，当前问题需要进一步排查。未执行修改。":
+            result.status==="failed"?"查询已获准，查询未完成。未执行修改。":
+            "查询已获准，结果尚未核实。请核对原单，勿重复提交。";
+        }
       } catch {
         r.state="failed";text="查询未完成，请重新核对权限和原单。未执行写入。";
       }
