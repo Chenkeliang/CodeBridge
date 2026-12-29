@@ -4,7 +4,7 @@
   "private": true,
   "packageManager": "pnpm@10.34.1",
   "codebridgeTaskFeatures": ["bounded-followups", "typed-followup-recipients", "attempt-review-id"],
-  "codebridgeRuntimeFeatures": ["acp-instance-v1", "slack-dm-v1", "paired-bots-v1"],
+  "codebridgeRuntimeFeatures": ["acp-instance-v1", "slack-dm-v1", "paired-bots-v1", "group-agent-v1", "group-review-v1"],
   "codebridgeCommandProtocol": 2,
   "codebridgeWebProtocol": 1,
   "codebridgeRunnerReceipt": 1,

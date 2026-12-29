@@ -72,11 +72,24 @@ export const CapabilityPackageSchema = z
     defaultConfirmation: mode,
     requirePrivatePreview: z.boolean().default(false),
     // Opt in per reviewed operation. Absence preserves the digest of existing packages.
-    processingRequest: z.object({ expectedCount: z.number().int().positive().safe() }).strict().optional(),
+    processingRequest: z.object({
+      expectedCount: z.number().int().positive().safe(),
+      // Omitted fields preserve the original native-reply + private-preview contract and digest.
+      start: z.literal("message").optional(),
+      requesterDelivery: z.literal("group").optional(),
+    }).strict().optional(),
+    // Package-level eligibility only. A group must separately pin each request path.
+    requestAccess: z.literal(true).optional(),
     proposalTtlSec: z.number().int().positive().max(300).default(300),
     inputSchema: z.record(z.unknown()),
     adapter: z.discriminatedUnion("kind", [
       z.object({ ...options, kind: z.literal("cli"), command: z.string().regex(/^\/[^\0\r\n]+$/) }).strict(),
+      z.object({
+        ...options,
+        kind: z.literal("mcp"),
+        command: z.string().regex(/^\/[^\0\r\n]+$/),
+        tool: identifier,
+      }).strict(),
       z
         .object({
           ...options,
@@ -123,13 +136,24 @@ export const CapabilityPackageSchema = z
         ctx.addIssue({ code: "custom", message: "Invalid case scope or credentials" });
     }
     const phases = new Set(m.supportedPhases);
+    // This controls where the requester may approve, never which fields an adapter may
+    // return. A group summary and a separate private owner preview can coexist.
+    if (m.processingRequest?.requesterDelivery === "group" &&
+        (m.requirePrivatePreview || m.processingRequest.start !== "message" ||
+         !m.allowedConfirmations.includes("requester"))) {
+      ctx.addIssue({ code: "custom", path: ["processingRequest", "requesterDelivery"],
+        message: "Group approval requires a direct requester action without mandatory private preview" });
+    }
     if (
       m.inputSchema.type !== "object" ||
       m.inputSchema.additionalProperties !== false ||
+      (m.adapter.kind === "mcp" && m.visibility !== "group") ||
       m.sideEffects !== (m.risk === "production_write") ||
       !m.allowedConfirmations.includes(m.defaultConfirmation) ||
-      (m.processingRequest && (m.visibility !== "group" || !m.sideEffects ||
-        !m.requirePrivatePreview || !phases.has("inspect"))) ||
+      (m.requestAccess && (m.visibility !== "group" || !phases.has("inspect"))) ||
+      (m.processingRequest && (m.visibility !== "group" || !m.sideEffects || !phases.has("inspect") ||
+        (!m.processingRequest.requesterDelivery && !m.requirePrivatePreview) ||
+        (m.processingRequest.start && m.allowedConfirmations.includes("designated_approver")))) ||
       m.allowedConfirmations.some((c) => (c === "none") === m.sideEffects) ||
       (!m.sideEffects && (m.requirePrivatePreview || phases.size !== 1 || !phases.has("inspect"))) ||
       (m.sideEffects && (!phases.has("preview") || !phases.has("execute") || !phases.has("verify"))) ||

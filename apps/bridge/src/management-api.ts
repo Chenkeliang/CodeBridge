@@ -1,3 +1,6 @@
+import {groupReplay,ReplayError,type ReplayContext} from "./group-replay.js";
+import { resolveSandboxSource, sandboxInventory, SandboxSelectionError } from "./sandbox-sources.js";
+import { runSandboxChecks, sandboxService } from "./group-sandbox.js";
 import { registerTaskManagementRoutes } from "./task-management-api.js";
 import { registerSystemSettings } from "./system-settings.js";
 import { diagnoseTaskRuntime } from "./runtime-diagnostics.js";
@@ -38,9 +41,11 @@ export interface AlertSettings {
   name?: string; enabled: boolean; groupEnabled?: boolean; pollIntervalMs: number;
 }
 export interface ManagementOptions {
+  replay?:ReplayContext;
+  sandboxInfer?: (prompt:string)=>Promise<string>;
   personal?: PersonalAssistant;
   runtime?: Parameters<typeof diagnoseTaskRuntime>[1];
-  groups?: Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"summary"|"restrict"|"management"|"grantVersions"> & Partial<Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"requestAccessChange"|"manageCapability"|"revokeTemporaryAccess"|"followups">>;
+  groups?: Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"summary"|"restrict"|"management"|"grantVersions"> & Partial<Pick<import("./group-policy-runtime.js").GroupPolicyRuntime,"requestAccessChange"|"manageCapability"|"revokeTemporaryAccess"|"revokeReadLease"|"followups">>;
   isHostOwner?: (id: string) => boolean;
   store: ConfigStore; dataDir: string; token: string; local: LocalTaskManager; runbooks: ManagedRunbooks;
   connections?: ChannelConnections;
@@ -162,6 +167,64 @@ export function createManagementApp(options: ManagementOptions): Hono {
     const body=record(await c.req.json());
     checkRevision(c.req.header("if-match"));
     return c.json(options.groups.manageCapability(c.req.param("id"),action,body.epoch));
+  });
+  const replay=options.replay&&groupReplay(options.replay);
+  app.post("/v1/management/group-replay",async c=>{
+    if(!replay||c.req.header("x-codebridge-run-id")!==undefined||!c.req.header("content-type")?.startsWith("application/json"))
+      return c.json({error:"local_management_only",message:"仅支持已连接的本机工作台。"},403);
+    c.header("Cache-Control","no-store");
+    try{
+      const payload=await c.req.text();
+      if(Buffer.byteLength(payload)>12000)return c.json({error:"input_too_large"},413);
+      const body=record(JSON.parse(payload));
+      if(typeof body.chat!=="string"||!await canReadChat(body.chat)||
+         (body.action==="plan"&&c.req.header("x-sandbox-model")!=="confirmed")||
+         (body.action==="inspect"&&c.req.header("x-replay-read")!=="confirmed"))
+        return c.json({error:"replay_denied",message:"请核对群和本次确认。"},403);
+      checkRevision(c.req.header("if-match"));
+      return c.json(await replay(body));
+    }catch(e){
+      return c.json({error:"replay_failed",message:e instanceof ReplayError?e.message:"无法核实消息、权限或工具结果，已停止。"},400);
+    }
+  });
+  const simulate=sandboxService(options.sandboxInfer);
+  let checking=false;
+  app.get("/v1/management/group-sandbox/sources", async c=>{
+    if(c.req.header("x-codebridge-run-id")!==undefined)return c.json({error:"local_management_only"},403);
+    return c.json(await sandboxInventory(options));
+  });
+  app.post("/v1/management/group-sandbox",async c=>{
+    if(c.req.header("x-codebridge-run-id")!==undefined || !c.req.header("content-type")?.startsWith("application/json"))
+      return c.json({error:"local_management_only"},403);
+    try {
+      const payload=await c.req.text();
+      if(Buffer.byteLength(payload)>4096)return c.json({error:"sandbox_input_too_large"},413);
+      const body=record(JSON.parse(payload));
+      if(body.model===true && c.req.header("x-sandbox-model")!=="confirmed")
+        return c.json({error:"sandbox_model_consent_required"},403);
+      if(body.action==="checks" && body.session!==undefined)
+        return c.json({error:"sandbox_session",message:"请先重置当前演练。"},400);
+      const source=body.session===undefined?await resolveSandboxSource(options,body):undefined;
+      if(body.action==="checks"){
+        if(checking)return c.json({error:"sandbox_busy",message:"已有自动验收正在运行。"},409);
+        checking=true;
+        try{return c.json(await runSandboxChecks(simulate,source,body.mode))}
+        finally{checking=false}
+      }
+      return c.json(await simulate(body,source));
+    } catch (error) {
+      if(error instanceof SandboxSelectionError)return c.json({error:"sandbox_source",message:error.message},400);
+      return c.json({error:"sandbox_failed",message:"演练已失效或未能完成，请重置后重试。真实权限未变更。"},400);
+    }
+  });
+  app.post("/v1/management/groups/:chat/revoke-read", async c=>{
+    const chat=c.req.param("chat");
+    if(!options.groups?.revokeReadLease || c.req.header("x-codebridge-run-id") || !await canReadChat(chat))
+      return c.json({error:"local_management_only"},403);
+    const body=record(await c.req.json());
+    checkRevision(c.req.header("if-match"));
+    options.groups.revokeReadLease(chat,body.user,body.capability,body.grantedAt);
+    return c.json({ok:true});
   });
   app.post("/v1/management/groups/:chat/revoke-temporary", async c=>{
     if(!options.groups?.revokeTemporaryAccess || c.req.header("x-codebridge-run-id"))return c.json({error:"local_management_only"},403);

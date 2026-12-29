@@ -61,3 +61,27 @@ describe("Feishu decision cards", () => {
     expect(runCardJson({answer:"",progress:"",status:"已失败",terminal:true}).body.elements.at(-1)?.content).toBe("已失败");
   });
 });
+
+it("labels business decisions separately without changing callback actions or generic approvals",()=>{
+  for(const [mode,labels] of [["owner",["仅批准本次","拒绝"]],["requester",["确认处理","取消"]],[undefined,["确认执行","取消"]]] as const){
+    const card=JSON.parse(proposalCard("示例",{
+      kind:"group_proposal",proposalId:"a".repeat(24),token:"fixture",view:{kind:"approval",businessDecision:mode},
+    }));
+    const buttons=card.elements.at(-1).actions;
+    expect(buttons.map((b:{text:{content:string}})=>b.text.content)).toEqual(labels);
+    expect(buttons.map((b:{value:{decision:string}})=>b.value.decision)).toEqual(["confirm","cancel"]);
+  }
+});
+
+it("submits a required five-way duration only on approval and leaves no form after resolution",()=>{
+  const raw=choiceCard("申请",choices.slice(0,2),{kind:"permission",readAccess:{}});
+  const card=JSON.parse(raw);
+  expect(card.header.template).toBe("orange");
+  const [form,deny]=card.elements.slice(-2);
+  expect(form.tag).toBe("form");
+  expect(form.elements[0]).toMatchObject({tag:"select_static",name:"duration",initial_option:"10h",required:true});
+  expect(form.elements[0].options.map((x:{value:string})=>x.value)).toEqual(["once","1h","10h","7d","permanent"]);
+  expect(form.elements[1]).toMatchObject({action_type:"form_submit",value:choices[0]!.value});
+  expect(deny.actions[0].value).toEqual(choices[1]!.value);
+  expect(resultCard("已批准查询")).not.toMatch(/select_static|form|button|token/);
+});

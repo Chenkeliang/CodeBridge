@@ -94,6 +94,7 @@ export interface FeishuMention {
 }
 
 export interface ProposalResult {
+  cardText?: string;
   requester?: string;
   text: string;
   source: string;
@@ -106,7 +107,7 @@ export interface ProposalResult {
 
 export interface FeishuBridgeOptions {
   proposalButtons?:(msg:FeishuMessage,reply:string)=>CardButtons|undefined;
-  handleCard?:(event:{actor:string;messageId:string;chatId:string;value:unknown})=>Promise<ProposalResult | undefined>;
+  handleCard?:(event:{actor:string;messageId:string;chatId:string;value:unknown;option?:unknown;formValue?:unknown})=>Promise<ProposalResult | undefined>;
   /** A native owner reply quoting a private assistant review card, never a general DM router. */
   personalEdit?: (message: FeishuMessage) => Promise<boolean>;
   /** The host supplies the trusted owner binding, independent of the chat administrator list. */
@@ -360,6 +361,10 @@ export class FeishuBridge {
   }
 
   get displayName(): string | undefined { return this.channel?.botIdentity?.name; }
+  replayBotId(appId:string) {
+    if (this.isConnected && this.config.feishu.appId===appId && !this.disconnecting)
+      return this.channel?.botIdentity?.openId;
+  }
 
   get orchestratorRef(): RunOrchestrator {
     return this.orchestrator;
@@ -430,6 +435,8 @@ export class FeishuBridge {
       // Let the SDK acknowledge the click without waiting for approval, business I/O or card updates.
       void this.trackInbound(() => this.options.handleCard!({
         actor: event.operator.openId, messageId: event.messageId, chatId: event.chatId, value: event.action.value,
+        option: event.action.option,
+        formValue: (event.raw as {action?: {form_value?: unknown}} | undefined)?.action?.form_value,
       }).then(async result => {
         if (!result) return;
         if (this.channel !== approvalChannel || this.disconnecting) throw new Error("Feishu disconnected");
@@ -1797,12 +1804,13 @@ export class FeishuBridge {
       await receipt();
       return;
     }
-    const delivery = this.finishProposalCards(ids, text);
+    const delivery = this.finishProposalCards(ids, result.cardText ?? text);
     if (result.privateOnly) {
       if (!await delivery) throw Error("Private card delivery pending");
     } else if (result.private) {
       // Only the public outcome belongs in the original group, even if the private card is stale.
-      await Promise.all([delivery, receipt()]);
+      const [finished] = await Promise.all([delivery, receipt()]);
+      if (result.cardText && !finished) throw Error("Access card update pending");
     } else if (!await delivery) {
       await receipt();
     }
@@ -1848,7 +1856,7 @@ export class FeishuBridge {
         if (res.code !== 0 || msg?.msg_type !== "interactive") return false;
         const card = JSON.parse(msg.body?.content ?? "{}");
         const elements = card?.elements;
-        if (!Array.isArray(elements) || /"(?:actions|behaviors|action_id)"\s*:|"tag"\s*:\s*"(?:button|action|form)"/.test(JSON.stringify(card))) return false;
+        if (!Array.isArray(elements) || /"(?:actions|behaviors|action_id)"\s*:|"tag"\s*:\s*"(?:button|action|form|select_static)"/.test(JSON.stringify(card))) return false;
         const expected = JSON.parse(resultCard(text, this.decisionSummaries.get(id)));
         if (card.header && (card.header.template !== expected.header.template ||
           card.header.title?.content !== expected.header.title.content)) return false;
@@ -1884,6 +1892,16 @@ export class FeishuBridge {
   async sendCaseChoices(actor:string,heading:string,choices:{label:string;value:{kind:"case_choice" | "question" | "personal_review";token:string}}[],view?:DecisionView){
     if(!this.channel||!/^ou_\w+$/.test(actor)||!choices.length||choices.length>5)throw Error("Invalid case choice");
     const content = choiceCard(heading, choices, view);
+    const group = view?.readAccess?.group;
+    if (group) {
+      if (view?.kind !== "permission" || !/^oc_\w+$/.test(group.chat) || !/^om_\w+$/.test(group.source))
+        throw Error("Invalid access target");
+      const uuid = groupPostUuid(content);
+      const sent = await this.sendGroupPost(group.source, group.thread, uuid, content, "interactive", group.chat);
+      this.clearGroupPostAttempt(uuid);
+      this.rememberDecision(sent.messageId, view);
+      return { chatId: group.chat, messageId: sent.messageId };
+    }
     const res=await this.channel.rawClient.im.v1.message.create({params:{receive_id_type:"open_id"},data:{receive_id:actor,msg_type:"interactive",content,uuid:groupPostUuid(content)}});
     if(res.code!==0||!res.data?.message_id||!res.data.chat_id)throw Error("Choice delivery unverified");
     if (view) this.rememberDecision(res.data.message_id, view);
@@ -1899,7 +1917,7 @@ export class FeishuBridge {
     const created=Number(res.data?.create_time);
     if(res.code!==0||!res.data?.message_id||!Number.isFinite(created)||created<=0)throw Error("Private delivery unverified");
     if (buttons.view) this.rememberDecision(res.data.message_id, buttons.view);
-    return {messageId:res.data.message_id,displayedThrough:Math.floor(created/1000)*1000+999};
+    return {messageId:res.data.message_id,chatId:res.data.chat_id,displayedThrough:Math.floor(created/1000)*1000+999};
   }
 
   async sendPrivatePreview(actor: string, text: string): Promise<number> {

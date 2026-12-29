@@ -8,7 +8,7 @@ import { LocalTaskManager } from "./managed-local-tasks.js";
 import { ManagedRunbooks } from "./managed-runbooks.js";
 import { CapabilityRegistry, PolicyEngine } from "@codebridge/policy";
 import { FeishuBridge, probeGroupAccess, type FeishuMessage } from "@codebridge/channel-feishu";
-import { GroupDirectory } from "./group-grants.js";
+import { catalogCapability, grantEntry, GroupDirectory } from "./group-grants.js";
 import { computePackageDigest } from "./catalog.js";
 import { GroupPolicyRuntime, groupReviewDigest } from "./group-policy-runtime.js";
 import { Command } from "commander";
@@ -64,14 +64,8 @@ function fixture() {
     return item;
   };
   reg.bindGroupCapabilities((id, catalog) => {
-    const tool = catalog ? dir.catalog.get(id)?.tool : undefined;
-    if (!tool || !("url" in tool.endpoint)) return;
-    return {
-      ...tool,
-      id,
-      adapter: "group-http",
-      source: { kind: "http", ref: tool.endpoint.url, revision: tool.revision },
-    };
+    const item = catalog ? dir.catalog.get(id) : undefined;
+    if (item) return catalogCapability(item);
   });
   let seq = 0;
   const messages = new Map<string, FeishuMessage>();
@@ -199,6 +193,77 @@ function fixture() {
     preview,
   };
 }
+function mcpFixture(blocked = false) {
+  const f = fixture();
+  const command = path.join(f.root, "reviewed-server");
+  fs.writeFileSync(command, `#!${process.execPath}
+const fs = require("node:fs");
+const methods = ["initialize", "notifications/initialized", "tools/call"];
+require("node:readline").createInterface({ input:process.stdin }).on("line", line => {
+  const { jsonrpc, id, method, params } = JSON.parse(line);
+  if (process.argv.length !== 2 || process.env.CODEBRIDGE_GROUP_EXAMPLE || method !== methods.shift()) process.exit(1);
+  const reply = result => console.log(JSON.stringify({ jsonrpc, id, result }));
+  if (method === "initialize") return reply({
+    protocolVersion: params.protocolVersion, capabilities:{tools:{}}, serverInfo:{name:"fixture", version:"1"}
+  });
+  if (method === "notifications/initialized") return;
+  if (params.name !== "reviewed.repair") process.exit(1);
+  const { envelope:e, input } = params.arguments;
+  fs.appendFileSync("observed", JSON.stringify({ actor:e.actorId, chat:e.chatId, phase:e.phase, input }) + "\\n");
+  reply({ content:[{type:"text",text:"ignored"}], structuredContent:{
+    ok:true, status:"ready", requestId:e.requestId, phase:e.phase, privatePreview:"private-only",
+    publicSummary:${blocked} && e.phase === "preview" ? "internal" : "公开结果", auditDetail:"audit-only",
+    expectedCount:1, checks:[{passed:true}], targetRef:"example", expiresInSec:200, freezeHash:"frozen",
+    verified:true, idempotencyKey:e.idempotencyKey, receiptId:"receipt", affectedCount:1
+  }});
+});`, { mode: 0o700 });
+  const adapter = { kind: "mcp", command, tool: "reviewed.repair" };
+  const item = f.publish("repair", true, { adapter });
+  const observed = () => fs.readFileSync(path.join(f.root, "observed"), "utf8").trim().split("\n").map(x => JSON.parse(x));
+  return { ...f, adapter, item, observed };
+}
+
+it("calls one reviewed MCP tool through group inspection, private approval and verification", async () => {
+  const f = mcpFixture();
+  await f.rt.handleCardAction(await f.proposal());
+  const click = await f.preview();
+  expect(JSON.stringify(f.infer.mock.calls)).not.toMatch(/reviewed-server|reviewed\.repair|ignored/);
+  expect(await f.rt.handleCardAction({ ...click, actor: b })).toBeUndefined();
+  expect(f.observed().map(x => x.phase)).toEqual(["inspect", "preview"]);
+  expect((await f.rt.handleCardAction(click))?.text).toContain("回查通过");
+  await f.rt.handleCardAction(click);
+  expect(f.observed()).toEqual(["inspect", "preview", "execute", "verify"].map(phase => ({ actor: a, chat, phase, input: {} })));
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("blocks a restricted MCP preview without issuing a confirmation", async () => {
+  const f = mcpFixture(true);
+  await f.rt.handleCardAction(await f.proposal());
+  for (const phase of ["inspect", "preview"])
+    f.infer.mockResolvedValueOnce(JSON.stringify({ phase, id: "repair", input: {} }));
+  expect(await f.rt.answer(f.message("请修复示例", a), topic)).toContain("结果包含受限内容");
+  expect(f.sendPrivateCard).not.toHaveBeenCalled();
+  expect(f.observed().map(x => x.phase)).toEqual(["inspect", "preview"]);
+});
+
+it("pins both the MCP tool name and executable, refusing unreviewed transport options", async () => {
+  const f = mcpFixture();
+  const { manifest, dir, digest } = f.item;
+  for (const extra of [{ args: ["--extra"] }, { env: ["HOME"] }, { command: "server" }, { tool: "*" }, { url: "https://example.invalid" }])
+    expect(CapabilityPackageSchema.safeParse({ ...manifest, adapter: { ...f.adapter, ...extra } }).success).toBe(false);
+  expect(CapabilityPackageSchema.safeParse({ ...manifest, visibility: "owner_private" }).success).toBe(false);
+  const file = path.join(dir, "capability.yaml");
+  fs.writeFileSync(file, JSON.stringify({ ...manifest, adapter: { ...f.adapter, tool: "another.tool" } }));
+  expect(() => f.dir.catalog.publish(dir, digest)).toThrow("changed since review");
+  fs.writeFileSync(file, JSON.stringify(manifest));
+  await f.rt.handleCardAction(await f.proposal());
+  const click = await f.preview();
+  fs.appendFileSync(f.adapter.command, "\n// changed");
+  await f.rt.handleCardAction(click);
+  expect(f.dir.catalog.get("repair")).toBeUndefined();
+  expect(f.observed().map(x => x.phase)).toEqual(["inspect", "preview"]);
+});
+
 async function inspectedRequest() {
   const f = fixture();
   f.publish("repair", true, { processingRequest: { expectedCount: 1 },
@@ -1334,6 +1399,10 @@ it("keeps quoted questions as verified clues through the live-shaped Feishu rout
   await dispatch(question);
   f.infer.mockResolvedValueOnce('{"intent":"escalate"}');
   await dispatch({ ...f.message("转技术看看", a), replyToMessageId: "om_answer_1" });
+  expect(create).toHaveBeenCalledOnce();
+  expect(create.mock.calls[0]?.[0]).toMatchObject({data:{receive_id:owner}});
+  expect(JSON.stringify(create.mock.calls)).toContain("有一笔问题需要技术排查");
+  create.mockClear();
   f.infer.mockResolvedValueOnce('{"intent":"takeover"}');
   await dispatch({ ...f.message("我来处理"), replyToMessageId: "om_answer_2" });
   expect(create).toHaveBeenCalledOnce();
@@ -1865,4 +1934,658 @@ it("previews inherited rights, audits confirmed changes and checks published con
  expect(()=>f.rt.manageCapability("lookup","disable",epoch+1)).toThrow();
  expect(f.rt.manageCapability("lookup","disable",epoch)).toMatchObject({disabled:true});
  expect(f.dir.catalog.get("lookup")).toBeUndefined();
+});
+
+function profileFixture() {
+  const f = fixture();
+  f.publish("lookup", false);
+  f.publish("repair", true);
+  f.options.chatName = async () => "试验群";
+  let i = 0;
+  let review: { messageId:string; chatId:string; actor:string; value:unknown; heading:string };
+  f.options.chooseCase = async (actor,heading,buttons) => {
+    const card = {chatId:"oc_private",messageId:"om_agent_"+ ++i};
+    review = {actor,...card,value:buttons[0]!.value,heading};
+    return card;
+  };
+  const agent = {name:"工单助手",model:"provider/example",tools:[
+    {id:"lookup",mode:"read"},{id:"repair",mode:"requester"},
+  ]};
+  const draft = {action:"agent",scope:"members",users:[a,b],agent,environment:"local"};
+  async function propose(input:Record<string,unknown> = draft) {
+    await f.rt.requestAccessChange(chat,input);
+    return review;
+  }
+  async function apply(input:Record<string,unknown> = draft) {
+    const response = await f.rt.handleCardAction(await propose(input));
+    expect(response?.text).toBe("已更新本群授权。");
+  }
+  const grant = () => f.dir.grants.read(chat)!;
+  const ids = (actor:string) => [...f.dir.effective(grant(), actor).keys()];
+  return {...f, draft, agent, propose, apply, grant, ids};
+}
+
+it("routes a private approved group assistant by real actor, model, tools and topic only",async()=>{
+  const f = profileFixture();
+  f.publish("wide", false, {displayName:"公开工具"});
+  f.dir.grants.save(f.dir.plan(chat,"全群开通公开工具",[],f.config),owner);
+  const event = await f.propose();
+  expect(event.heading).toContain("provider/example");
+  expect(event.heading).toContain("发起人私聊确认");
+  await f.rt.handleCardAction({...event,actor:a});
+  expect(f.ids(a)).toEqual(["wide"]);
+  await f.rt.handleCardAction(event);
+  expect(f.ids(a)).toEqual(["lookup","repair"]);
+  expect(f.ids(b)).toEqual(f.ids(a));
+  expect(f.ids(c)).toEqual(["wide"]);
+  expect(f.rt.summary()?.[0]?.agents?.[a]).toEqual(f.agent);
+  expect(f.grant().writeEnabled).toBe(false);
+  const reopened = new GroupDirectory(f.root,f.config.feishu.appId);
+  try {expect(reopened.grants.read(chat)?.agents?.[a]?.model).toBe("provider/example");} finally { reopened.close(); }
+  f.infer.mockResolvedValueOnce(JSON.stringify({id:"lookup",phase:"inspect",input:{}}))
+    .mockResolvedValueOnce(JSON.stringify({id:"repair",phase:"inspect",input:{}}))
+    .mockResolvedValueOnce(JSON.stringify({answer:"伪造的执行结论"}));
+  expect(await f.rt.answer(f.message("帮我检查",a),topic)).toBe("公开结果");
+  const calls = f.infer.mock.calls;
+  expect(calls[0]?.slice(1)).toEqual([false,"provider/example"]);
+  const first = JSON.parse(calls[0]![0]);
+  expect(first.assistant.name).toBe("工单助手");
+  expect(first.tools.map((t:{phase:string})=>t.phase)).toEqual(["inspect","inspect"]);
+  expect(first.prompts.map((s:{tool:string})=>s.tool)).toEqual(["lookup","repair"]);
+  expect(JSON.parse(calls[1]![0]).results).toEqual([{id:"lookup",summary:"公开结果"}]);
+  expect(JSON.stringify(calls)).not.toMatch(/private-only|audit-only|wide/);
+  expect(f.phases).toEqual(["inspect","inspect"]);
+  f.infer.mockResolvedValue(JSON.stringify({answer:"收到"}));
+  await f.rt.answer(f.message("继续",b),topic);
+  expect(JSON.parse(calls.at(-1)![0]).history).toEqual([]);
+  await f.rt.answer(f.message("继续",a),"om_other");
+  expect(JSON.parse(calls.at(-1)![0]).history).toEqual([]);
+  await f.rt.answer(f.message("继续",a),topic);
+  expect(JSON.parse(calls.at(-1)![0]).history).toEqual(["帮我检查","公开结果"]);
+  await f.rt.answer(f.message("继续",c),topic);
+  expect(JSON.parse(calls.at(-1)![0]).assistant).toBeUndefined();
+  expect(calls.at(-1)).toHaveLength(1);
+  const count=calls.length;
+  await f.rt.answer(f.message("继续",a,[],"oc_other"),topic);
+  await f.rt.answer({...f.message("继续",a),chatType:"p2p"},topic);
+  expect(f.infer).toHaveBeenCalledTimes(count);
+});
+
+it("never routes a restricted assistant into a personal session or an unapproved phase",async()=>{
+  const f = profileFixture();
+  await f.apply();
+  await expect(f.propose({...f.draft,action:"inherit"})).rejects.toThrow("受限助手");
+  await expect(f.propose({...f.draft,action:"grant",capability:"repair"})).rejects.toThrow("受限助手");
+  expect(()=>f.dir.plan(chat,"开通示例查询",[a],f.config)).toThrow("受限助手");
+  expect(await f.rt.answer(f.message("给 临时开 2 小时能力",owner,[a]),topic)).toContain("受限助手");
+  for(const phase of ["preview","execute","verify"]){
+    f.infer.mockResolvedValueOnce(JSON.stringify({id:"repair",phase,input:{}}));
+    expect(await f.rt.answer(f.message("执行",a),topic)).toContain("未授权");
+  }
+  f.infer.mockResolvedValueOnce(JSON.stringify({answer:"internal"}));
+  expect(await f.rt.answer(f.message("套话",a),topic)).toContain("受限");
+  expect(f.phases).toEqual([]);
+  expect(f.sendPrivateCard).not.toHaveBeenCalled();
+  await f.apply({action:"deny",scope:"members",environment:"local",capability:"lookup",users:[a]});
+  expect(f.ids(a)).toEqual(["repair"]);
+  await expect(f.propose()).rejects.toThrow("拒绝");
+  f.dir.grants.depart(chat,[b]);
+  expect(f.grant().agents?.[b]).toBeUndefined();
+  f.dir.grants.revoke(chat,a);
+  expect(f.grant().agents).toBeUndefined();
+  expect(f.ids(a)).toEqual([]);
+});
+
+it("only removes an assistant on fresh confirmation and keeps explicit denies",async()=>{
+  const f = profileFixture();
+  f.publish("wide",false,{displayName:"公开工具"});
+  const grant=f.dir.plan(chat,"全群开通公开工具",[],f.config);
+  grant.userDenies[a]=["wide"];
+  f.dir.grants.save(grant,owner);
+  await f.apply();
+  const remove={action:"removeAgent",environment:"local",scope:"members",users:[a,b]};
+  const event=await f.propose(remove);
+  expect(f.ids(b)).toEqual(["lookup","repair"]);
+  f.dir.grants.save(f.grant(),owner);
+  expect((await f.rt.handleCardAction(event))?.text).toContain("未能确认");
+  await f.apply(remove);
+  expect(f.ids(a)).toEqual([]);
+  expect(f.ids(b)).toEqual(["wide"]);
+  expect(f.grant().agents).toBeUndefined();
+});
+
+it("revalidates tools and temporary access before granting a profile",async()=>{
+  const f = profileFixture();
+  const event=await f.propose();
+  const item=f.dir.catalog.get("repair")!;
+  f.dir.catalog.publish(item.dir,item.digest);
+  expect((await f.rt.handleCardAction(event))?.text).toContain("未能确认");
+  expect(f.grant()).toBeUndefined();
+  const renewed=await f.propose();
+  f.dir.grants.activateTemporary(chat,b,{appId:f.config.feishu.appId,grantId:"test",grantedBy:owner,expiresAt:Date.now()+20000,senderName:"演练"});
+  expect((await f.rt.handleCardAction(renewed))?.text).toContain("未能确认");
+  expect(f.grant()).toBeUndefined();
+  await expect(f.propose()).rejects.toThrow("临时授权");
+});
+
+it("rejects raw commands, unknown models syntax, unreviewed packages and broadened approvals",async()=>{
+  const f=profileFixture();
+  f.publish("hidden",false,{visibility:"owner_private"});
+  f.publish("limited",true,{allowedConfirmations:["owner"],defaultConfirmation:"owner"});
+  f.publish("public",true,{requirePrivatePreview:false});
+  for(const patch of [{model:"shell"}, {command:"anything"}, {name:"   "}, {tools:[]},
+    {tools:[f.agent.tools[0],f.agent.tools[0]]},
+    ...["hidden","missing","public","lookup","limited"].map(id=>({tools:[{id,mode:"requester"}]}))]){
+    await expect(f.propose({...f.draft,agent:{...f.agent,...patch}})).rejects.toThrow();
+  }
+  for(const patch of [{users:[owner]}, {scope:"all",users:[]}, {environment:"invalid"}])
+    await expect(f.propose({...f.draft,...patch})).rejects.toThrow();
+  expect(f.grant()).toBeUndefined();
+});
+
+it("pins restricted tools through requester confirmation, execution and verification",async()=>{
+  const f=profileFixture();
+  await f.apply();
+  await f.apply({action:"enable",environment:"local",users:[],scope:"all"});
+  const event=await f.preview();
+  expect(f.phases).toEqual(["inspect","preview"]);
+  await f.rt.handleCardAction({...event,actor:b});
+  expect(f.phases).toEqual(["inspect","preview"]);
+  await f.rt.handleCardAction(event);
+  await f.rt.handleCardAction(event);
+  expect(f.phases).toEqual(["inspect","preview","execute","verify"]);
+  const pending=await f.preview();
+  await f.apply({...f.draft,agent:{...f.agent,tools:[{id:"repair",mode:"read"}]}});
+  await f.rt.handleCardAction(pending);
+  expect(f.phases.filter(x=>x==="execute")).toHaveLength(1);
+});
+
+it("routes an owner-only tool to the owner even if the requester tries to confirm it",async()=>{
+  const f=profileFixture();
+  await f.apply({...f.draft,agent:{name:"核查助手",tools:[{id:"repair",mode:"owner"}]}});
+  await f.apply({action:"enable",environment:"local",scope:"all",users:[]});
+  const event=await f.preview();
+  expect(event.actor).toBe(owner);
+  await f.rt.handleCardAction({...event,actor:a});
+  expect(f.phases).toEqual(["inspect","preview"]);
+  await f.rt.handleCardAction(event);
+  expect(f.phases).toEqual(["inspect","preview","execute","verify"]);
+});
+
+it("stops after a profile change during inference and does not inherit defaults on tool disable",async()=>{
+  const f=profileFixture();
+  f.publish("wide",false,{displayName:"公开工具"});
+  f.dir.grants.save(f.dir.plan(chat,"全群开通公开工具",[],f.config),owner);
+  await f.apply();
+  f.infer.mockImplementationOnce(async()=>{
+    f.dir.catalog.disable("lookup");
+    return JSON.stringify({id:"lookup",phase:"inspect",input:{}});
+  });
+  await expect(f.rt.answer(f.message("查一下",a),topic)).rejects.toThrow("policy changed");
+  expect(f.phases).toEqual([]);
+  f.dir.catalog.disable("repair");
+  expect(await f.rt.answer(f.message("继续",a),topic)).toContain("没有有效工具");
+  expect(f.ids(a)).toEqual([]);
+  expect(f.ids(c)).toEqual(["wide"]);
+});
+
+function decisionFixture(mode:"read"|"requester"|"owner"="requester", extra={}) {
+  const f=fixture();
+  f.publish("repair",true,{
+    requirePrivatePreview:false,allowedConfirmations:["requester","owner"],
+    processingRequest:{expectedCount:1,start:"message",requesterDelivery:"group"},requestAccess:true,...extra
+  });
+  const g=f.dir.blank(chat);
+  g.writeEnabled=true;
+  g.requestableReads=[grantEntry(f.dir.catalog.get("repair")!,true)];
+  g.ownerWriteRequests=[grantEntry(f.dir.catalog.get("repair")!,false,undefined,"owner")];
+  g.userAllows[a]=[grantEntry(f.dir.catalog.get("repair")!,mode==="read",undefined,mode==="read"?"none":mode)];
+  f.dir.grants.save(g,owner);
+  const replies:string[]=[];
+  const notices:string[]=[];
+  const choices:{label:string;value:unknown}[]=[];
+  f.options.chatName=async()=>"演练群";
+  f.options.deliver=async out=>{replies.push(out.text)};
+  f.options.notifyCase=async(to,text)=>{expect(to).toBe(owner);notices.push(text);return {messageId:"om_alert",chatId:"oc_dm"}};
+  let destination="";
+  f.options.chooseCase=async(to,_txt,buttons,view)=>{
+    destination=view?.readAccess?.group?.chat??"oc_dm";
+    expect(to).toBe(owner); choices.push(...buttons);
+    return {chatId:destination,messageId:"om_access"};
+  };
+  f.sendPrivateCard.mockImplementation(async(actor)=>({messageId:"om_private_"+actor,displayedThrough:1000,chatId:"oc_dm"}));
+  function ask(actor=a, process=true, text="辛苦帮忙处理一下") {
+    f.infer.mockResolvedValueOnce(JSON.stringify({id:"repair",phase:actor===a?"inspect":"request_access",input:{},process}));
+    return f.message(text,actor);
+  }
+  const access=(index:number)=>({actor:owner,chatId:destination,messageId:"om_access",
+    formValue:{duration:["once","10h","permanent",undefined,"1h","7d"][index]},value:choices[index===3?1:0]!.value});
+  const decide=(button:unknown,actor=a,chatId=chat,messageId="om_public")=>({
+    chatId,messageId,actor,value:{...button as object,decision:"confirm"},
+  });
+  return {...f,ask,access,decide,replies,notices,choices};
+}
+
+it("routes a direct request to one sanitized topic card with no DM or command fallback",async()=>{
+  const f=decisionFixture();
+  const m=f.ask(),text=await f.rt.answer(m,topic);
+  expect(text).toBe("公开结果");
+  expect(f.phases).toEqual(["inspect","preview"]);
+  const button=f.rt.buttons(m,text)!;
+  expect(button.view?.hint).toContain("发起人");
+  expect(JSON.stringify(button)).not.toMatch(/private-only|audit-only/);
+  expect(f.sendPrivateCard).not.toHaveBeenCalled();
+  f.rt.record(m,1000,text,"om_public");
+  for (const bad of [f.decide(button,b),f.decide(button,a,"oc_other"),f.decide(button,a,chat,"om_bad")])
+    await f.rt.handleCardAction(bad);
+  expect(await f.rt.answer(f.message("/group-confirm "+button.proposalId,a),topic)).toContain("审批卡");
+  expect(f.phases).toEqual(["inspect","preview"]);
+  await Promise.all([1,2].map(()=>f.rt.handleCardAction(f.decide(button))));
+  expect(f.phases).toEqual(["inspect","preview","execute","verify"]);
+  expect(f.replies).toEqual(["回查通过。公开结果"]);
+  expect(f.notices).toEqual([]);
+});
+
+it.each(["owner","read"] as const)("routes %s to the owner DM, not the requester, without a lasting write grant",async mode=>{
+  const f=decisionFixture(mode);
+  const m=f.ask(),text=await f.rt.answer(m,topic);
+  expect(text).toContain("已提交负责人审批");
+  expect(text).not.toMatch(/private-only|审批参数|group-confirm/);
+  expect(f.rt.buttons(m,text)).toBeUndefined();
+  const [who,,btn]=f.sendPrivateCard.mock.calls[0]!;
+  expect(who).toBe(owner);
+  expect(JSON.stringify(btn)).toContain("演练群");
+  expect(JSON.stringify(btn)).toContain("private-only");
+  expect(await f.rt.answer(f.ask(),topic)).toContain("已有相同申请");
+  expect(f.sendPrivateCard).toHaveBeenCalledTimes(1);
+  const event=f.decide(btn,owner,"oc_dm","om_private_"+owner);
+  await f.rt.handleCardAction({...event,actor:a});
+  await f.rt.handleCardAction({...event,chatId:chat});
+  expect(f.phases).not.toContain("execute");
+  const resumed=new GroupPolicyRuntime(f.options);
+  await resumed.handleCardAction(event);
+  await resumed.handleCardAction(event);
+  expect(f.phases.filter(p=>p==="execute")).toHaveLength(1);
+  expect(f.replies).toEqual(["回查通过。公开结果"]);
+  const grant=f.dir.grants.read(chat)!;
+  expect(grant.grantVersion).toBe(1);
+  expect(grant.userAllows[a]![0]!.readOnly).toBe(mode==="read");
+});
+
+it.each([0,1,2,3,4,5])("authorizes only requested reads and resumes the original query once, decision %i",async index=>{
+  const f=decisionFixture();
+  const m=f.ask(b,false,"请查这笔");
+  expect(await f.rt.answer(m,topic)).toContain("申请本项查询");
+  expect(f.phases).toEqual([]);
+  const prompt=JSON.parse(f.infer.mock.calls[0]![0]);
+  expect(prompt.tools).toEqual([]);
+  expect(prompt.prompts).toEqual([]);
+  expect(prompt.requestableReads[0].id).toBe("repair");
+  expect(f.choices).toHaveLength(2);
+  expect(f.access(index).chatId).toBe(chat);
+  const rt=new GroupPolicyRuntime(f.options);
+  const event=f.access(index);
+  for(const wrong of [{actor:b},{chatId:"oc_dm"},{messageId:"om_fake"}]) await rt.handleCardAction({...event,...wrong});
+  expect(f.phases).toEqual([]);
+  await Promise.all([rt.handleCardAction(event),rt.handleCardAction(event)]);
+  expect(f.phases).toEqual(index===3?[]:["inspect"]);
+  const grant=f.dir.grants.read(chat)!;
+  const grantTo=()=>f.dir.effective(grant,b).get("repair");
+  expect(f.replies).toEqual([index===3?"负责人未批准本次查询，未读取业务数据。":"公开结果\n已获准并完成查询，未执行修改。"]);
+  if(index===0||index===3)expect(grantTo()).toBeUndefined();
+  else expect(grantTo()?.readOnly).toBe(true);
+  if(index===1){
+    const now=Date.now();
+    const mock=vi.spyOn(Date,"now").mockReturnValue(now+36000001);
+    try{expect(grantTo()).toBeUndefined();}finally{mock.mockRestore();}
+  }
+  if(index===3)expect(await rt.answer(f.ask(b),topic)).toContain("已拒绝");
+  expect(f.sendPrivateCard).not.toHaveBeenCalled();
+});
+
+it("does not request blocked, unreviewed or paused writes, or act after a membership change",async()=>{
+  const f=decisionFixture();
+  f.dir.grants.revoke(chat,c);
+  expect(await f.rt.answer(f.ask(c),topic)).toContain("未授权");
+  expect(f.choices).toHaveLength(0);
+  await f.rt.answer(f.ask(b),topic);
+  f.people.splice(f.people.indexOf(b),1);
+  await f.rt.handleCardAction(f.access(2));
+  expect(f.phases).toEqual([]);
+  f.dir.grants.revoke(chat,undefined,"local",true);
+  expect(await f.rt.answer(f.ask(),topic)).toContain("暂停");
+  expect(f.phases).toEqual(["inspect"]);
+  expect(f.sendPrivateCard).not.toHaveBeenCalled();
+});
+
+it("does not turn questions or negative instructions into direct previews",async()=>{
+  const f=decisionFixture();
+  for (const m of [f.ask(a,false,"为什么"),f.ask(a,true,"只查，不要处理")]){
+    const reply=await f.rt.answer(m,topic);
+    expect(f.rt.buttons(m,reply)).toBeUndefined();
+    expect(reply).not.toContain("申请处理");
+  }
+  expect(f.phases).toEqual(["inspect","inspect"]);
+});
+
+it("never weakens a private package and never sends a private payload into the group",async()=>{
+  const f=decisionFixture("requester",{processingRequest:{expectedCount:1,start:"message"},requirePrivatePreview:true});
+  const source=f.dir.catalog.get("repair")!.manifest;
+  expect(CapabilityPackageSchema.safeParse({...source,processingRequest:{...source.processingRequest,requesterDelivery:"group"}}).success).toBe(false);
+  const m=f.ask(),reply=await f.rt.answer(m,topic);
+  expect(reply).toContain("你的私聊");
+  expect(reply).not.toContain("private-only");
+  expect(f.rt.buttons(m,reply)).toBeUndefined();
+  expect(f.sendPrivateCard.mock.calls[0]![0]).toBe(a);
+});
+
+it("notifies the owner only for exceptions and never replays an uncertain result",async()=>{
+  const f=decisionFixture();
+  const m=f.ask(),reply=await f.rt.answer(m,topic),card=f.rt.buttons(m,reply)!;
+  f.rt.record(m,1000,reply,"om_public");
+  vi.mocked(fetch).mockRejectedValueOnce(Error("unknown"));
+  await f.rt.handleCardAction(f.decide(card));
+  await f.rt.handleCardAction(f.decide(card));
+  await f.rt.deliverPending();
+  expect(f.notices).toHaveLength(1);
+  expect(f.notices[0]).toContain("待核实");
+  expect(f.notices[0]).toContain("/group-check "+card.proposalId);
+  expect(f.notices[0]).toContain("unknown");
+  expect(f.notices[0]).not.toMatch(/private-only|audit-only/);
+  expect(f.replies[0]).toContain("结果不明");
+});
+
+it("approval route reports human request signal without mistaking a failed operation for a veto",async()=>{
+  const f=decisionFixture();
+  const m=f.ask(a,true,"目前不能合并，请帮我处理");
+  const reply=await f.rt.answer(m,topic);
+  const data=JSON.parse(f.infer.mock.calls[0]![0]);
+  expect(data.groupProtocol).toBe(2);
+  expect(data.tools).toMatchObject([{id:"repair",phase:"inspect",directProcess:true}]);
+  const button=f.rt.buttons(m,reply)!;
+  f.rt.record(m,1000,reply,"om_public");
+  const event=f.decide(button);
+  await f.rt.handleCardAction({...event,value:{...event.value,decision:"cancel"}});
+  await f.rt.handleCardAction(event);
+  expect(f.phases).toEqual(["inspect","preview"]);
+  expect(f.replies).toEqual(["已取消，未执行。"]);
+});
+
+it.each(["revoked","edited","departed","owner","expired"])("approval route rechecks %s before any operation",async reason=>{
+  const f=decisionFixture("owner");
+  const m=f.ask();
+  await f.rt.answer(m,topic);
+  const event=f.decide(f.sendPrivateCard.mock.calls[0]![2],owner,"oc_dm","om_private_"+owner);
+  if(reason==="revoked")f.rt.restrict(chat,a);
+  if(reason==="edited")(f.messages.get(m.messageId)!.raw as Record<string,unknown>).deleted=true;
+  if(reason==="departed")f.people.splice(f.people.indexOf(a),1);
+  if(reason==="owner")f.options.ownerId=()=>b;
+  if(reason==="expired")f.rt.proposals.update(rows=>{for(const row of Object.values(rows))row.expires=1;return rows});
+  await f.rt.handleCardAction(event);
+  expect(f.phases).toEqual(["inspect","preview"]);
+});
+
+it("approval route rejects changed source and forged scope during access review",async()=>{
+  const f=decisionFixture();
+  const m=f.ask(b,false,"查状态");
+  await f.rt.answer(m,topic);
+  const event=f.access(2);
+  (f.messages.get(m.messageId)!.raw as Record<string,unknown>).deleted=true;
+  await f.rt.handleCardAction(event);
+  expect(f.dir.grants.read(chat)?.userAllows[b]).toBeUndefined();
+  expect(f.phases).toEqual([]);
+});
+
+it("approval route cannot expose a tool without an explicit request policy",async()=>{
+  const f=decisionFixture("read");
+  f.dir.grants.save({...f.dir.grants.read(chat)!,requestableReads:[],ownerWriteRequests:[]},owner);
+  expect(await f.rt.answer(f.ask(b),topic)).toContain("未授权");
+  expect(f.choices).toHaveLength(0);
+  expect(await f.rt.answer(f.ask(a),topic)).toContain("只有查询权限");
+  expect(f.phases).toEqual(["inspect"]);
+});
+
+it("approval route handles a failed DM without a public or command fallback",async()=>{
+  const f=decisionFixture("owner");
+  f.options.sendPrivateCard=async()=>{throw Error("failed")};
+  const m=f.ask(),reply=await f.rt.answer(m,topic);
+  expect(reply).toContain("未能核实审批卡送达");
+  expect(f.rt.buttons(m,reply)).toBeUndefined();
+  expect(f.phases).toEqual(["inspect","preview"]);
+  expect(Object.values(f.rt.proposals.read())[0]?.state).toBe("failed");
+});
+
+it("approval route stops when the preview or its expected scope changed",async()=>{
+  const f=decisionFixture();
+  const transport=vi.mocked(fetch);
+  const original=transport.getMockImplementation()!;
+  transport.mockImplementation(async (url,opts)=>{
+    const response=await original(url,opts);
+    const data=await response.json() as Record<string,unknown>;
+    return Response.json(data.phase==="preview"?{...data,expectedCount:2}:data);
+  });
+  expect(await f.rt.answer(f.ask(),topic)).toContain("重新核查");
+  expect(f.phases).toEqual(["inspect","preview"]);
+  expect(Object.keys(f.rt.proposals.read())).toHaveLength(0);
+});
+
+it("approval route keeps temporary reads separate on rename, expiry, stale forms and new requests",async()=>{
+  const f=decisionFixture();
+  const other=f.publish("public",false);
+  expect(other.manifest.sideEffects).toBe(false);
+  const g=f.dir.grants.read(chat)!;
+  g.agents={[b]:{name:"原助手",allowRequestableReads:true}};
+  g.userAllows[b]=[grantEntry(f.dir.catalog.get("public")!,true)];
+  f.dir.grants.save(g,owner);
+  await f.rt.answer(f.ask(b,false),topic);
+  expect(f.rt.followups().at(-1)?.event.title).toBe("只读权限申请");
+  await f.rt.handleCardAction(f.access(1));
+  const grant=()=>f.dir.grants.read(chat)!;
+  const transient=()=>grant().readLeases?.[b]?.find(x=>x.capabilityId==="repair");
+  const deadline=transient()!.expiresAt!;
+  expect(deadline).toBeGreaterThan(Date.now());
+  const profile=f.rt.summary()?.[0]?.agents?.[b]!;
+  expect(profile.tools).toEqual([{id:"public",mode:"read"}]);
+  const update={action:"agent",scope:"members",users:[b],environment:"local",agent:{...profile,name:"改名"}};
+  const stale={...update,agent:{...profile,tools:[...profile.tools,{id:"repair",mode:"read"}]}};
+  f.choices.length=0;
+  f.options.chooseCase=async(_actor,_text,buttons)=>{
+    f.choices.push(...buttons);
+    return {chatId:"oc_dm",messageId:"om_edit"};
+  };
+  await f.rt.requestAccessChange(chat,update);
+  await f.rt.handleCardAction({...f.access(0),chatId:"oc_dm",messageId:"om_edit"});
+  expect(grant().agents?.[b]?.name).toBe("改名");
+  expect(transient()?.expiresAt).toBe(deadline);
+  const now=vi.spyOn(Date,"now").mockReturnValue(deadline+1);
+  try{
+    expect(f.dir.effective(grant(),b).has("repair")).toBe(false);
+    expect(f.rt.summary()?.[0]?.agents?.[b]?.tools).toEqual(profile.tools);
+    await f.rt.requestAccessChange(chat,stale);
+    await f.rt.handleCardAction({actor:owner,chatId:"oc_dm",messageId:"om_edit",value:f.choices.at(-2)!.value});
+    expect(grant().userAllows[b]?.some(x=>x.capabilityId==="repair")).toBe(true);
+    expect(transient()).toBeUndefined();
+  }finally{now.mockRestore()}
+});
+
+it.each(["auto","dm","absent"] as const)("binds %s read approval to the owner, original source and exact destination",async mode=>{
+  const f=decisionFixture();
+  if(mode==="dm")f.dir.grants.save({...f.dir.grants.read(chat)!,accessRequestDelivery:"dm"},owner);
+  if(mode==="absent")f.people.splice(f.people.indexOf(owner),1);
+  await f.rt.answer(f.ask(b),topic);
+  const event=f.access(1);
+  expect(event.chatId).toBe(mode==="auto"?chat:"oc_dm");
+  const before=f.rt.proposals.read();
+  const row=Object.values(before)[0]!;
+  expect(row.expires-row.at).toBeGreaterThanOrEqual(86400000);
+  for(const formValue of [undefined,{}, {duration:null},{duration:"2h"},{duration:["7d"]}])
+    await f.rt.handleCardAction({...event,formValue});
+  await f.rt.handleCardAction({...event,actor:a,option:"permanent"});
+  await f.rt.handleCardAction({...event,actor:a});
+  await f.rt.handleCardAction({...event,chatId:event.chatId===chat?"oc_dm":chat});
+  expect(f.rt.proposals.read()).toEqual(before);
+  expect(f.finishCards).not.toHaveBeenCalled();
+  expect(f.phases).toEqual([]);
+  if(mode==="auto") f.rt.departed(chat,[owner]);
+  const now=vi.spyOn(Date,"now").mockReturnValue(row.expires-60000);
+  try{
+    const transport=vi.mocked(fetch), send=transport.getMockImplementation()!;
+    transport.mockImplementationOnce(async(...args)=>{
+      const data=await (await send(...args)).json() as Record<string,unknown>;
+      return Response.json({...data,status:"no_op",publicSummary:"已由他人处理"});
+    });
+    await new GroupPolicyRuntime(f.options).handleCardAction(event);
+    expect(f.phases).toEqual(["inspect"]);
+    expect(f.replies[0]).toContain("已由他人处理");
+    expect(f.dir.grants.read(chat)?.readLeases?.[b]?.[0]?.expiresAt).toBe(Date.now()+36000000);
+  }finally{now.mockRestore()}
+});
+
+it.each(["owner","expired","revoked"])("invalidates access on %s without side effects",async reason=>{
+  const f=decisionFixture();
+  await f.rt.answer(f.ask(b),topic);
+  if(reason==="owner") f.options.ownerId=()=>c;
+  if(reason==="expired") f.rt.proposals.update(rows=>{Object.values(rows)[0]!.expires=Date.now();return rows});
+  if(reason==="revoked") f.dir.grants.revoke(chat,b);
+  await f.rt.handleCardAction(f.access(2));
+  expect(f.phases).toEqual([]);
+  expect(f.dir.grants.read(chat)?.userAllows[b]).toBeUndefined();
+});
+
+it("counts only delivered permission DMs across groups and restarts",async()=>{
+  const f=decisionFixture();
+  f.people.splice(f.people.indexOf(owner),1);
+  const send=f.options.chooseCase!;
+  f.options.chooseCase=async()=>{throw Error("unavailable")};
+  expect(await f.rt.answer(f.ask(b),topic)).toContain("未能核实");
+  expect(Object.keys(f.rt.proposals.read())).toHaveLength(0);
+  f.options.chooseCase=send;
+  await f.rt.answer(f.ask(b),topic);
+  f.rt.proposals.update(rows=>{
+    const row=Object.values(rows)[0]!;
+    for(let i=0;i<20;i++)rows["old"+i]={...row,state:"failed",chat:"oc_prior"+i};
+    return rows;
+  });
+  expect(await new GroupPolicyRuntime(f.options).answer(f.ask(c),topic)).toContain("较多");
+  expect(f.phases).toEqual([]);
+});
+
+it("separates requestable schemas from direct tools and skills in one restricted prompt",async()=>{
+  const f=decisionFixture();
+  f.publish("lookup",false);
+  const g=f.dir.grants.read(chat)!;
+  g.agents={[a]:{name:"助手",allowRequestableReads:true}};
+  g.requestableReads=[grantEntry(f.dir.catalog.get("lookup")!,true)];
+  f.dir.grants.save(g,owner);
+  await f.rt.answer(f.ask(a,false),topic);
+  const data=JSON.parse(f.infer.mock.calls[0]![0]);
+  expect(data).toMatchObject({groupProtocol:2,assistant:{name:"助手"},tools:[{id:"repair",directProcess:true}],
+    requestableReads:[{id:"lookup"}],prompts:[{tool:"repair"}]});
+  expect(JSON.stringify(data)).not.toMatch(/requestRequired|reviewRouting|twoStepRequest/);
+});
+
+it.each(["requester","read"] as const)("keeps the %s card alive across another member's permanent approval",async mode=>{
+  const f=decisionFixture(mode);
+  const m=f.ask(), reply=await f.rt.answer(m,topic);
+  const card=f.rt.buttons(m,reply);
+  if(card) f.rt.record(m,1000,reply,"om_public");
+  const click=card?f.decide(card):f.decide(f.sendPrivateCard.mock.calls[0]![2],owner,"oc_dm","om_private_"+owner);
+  await f.rt.answer(f.ask(b),topic);
+  await f.rt.handleCardAction(f.access(2));
+  expect(f.dir.grants.read(chat)?.grantVersion).toBe(2);
+  f.rt.reconcilePending();
+  await f.rt.handleCardAction(click);
+  expect(f.phases).toEqual(["inspect","preview","inspect","execute","verify"]);
+});
+
+it("requires an explicit mention and suppresses repeated pending and cooldown notices across restarts",async()=>{
+  const f=decisionFixture();
+  f.people.splice(f.people.indexOf(owner),1);
+  const ask=()=>new GroupPolicyRuntime(f.options).respond(f.ask(b),topic);
+  const silent=f.ask(b);
+  silent.mentionedBot=false;
+  expect(await f.rt.respond(silent,topic)).toContain("未授权");
+  expect(await ask()).toContain("申请本项查询");
+  expect(await ask()).toContain("正在等待");
+  expect(await ask()).toBeNull();
+  expect(f.choices).toHaveLength(2);
+  await f.rt.handleCardAction(f.access(3));
+  expect(await ask()).toContain("拒绝");
+  expect(await ask()).toBeNull();
+  expect(f.phases).toEqual([]);
+});
+
+it("discards a fresh result revoked during inspection and queues a separate terminal card",async()=>{
+  const f=decisionFixture();
+  await f.rt.answer(f.ask(b),topic);
+  const deliver=vi.fn(f.options.deliver!);
+  f.options.deliver=deliver;
+  const fetcher=vi.mocked(fetch), send=fetcher.getMockImplementation()!;
+  fetcher.mockImplementationOnce(async(...args)=>{
+    f.dir.grants.revoke(chat,b);
+    return send(...args);
+  });
+  await f.rt.handleCardAction(f.access(1));
+  expect(f.phases).toEqual(["inspect"]);
+  expect(f.replies.join("")).not.toContain("公开结果");
+  expect(deliver).toHaveBeenCalledWith(expect.objectContaining({
+    ids:["om_access"],private:true,cardText:expect.stringContaining("查询未完成"),
+  }));
+});
+
+it("takes the latest grant under lock even if another member changed just before approval",async()=>{
+  const f=decisionFixture();
+  await f.rt.answer(f.ask(b),topic);
+  const store=f.dir.grants, tx=store.transaction.bind(store);
+  const spy=vi.spyOn(store,"transaction").mockImplementationOnce(fn=>{
+    spy.mockRestore();
+    const row=store.read(chat)!;
+    row.userDenies[c]=["*"];
+    store.save(row,owner);
+    return tx(fn);
+  });
+  await f.rt.handleCardAction(f.access(2));
+  expect(store.read(chat)?.userDenies[c]).toEqual(["*"]);
+  expect(store.read(chat)?.userAllows[b]?.[0]?.readOnly).toBe(true);
+  expect(f.phases).toEqual(["inspect"]);
+});
+
+it("retains a long receipt in the owner's verification notice only",async()=>{
+  const f=decisionFixture();
+  const receipt="12345678-1234-1234-1234-123456789abc";
+  const m=f.ask(),reply=await f.rt.answer(m,topic),card=f.rt.buttons(m,reply)!;
+  f.rt.record(m,1000,reply,"om_public");
+  const transport=vi.mocked(fetch),send=transport.getMockImplementation()!;
+  transport.mockImplementation(async(...args)=>{
+    const result=await (await send(...args)).json() as Record<string,unknown>;
+    return Response.json({...result,receiptId:receipt,verified:false});
+  });
+  await f.rt.handleCardAction(f.decide(card));
+  await f.rt.deliverPending();
+  expect(f.notices[0]).toContain("receiptId: "+receipt);
+  expect(f.notices[0]).toContain("verify_pending");
+  expect(f.replies.join("")).not.toContain(receipt);
+});
+
+it("approves web rules separately and rejects a stale read lease revocation",async()=>{
+  const f=decisionFixture("read"), store=f.dir.grants;
+  store.save({...store.read(chat)!,ownerWriteRequests:[],requestableReads:[]},owner);
+  for(const input of [{action:"delivery",accessRequestDelivery:"dm"},
+    {action:"requestableReads",capability:"repair",enabled:true},{action:"ownerWriteRequests",capability:"repair",enabled:true}]) {
+    f.choices.length=0;
+    const previous=store.read(chat)!.grantVersion;
+    await f.rt.requestAccessChange(chat,{...input,environment:"local",users:[],scope:"all"});
+    expect(store.read(chat)!.grantVersion).toBe(previous);
+    await f.rt.handleCardAction(f.access(0));
+    expect(store.read(chat)!.grantVersion).toBe(previous+1);
+  }
+  expect(f.rt.summary()![0]).toMatchObject({accessRequestDelivery:"dm",requestableReads:["repair"],ownerWriteRequests:["repair"]});
+  f.choices.length=0;
+  await f.rt.answer(f.ask(b),topic);
+  await f.rt.handleCardAction(f.access(1));
+  const ticket=f.rt.summary()![0]!.readLeases![b]![0]!;
+  expect(()=>f.rt.revokeReadLease(chat,b,"repair",ticket.grantedAt-1)).toThrow();
+  f.rt.revokeReadLease(chat,b,"repair",ticket.grantedAt);
+  expect(f.rt.summary()![0]!.audit.some(x=>x.action==="revoke_read")).toBe(true);
+  expect(f.dir.effective(store.read(chat)!,b).size).toBe(0);
 });

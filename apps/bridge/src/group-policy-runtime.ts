@@ -20,11 +20,15 @@ import {
   groupSourceDigest,
   HttpCapabilityAdapter,
   CliCapabilityAdapter,
+  GroupMcpCapabilityAdapter,
   type GroupPhase,
   type PolicyEngine,
 } from "@codebridge/policy";
 
-import { GroupDirectory, allEntries, grantEntry, type GroupGrantRecord } from "./group-grants.js";
+import { accessDelivery, matchesPin } from "./group-policy-eval.js";
+import { directReview } from "./group-direct-review.js";
+import { GroupDirectory, grantEntry, catalogCapability, type GroupGrantRecord } from "./group-grants.js";
+import { agentProfiles, planAgent } from "./group-agent.js";
 import { hasPublishIntent, parseDeploymentCommand } from "./deployment.js";
 import { caseOptions, classifyOwner, hasAnchor, parseIntent, type GroupLine, type Intent } from "./case-router.js";
 import { scaffoldCase, testPackage } from "./case-draft.js";
@@ -35,9 +39,11 @@ type Binding = (ReturnType<typeof groupBindings> extends Map<string, infer B> ? 
   readOnly?: boolean;
 };
 export type ProposalButton = { canContinue?: boolean; proposalId: string; token: string; kind: "group_proposal"; view?: DecisionView };
-export type CardClick = { actor: string; messageId: string; chatId: string; value: unknown };
+export type CardClick = { actor: string; messageId: string; chatId: string; value: unknown; option?: unknown; formValue?: unknown };
 type Input = Record<string, unknown>;
 type ProcessingProof = {
+  direct?: true;
+  ownerException?: true;
   question: string;
   questionHash: string;
   reply: string;
@@ -55,6 +61,7 @@ type InspectionOffer = {
 };
 const requestProcessing = /^申请处理[。！!]?$/u;
 type Outcome = {
+  cardText?: string;
   text: string;
   source: string;
   thread: boolean;
@@ -66,7 +73,23 @@ type Outcome = {
 };
 type ChoiceAction = "takeover" | "investigate" | "propose_fix" | "scaffold_draft";
 type ChoiceButton = { label: string; value: { kind: "case_choice"; token: string } };
-type Pending = {
+type AccessReview = {
+  owner: string;
+  dm: boolean;
+  sentAt?: number;
+  pendingNotified?: boolean;
+  declineNotified?: boolean;
+  tokens: Record<string, "approve" | "reject">;
+  card?: { chatId: string; messageId: string };
+  decision?: "once" | "permanent" | "reject" | number;
+  decidedAt?: number;
+};
+export type Pending = {
+  scopeHash?: string;
+  accessReview?: AccessReview;
+  notifyOwner?: { text: string; next: number };
+  reviewOwner?: string;
+  declinedAt?: number;
   processing?: ProcessingProof;
   temporary?: {
     user: string;
@@ -132,7 +155,7 @@ type Pending = {
   grant?: GroupGrantRecord;
   grantHash?: string;
   pendingCard?: string;
-  cards?: Record<string, { tokenHash: string; actor?: string; codeHash?: string }>;
+  cards?: Record<string, { tokenHash: string; actor?: string; codeHash?: string; dm?: string }>;
   postedId?: string;
   thread?: boolean;
   patch?: GroupPolicy;
@@ -143,7 +166,7 @@ type Pending = {
   receipt?: string;
   state: "pending" | "executing" | "unknown" | "verify_pending" | "verified" | "failed";
 };
-type Context = {
+export type Context = {
   config: () => AppConfig;
   dataDir: string;
   policy: PolicyEngine;
@@ -156,7 +179,7 @@ type Context = {
     actor: string,
     text: string,
     button: ProposalButton,
-  ) => Promise<{ messageId: string; displayedThrough: number }>;
+  ) => Promise<{ messageId: string; displayedThrough: number; chatId?: string }>;
   deliver?: (result: Outcome) => Promise<void>;
   finishCards?: (ids: string[], status: string) => Promise<void>;
   chooseCase?: (
@@ -170,7 +193,7 @@ type Context = {
   privatePreview?: (actor: string, text: string) => Promise<number>;
   read: (id: string) => Promise<FeishuMessage | undefined>;
   save: (p: GroupPolicy) => void;
-  infer: (prompt: string, investigation?: boolean) => Promise<string>;
+  infer: (prompt: string, investigation?: boolean, model?: string) => Promise<string>;
 };
 const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const caseGate = {
@@ -193,7 +216,7 @@ const ajv = new Ajv({ strict: true, ownProperties: true, addUsedSchema: false })
 const unavailable = "无法核实原消息或发送者，请稍后重新发送。";
 const changed = "原消息已删除，或正文、@ 对象已变更，本次请求已失效。请重新发送。";
 
-function nativeBody(content: unknown, rawMentions: unknown) {
+export function nativeBody(content: unknown, rawMentions: unknown) {
   if (typeof content !== "string") return;
   let body: unknown;
   try {
@@ -301,7 +324,13 @@ export class GroupPolicyRuntime {
     this.proposals = this.dir?.grants.proposals(() => legacy.read()) ?? legacy;
     this.proposals.update((rows) => {
       for (const [id, r] of Object.entries(rows)) {
-        if (r.state === "pending" && this.dir?.grants.hasDecision(r.chat, id)) {
+        if (r.processing?.direct && r.state==="pending" && !r.previewHash && !r.cards) {
+          r.state="failed";
+          this.queue(id,r,"审批卡未确认送达，本次未执行。");
+        } else if (r.accessReview && (r.state === "executing" || (r.state==="pending" && !r.accessReview.card))) {
+          r.state="failed";
+          this.queue(id,r,"查询申请中断，请重新核对。没有执行写入。");
+        } else if (r.state === "pending" && this.dir?.grants.hasDecision(r.chat, id)) {
           r.state = "unknown";
           this.queue(id, r, "原确认记录不完整，请人工核实。不会重新执行。");
         } else if (
@@ -322,15 +351,18 @@ export class GroupPolicyRuntime {
     });
   }
 
-  private queue(id: string, r: Pending, text: string) {
+  private queue(id: string, r: Pending, text: string, cardText?: string) {
     if (!this.ctx.deliver) return;
+    if (r.binding && !r.accessReview && !r.caseId && (r.state==="unknown" || r.state==="verify_pending") && this.ctx.notifyCase)
+      r.notifyOwner = {text:"业务执行结果待核实",next:0};
     r.feedback = {
       proposalId: id,
       text,
       source: r.source,
       thread: !!r.thread,
-      ids: Object.keys(r.cards ?? {}),
-      private: !!r.privateThrough || !!r.confirmationMessage,
+      ids: r.accessReview?.card ? [r.accessReview.card.messageId] : Object.keys(r.cards ?? {}),
+      ...(r.accessReview?.card ? {cardText:cardText ?? "申请已失效。"} : {}),
+      private: !!r.accessReview || !!r.privateThrough || !!r.confirmationMessage,
       attempts: 0,
       next: 0,
     };
@@ -341,6 +373,20 @@ export class GroupPolicyRuntime {
     const deliver = this.ctx.deliver;
     if (!deliver || !this.dir || this.ctx.config().feishu.appId !== this.dir.grants.appId) return;
     for (const [id, r] of Object.entries(this.proposals.read())) {
+      if (r.notifyOwner && r.notifyOwner.next<=Date.now() && !this.delivering.has(id) && r.state!=="verified") {
+        this.delivering.add(id);
+        try {
+          const ok = await this.direct.alertOwner(id,r,r.notifyOwner.text).catch(()=>false);
+          this.proposals.update(rows=>{
+            const current=rows[id];
+            if (current?.notifyOwner) {
+              if (ok || current.state==="verified") delete current.notifyOwner;
+              else current.notifyOwner.next=Date.now()+300000;
+            }
+            return rows;
+          });
+        } finally { this.delivering.delete(id); }
+      }
       const entry = r.feedback;
       if (!entry || entry.next > Date.now() || this.delivering.has(id) || this.updating.has(id)) continue;
       this.delivering.add(id);
@@ -402,6 +448,7 @@ export class GroupPolicyRuntime {
   async respond(msg: FeishuMessage, topic: string, prior?: string) {
     if (prior && prior !== msg.messageId && msg.chatType === "group") this.priorQuestion.set(msg, prior);
     const reply = await this.answer(msg, topic);
+    if (reply === "") return null;
     const id = /^\/group-confirm ([a-f0-9]{24})\b/.exec(msg.content.trim())?.[1];
     if (id && this.ctx.deliver && this.proposals.read()[id]?.confirmationMessage === msg.messageId) {
       await this.deliverPending();
@@ -424,6 +471,10 @@ export class GroupPolicyRuntime {
         }
         continue;
       }
+      if (r.scopeHash && r.accessReview?.card && r.state==="failed" && !r.feedback && !r.feedbackDelivered) {
+        this.queue(id,r,"查询申请已失效，未执行。");
+        changed=true;
+      }
       if (r.state !== "pending" || (!r.grant && !r.temporary && !this.entries(r.chat))) continue;
       try {
         if (r.expires > Date.now()) {
@@ -435,6 +486,10 @@ export class GroupPolicyRuntime {
       }
       r.state = "failed";
       changed = true;
+      if (r.accessReview?.card) {
+        r.privateThrough=Date.now();
+        this.queue(id,r,"查询申请已过期或授权已变更，未执行。");
+      } else if (r.processing?.direct && r.privateThrough) this.queue(id,r,"审批已失效，未执行。");
       this.dir.catalog.audit("invalidated", r.chat, { actor: r.actor, id, state: r.state });
       if (r.cards) void this.ctx.finishCards?.(Object.keys(r.cards), "该提案已失效。").catch(() => {});
       if (r.temporary?.card) void this.finishCaseCards(r.chat, [r.temporary.card.messageId], "临时授权确认已失效。");
@@ -534,6 +589,17 @@ export class GroupPolicyRuntime {
   grantVersions() {
     return this.dir?.grants.list().map((g) => [g.chatId, g.grantVersion]);
   }
+  revokeReadLease(chat:string, user:unknown, capability:unknown, grantedAt:unknown) {
+    const dir=this.dir;
+    if (!dir || !this.entries(chat) || !this.permittedChat(chat) ||
+        dir.grants.appId!==this.ctx.config().feishu.appId || typeof user!=="string" || !/^ou_\w+$/.test(user) ||
+        typeof capability!=="string" || typeof grantedAt!=="number" || !Number.isSafeInteger(grantedAt))
+      throw Error("请刷新后核对限时授权");
+    dir.grants.revokeReadLease(chat,user,capability,"local",grantedAt);
+    dir.catalog.audit("revoke_read",chat,{actor:"local",appId:dir.grants.appId,id:capability,targets:[user]});
+    this.reconcilePending();
+  }
+
   revokeTemporaryAccess(chat:string,user:unknown,expiresAt:unknown){
     if(!this.dir||!this.policy(chat)||typeof user!=="string"||!/^ou_\w+$/.test(user)||
       typeof expiresAt!=="number"||this.dir.grants.temporary(chat,user)?.expiresAt!==expiresAt)
@@ -550,9 +616,7 @@ export class GroupPolicyRuntime {
       catch{throw Error("离线校验未通过，请在主机核对能力声明和测试用例");}
     }
     this.dir.catalog.disable(id);
-    for(const grant of this.dir.grants.list()){
-      if(allEntries(grant).some(entry=>entry.capabilityId===id)) this.invalidate(grant.chatId);
-    }
+    this.reconcilePending();
     return {disabled:true};
   }
 
@@ -563,8 +627,10 @@ export class GroupPolicyRuntime {
         const m = r.item?.manifest;
         return { id:r.id, epoch:r.epoch,name:r.name, status:r.status, version:r.version, risk:r.risk, visibility:r.visibility,
           ...(m ? { summary:m.summary, environments:m.environments, confirmation:m.defaultConfirmation,
-            privatePreview:m.requirePrivatePreview, phases:m.supportedPhases, aliases:m.aliases, adapter:m.adapter.kind,
-            expectedCount:m.processingRequest?.expectedCount,
+            confirmations:m.allowedConfirmations, privatePreview:m.requirePrivatePreview,
+            phases:m.supportedPhases, aliases:m.aliases, adapter:m.adapter.kind,
+            expectedCount:m.processingRequest?.expectedCount, messageRequest:m.processingRequest?.start==="message",
+            groupConfirmation:m.processingRequest?.requesterDelivery==="group", requestAccess:m.requestAccess,
             parameters:Object.keys((m.inputSchema as { properties?:object }).properties ?? {}) } : {}) };
       });
   }
@@ -574,12 +640,20 @@ export class GroupPolicyRuntime {
   private packages(p: GroupPolicy) {
     const result = new Map<string, CatalogItem>();
     const g = this.entries(p.chatId);
-    if (g)
-      for (const b of allEntries(g)) {
+    if (g) {
+      const pins = [...g.defaultCapabilities, ...Object.values(g.userAllows).flat(),
+        ...g.requestableReads ?? [], ...g.ownerWriteRequests ?? []];
+      for (const b of pins) {
         if (result.has(b.capabilityId)) continue;
-        const item = this.dir!.find(g, b);
-        if (item) result.set(b.capabilityId, item);
+        const item=this.dir!.find(g,b);
+        if (item) result.set(b.capabilityId,item);
       }
+      for (const lease of Object.values(g.readLeases ?? {}).flat()) {
+        if (result.has(lease.capabilityId) || lease.expiresAt<=Date.now()) continue;
+        const item=this.dir!.catalog.get(lease.capabilityId);
+        if (item && matchesPin(g,item,lease)) result.set(lease.capabilityId,item);
+      }
+    }
     return result;
   }
   private tools(p: GroupPolicy) {
@@ -620,17 +694,19 @@ export class GroupPolicyRuntime {
           ? { chat:notice.chatId, message:notice.messageId, actor:info.owner } : undefined,
         event: {
           kind: info ? "case" : "operation",
-          title: info?.summary || (info ? "技术排查" : "受控操作"),
-          owner: info ? (info.owner ? "已接管的负责人" : "等待负责人") :
+          title: row.accessReview ? "只读权限申请" : info?.summary || (info ? "技术排查" : "受控操作"),
+          owner: row.accessReview ? "负责人" : info ? (info.owner ? "已接管的负责人" : "等待负责人") :
             row.binding?.confirm==="requester" ? "发起人" : row.binding?.confirm==="owner" ? "负责人" : "指定审批人",
           at: row.experience?.verifiedAt ?? row.at,
           deadline: row.state === "pending" ? expires : undefined,
-          execution: info ? info.owner ? "已接管" : "已登记" :
+          execution: row.accessReview ? (row.accessReview.decision==="reject" ? "已拒绝" :
+            ({pending:"等待授权",executing:"正在查询",verified:"已查询",failed:"已停止",unknown:"待核实",verify_pending:"待核实"})[row.state]) :
+            info ? info.owner ? "已接管" : "已登记" :
             ({pending:"待确认",executing:"执行中",failed:"已停止",unknown:"执行结果不明",verify_pending:"已提交",verified:"已执行"})[row.state],
           approval: info ? row.state==="pending" && info.preview ?
             (expired ? "工单已过期" : previewExpired ? "回群预览已过期，请重新生成" : "等待确认回群") : undefined :
             row.confirmedBy ? "已有审批决定" : expired ? "已过期" : row.state === "pending" ? "等待审批" : undefined,
-          verification: row.processing?.countConflict ? "影响数量异常，须人工核对" :
+          verification: row.accessReview ? "仅查询，未执行写入" : row.processing?.countConflict ? "影响数量异常，须人工核对" :
             row.receipt && row.state === "verified" ? "回执与状态均已核验" :
             row.receipt ? "已有回执，尚待回查" : info?.facts.length ? "已有只读核查记录" : "未核实业务结果",
           delivery: row.feedbackDelivered ? "反馈已受理" : row.feedback ? "反馈待核实" :
@@ -676,7 +752,7 @@ export class GroupPolicyRuntime {
         }
       };
       const changes = this.dir?.catalog.history(p.chatId,50).flatMap(row=>{
-        if(!["web_grant","restrict","temporary_granted","temporary_cancelled"].includes(row.action)) return [];
+        if(!["web_grant","restrict","revoke_read","temporary_granted","temporary_cancelled"].includes(row.action)) return [];
         const detail=row.detail as {actor?:string;action?:string;appId?:string;capability?:string};
         if(detail.appId && detail.appId!==this.ctx.config().feishu.appId) return [];
         return [{actor:detail.actor??"local",at:Number((row as {at?:unknown}).at),action:row.action==="web_grant"?"web_"+detail.action:row.action,state:"verified"}];
@@ -685,6 +761,17 @@ export class GroupPolicyRuntime {
       return {
         chat: p.chatId,
         grantVersion: grant?.grantVersion,
+        agents: grant && agentProfiles(grant),
+        accessRequestDelivery: grant?.accessRequestDelivery,
+        requestableReads: grant?.requestableReads?.map(x=>x.capabilityId),
+        ownerWriteRequests: grant?.ownerWriteRequests?.map(x=>x.capabilityId),
+        readLeases: grant && !unavailable ? Object.fromEntries(Object.entries(grant.readLeases??{}).map(([actor,list])=>{
+          const effective=this.dir!.effective(grant,actor,catalogSnapshot);
+          return [actor,list.filter(l=>l.expiresAt>Date.now() && effective.has(l.capabilityId) &&
+            !grant.userAllows[actor]?.some(b=>b.capabilityId===l.capabilityId)).map(
+              ({capabilityId,approvedVersion,approvedEpoch,grantedBy,grantedAt,expiresAt})=>
+                ({capabilityId,approvedVersion,approvedEpoch,grantedBy,grantedAt,expiresAt}))];
+        })) : undefined,
         temporary: this.dir?.grants.activeTemporary(p.chatId),
         bindings,
         effectiveRules: grant && !unavailable ? Object.fromEntries(["",...users].map(id=>[id,
@@ -857,7 +944,11 @@ export class GroupPolicyRuntime {
     const view: DecisionView = permission
       ? { kind: "permission", deadline: row.expires, hint: "仅所有者可确认",
           fields: [["环境", permission.environment], ["变更后写入", permission.writeEnabled ? "开启" : "关闭"]] }
-      : { kind: "approval", deadline: row.expires };
+      : row.processing?.direct
+        ? { kind:"approval",businessDecision:"requester",deadline:row.expires,summary:this.dir?.catalog.get(row.binding!.id)?.manifest.displayName,
+          fields:[["操作环境",this.entries(row.chat)?.environment??""],["预计影响",row.processing.expectedCount+" 条"]],
+          hint:"仅本次请求的发起人可确认" }
+        : { kind: "approval", deadline: row.expires };
     return { kind: "group_proposal", proposalId: id, token, view };
   }
 
@@ -899,7 +990,12 @@ export class GroupPolicyRuntime {
   invalidate(chat: string) {
     this.proposals.update((all) => {
       for (const item of Object.values(all))
-        if (item.chat === chat && item.state === "pending") item.state = "failed";
+        if (item.chat === chat && item.state === "pending") {
+          if (item.scopeHash) {
+            try { this.current(item); continue; } catch { /* affected binding */ }
+          }
+          item.state = "failed";
+        }
       return all;
     });
   }
@@ -929,11 +1025,28 @@ export class GroupPolicyRuntime {
     this.ctx.save(next);
   }
 
+  private reviews?: ReturnType<typeof directReview>;
+  private get direct() {
+    if (!this.dir) throw Error("Missing catalog");
+    return this.reviews ??= directReview({
+      ctx:this.ctx,dir:this.dir,proposals:this.proposals,hash,summary:caseSummary,
+      blocked:text=>enforceOutputGate(caseGate,text).blocked,
+      validate:(item,input)=>!!ajv.validate(item.manifest.inputSchema,input),
+      current:r=>this.current(r), source:(...args)=>this.source(...args),
+      id:m=>this.id(m), stage:(...args)=>this.stage(...args),
+      inspect:(row,id)=>this.call(row,"inspect",id),
+      queue:(...args)=>this.queue(...args),deliverPending:()=>this.deliverPending(),
+      permittedChat:chat=>this.permittedChat(chat),
+    });
+  }
+
   private stage(m: FeishuMessage, p: Pending, description: string) {
     const key = this.id(m);
     if (!description.trim() || Buffer.byteLength(description) > 6000 || p.expires <= Date.now())
       return "无法完整展示有效预览，未建立提案。";
-    const reply = p.privateThrough
+    const reply = p.processing?.direct
+      ? description
+      : p.privateThrough
       ? description +
         (p.cards
           ? "\n请确认人打开机器人私聊，核对后点击确认或取消。"
@@ -949,6 +1062,8 @@ export class GroupPolicyRuntime {
       for (const item of Object.values(all)) {
         if (
           !item.escalation &&
+          !item.accessReview &&
+          !item.processing?.direct &&
           !item.selector &&
           !item.caseId &&
           item.state === "pending" &&
@@ -1069,9 +1184,23 @@ export class GroupPolicyRuntime {
         ? this.dir.policy(this.dir.blank(r.chat))
         : undefined);
     if (r.grant && this.dir?.version(r.grant) !== r.grantHash) throw Error("catalog changed");
-    if (!p || this.version(p) !== r.version) throw Error("policy changed");
+    if (!p) throw Error("policy changed");
+    if (r.scopeHash) {
+      const g=this.entries(r.chat);
+      if (!g || !r.binding || this.direct.scope(g,r)!==r.scopeHash) throw Error("approval scope changed");
+    } else if (this.version(p)!==r.version) throw Error("policy changed");
+    if (r.reviewOwner && (this.ctx.ownerId?.()!==r.reviewOwner || !this.ctx.owner(r.reviewOwner))) throw Error("Owner changed");
+    if (r.processing?.ownerException) {
+      if (!r.binding || r.binding.confirm!=="owner" || !r.reviewOwner || !p.writeEnabled ||
+          !this.direct.policy(this.entries(r.chat)!,r.actor,r.binding.id)?.isOwnerException ||
+          !(this.available(p,r.actor).get(r.binding.id) as Binding|undefined)?.readOnly) throw Error("No review authority");
+    }
     if (r.caseId) {
       if (!r.binding || !this.caseItem(r.caseId, r.actor, r.binding.id)) throw Error("Case authorization changed");
+    } else if (r.accessReview) {
+      const owner = r.accessReview.owner;
+      if (!r.binding?.readOnly || this.ctx.ownerId?.()!==owner || !this.ctx.owner(owner) ||
+          !r.scopeHash || !this.packages(p).has(r.binding.id)) throw Error("Access review changed");
     } else if (r.binding && !this.available(p, r.actor).has(r.binding.id)) throw Error("revoked");
     return p;
   }
@@ -1093,6 +1222,11 @@ export class GroupPolicyRuntime {
     const proof = r.processing;
     if (!proof || !r.binding || !r.input || r.expires <= Date.now() ||
         proof.objectHash !== hash([r.binding.id, r.input])) return false;
+    if (proof.direct) {
+      if (proof.question !== r.source || proof.questionHash !== r.sourceHash) return false;
+      const source = await this.source(r.source, r.actor, r.chat);
+      return typeof source !== "string" && source.sourceHash === r.sourceHash && r.expires > Date.now();
+    }
     const [question, request] = await Promise.all([
       this.source(proof.question, r.actor, r.chat), this.source(r.source, r.actor, r.chat),
     ]);
@@ -1104,6 +1238,10 @@ export class GroupPolicyRuntime {
   private async call(r: Pending, phase: GroupPhase, proposalId?: string) {
     const p = this.current(r);
     const b = r.binding!;
+    if (r.accessReview && (phase!=="inspect" || !proposalId || r.state!=="executing" ||
+        r.expires<=Date.now() || !r.accessReview.decision || r.accessReview.decision==="reject" ||
+        r.confirmedBy!==r.accessReview.owner || !this.dir?.grants.hasDecision(r.chat,proposalId)))
+      throw Error("Missing read approval");
     const scoped = r.caseId ? this.caseItem(r.caseId, r.actor, b.id) : undefined;
     if (
       r.caseId &&
@@ -1130,6 +1268,8 @@ export class GroupPolicyRuntime {
       (phase === "verify" && (!receipt || !r.key || !["unknown", "verify_pending"].includes(receipt.state)))
     )
       throw Error("invalid state");
+    const item = scoped ?? (this.entries(r.chat) ? this.packages(p).get(id) : undefined);
+    const expected = item && catalogCapability(item).source;
     const decision = this.ctx.policy.evaluate(id, {
       phase,
       catalog: !!this.entries(r.chat),
@@ -1140,19 +1280,22 @@ export class GroupPolicyRuntime {
     if (
       !decision.allowed ||
       decision.capability.source?.revision !== t.revision ||
-      decision.capability.source.ref !== ("url" in t.endpoint ? t.endpoint.url : t.endpoint.command) ||
+      (expected && decision.capability.source.kind !== expected.kind) ||
+      decision.capability.source.ref !== (expected?.ref ?? ("url" in t.endpoint ? t.endpoint.url : t.endpoint.command)) ||
       decision.capability.risk !== t.risk ||
       !r.input ||
       !ajv.validate(original.inputSchema, r.input)
     )
       throw Error("invalid invocation");
     if (phase === "preview" && !scoped) this.preflight(b.id, p);
-    const item = scoped ?? (this.entries(r.chat) ? this.packages(p).get(id) : undefined);
     if (
       this.entries(r.chat) &&
       (!item || item.digest !== this.dir?.catalog.get(id)?.digest || (b.readOnly && phase !== "inspect"))
     )
       throw Error("unauthorized package phase");
+    if (item?.manifest.processingRequest?.start === "message" && phase !== "inspect" &&
+        (!r.processing?.direct || phase==="execute" && r.confirmedBy!==(r.reviewOwner ?? r.actor)))
+      throw Error("Missing direct approval");
     if (item?.manifest.processingRequest && phase !== "inspect" &&
         (!r.processing || r.processing.objectHash !== hash([id, r.input]) ||
           item.manifest.processingRequest.expectedCount !== r.processing.expectedCount ||
@@ -1165,7 +1308,7 @@ export class GroupPolicyRuntime {
       appId: this.ctx.config().feishu.appId,
       actorId: r.actor,
       ...(r.caseId ? { escalationId: r.caseId, requesterId: this.proposals.read()[r.caseId]?.actor } : {}),
-      confirmedBy: r.confirmedBy,
+      confirmedBy: r.accessReview ? undefined : r.confirmedBy,
       chatId: r.chat,
       topicId: r.topic,
       environment: p.environment,
@@ -1181,7 +1324,12 @@ export class GroupPolicyRuntime {
       receiptId: r.receipt,
     };
     const runtime = new CapabilityRuntime([
-      "command" in t.endpoint
+      "command" in t.endpoint && item?.manifest.adapter.kind === "mcp"
+        ? new GroupMcpCapabilityAdapter(id, {
+            command: t.endpoint.command, groupSha256: t.endpoint.sha256,
+            tool: item.manifest.adapter.tool, timeoutMs: t.endpoint.timeoutMs ?? 20000,
+          })
+        : "command" in t.endpoint
         ? new CliCapabilityAdapter(id, {
             command: t.endpoint.command,
             groupSha256: t.endpoint.sha256,
@@ -1313,6 +1461,7 @@ export class GroupPolicyRuntime {
           delete item.input;
           delete item.plan;
         }
+        delete item.notifyOwner;
         item.receipt = String(result.receiptId);
         if (!checking) this.queue(id, item, text);
         else delete item.feedback;
@@ -1432,6 +1581,7 @@ export class GroupPolicyRuntime {
   currentTemporary(chat: string, user: string, expectedId?: string) {
     const dir = this.dir;
     if (!dir || dir.grants.appId !== this.ctx.config().feishu.appId || this.ctx.owner(user)) return;
+    if (this.entries(chat)?.agents?.[user]) return;
     const grant = dir.grants.temporary(chat, user);
     if (!grant || (expectedId && grant.grantId !== expectedId) || !this.ctx.owner(grant.grantedBy) ||
         !this.policy(chat)) return;
@@ -1468,6 +1618,7 @@ export class GroupPolicyRuntime {
     if (targets.length !== 1 || !user || !members.has(user) || this.ctx.owner(user) || !/^ou_\w+$/.test(user))
       return "请在本群原生 @ 一位其他真人成员。";
     const request = temporaryRequest(text, row.at);
+    if (request !== "revoke" && this.entries(row.chat)?.agents?.[user]) return "请先在工作台移除该成员的受限助手。";
     if (!request) return "请明确临时授权时长，例如“给 @成员 临时开 2 小时能力”，或“收回 @成员 的临时权限”。";
     const id = this.id(m);
     const name = members.get(user)!.replace(/[\r\n<>]/g, " ").slice(0, 80);
@@ -1530,7 +1681,7 @@ export class GroupPolicyRuntime {
         row.state !== "pending" || row.expires <= Date.now()) return;
     const [source, people] = await Promise.all([this.source(row.source, row.actor, row.chat), this.ctx.members(row.chat)]);
     const policy = this.policy(row.chat);
-    const valid = policy && this.version(policy) === row.version &&
+    const valid = policy && !this.entries(row.chat)?.agents?.[temp.user] && this.version(policy) === row.version &&
       typeof source !== "string" && source.sourceHash === row.sourceHash &&
       people.some(x => x.id === row.actor) && people.some(x => x.id === temp.user) && !this.ctx.owner(temp.user);
     const decision = !accept ? "cancelled" : valid ? "granted" : "invalid";
@@ -1563,7 +1714,11 @@ export class GroupPolicyRuntime {
     const directory = this.dir, owner = this.ctx.ownerId?.(), send = this.ctx.chooseCase;
     if (!directory || !owner || !this.ctx.owner(owner) || !send || !this.ctx.chatName) throw Error("未连接所有者私聊确认服务");
     const { action, environment, capability, users, scope } = input;
-    if (!["grant","deny","enable","inherit"].includes(String(action)) || typeof action !== "string" ||
+    const agentAction = action === "agent" || action === "removeAgent";
+    const policyAction=action==="requestableReads" || action==="ownerWriteRequests";
+    if (((policyAction || action==="delivery") && scope!=="all") ||
+        !["grant","deny","enable","inherit","agent","removeAgent","requestableReads","ownerWriteRequests","delivery"].includes(String(action)) || typeof action !== "string" ||
+        (agentAction && (scope !== "members" || capability !== undefined)) ||
         typeof environment !== "string" || !environment || !/^oc_\w+$/.test(chat) ||
         !Array.isArray(users) || users.length > 20 || users.some(u => typeof u !== "string" || !/^ou_\w+$/.test(u) || this.ctx.owner(u)) ||
         new Set(users).size !== users.length || !(scope === "all" && !users.length || scope === "members" && users.length) ||
@@ -1577,17 +1732,42 @@ export class GroupPolicyRuntime {
           !this.ctx.owner(owner) || this.ctx.ownerId?.() !== owner || targets.some(id=>!members.has(id) || this.ctx.owner(id)) ||
           config.access?.feishuGrants?.some(g=>g.chatId===chat)) throw Error("群、成员或所有者身份无法核实");
       const previous = directory.grants.read(chat);
-      if (previous ? previous.environment !== environment : action !== "grant" || config.access?.groupPolicies?.some(p=>p.chatId===chat))
+      if (previous ? previous.environment !== environment : (action !== "grant" && action !== "agent") || config.access?.groupPolicies?.some(p=>p.chatId===chat))
         throw Error("该群需先核对环境或迁移旧策略");
       const next = previous ?? directory.blank(chat,environment);
       const before=hash(next);
       const label = (s:string)=>s.replace(/[\r\n\u202a-\u202e\u2066-\u2069]/g," ").slice(0,80);
       const who = scope==="all" ? "全群默认（含未来成员）" : targets.map(id=>label(members.get(id)!)+" · "+id.slice(-8)).join("、");
-      let change = "";
-      if (action === "enable") {
+      let change: string;
+      if (!agentAction && action !== "deny" && targets.some(id=>next.agents?.[id]))
+        throw Error("请先编辑或移除所选成员的受限助手");
+      if (action==="delivery") {
+        if(input.accessRequestDelivery===undefined) throw Error("请选择投递位置");
+        next.accessRequestDelivery=accessDelivery(input.accessRequestDelivery);
+        change=next.accessRequestDelivery==="dm"?"查询申请始终私聊负责人":"负责人在群内时原群审批，否则私聊";
+      } else if (policyAction) {
+        if (typeof capability!=="string" || typeof input.enabled!=="boolean") throw Error("请指定工具和申请规则");
+        const read=action==="requestableReads";
+        const list=(next[action]??[]).filter(b=>b.capabilityId!==capability);
+        const item=directory.catalog.get(capability);
+        if(input.enabled) {
+          const m=item?.manifest;
+          if (!item || !m || !m.environments.includes(environment) || !m.supportedPhases.includes("inspect") ||
+              (read ? !m.requestAccess : !m.sideEffects || m.processingRequest?.start!=="message" ||
+                !m.allowedConfirmations.includes("owner"))) throw Error("该工具未开放此申请方式");
+          list.push(grantEntry(item,read,undefined,read?"none":"owner"));
+        }
+        if (list.length) next[action]=list;
+        else delete next[action];
+        change=(input.enabled?"开启":"关闭")+(read?"查询申请":"长期只读成员提请负责人审批写入")+
+          " · "+(item?.manifest.displayName??capability)+" · "+capability+
+          (read&&!input.enabled?"，同步收回对应限时只读权限":"，不授予直接写入权");
+      } else if (agentAction) {
+        change = planAgent(directory, next, targets, input.agent, action === "removeAgent");
+      } else if (action === "enable") {
         if (next.writeEnabled) throw Error("本群已开启写入");
-        const writes = allEntries(next).filter(e=>!e.readOnly).map(e=>directory.find(next,e)?.manifest.displayName);
-        if (!writes.length || writes.some(x=>!x)) throw Error("缺少有效写入授权，请先添加或重新审核");
+        const writes = [...next.defaultCapabilities,...Object.values(next.userAllows).flat(),...next.ownerWriteRequests ?? []].filter(e=>!e.readOnly).map(e=>directory.find(next,e)?.manifest.displayName);
+        if (!directory.canEnableWrite(next) || writes.some(x=>!x)) throw Error("缺少有效写入授权，请先添加或重新审核");
         next.writeEnabled = true;
         change = "开启群写入，恢复所有有效写权限：" + [...new Set(writes)].join("、");
       } else if (action === "inherit") {
@@ -1618,7 +1798,7 @@ export class GroupPolicyRuntime {
       if(hash(next)===before) throw Error("权限没有变化");
       const text = [label(name)+" · "+chat, "环境："+environment,who,change,
         "群写入："+(next.writeEnabled?"开启":"关闭")+"，个人拒绝优先。", "仅更改权限，不会执行业务操作。"].join("\n");
-      return { next,text,stamp:hash([directory.version(next),text,[...members.keys()].sort()]) };
+      return { next,text,stamp:hash([before,directory.version(next),text,[...members.keys()].sort()]) };
     };
     const preview = await plan();
     const now = Date.now();
@@ -1629,6 +1809,8 @@ export class GroupPolicyRuntime {
       {label:"确认变更",value:{kind:"case_choice",token:yes}},
       {label:"取消",value:{kind:"case_choice",token:no}}
     ],{kind:"permission",deadline:expires,hint:"仅限所有者本人确认"});
+    if (!card.messageId || !/^oc_\w+$/.test(card.chatId) || card.chatId === chat)
+      throw Error("无法核实所有者私聊，授权未生效");
     this.webReviews.set(card.messageId,{owner,chat,dm:card.chatId,expires,yes:hash(yes),no:hash(no),approve:async()=>{
       const live=await plan();
       if(live.stamp!==preview.stamp || Date.now()>=expires) throw Error("stale");
@@ -1639,6 +1821,7 @@ export class GroupPolicyRuntime {
     return { pending:true, expires };
   }
 
+  // Exposure here is a request form only. The model receives no skill, endpoint or execution phase.
   private async confirmWebReview(event:CardClick, token:unknown):Promise<Outcome|undefined> {
     const row=this.webReviews.get(event.messageId);
     if(!row || row.owner!==event.actor || row.dm!==event.chatId || typeof token!=="string" ||
@@ -1660,6 +1843,11 @@ export class GroupPolicyRuntime {
     const value = event.value;
     if (isRecord(value) && value.kind === "case_choice") {
       if (this.webReviews.has(event.messageId)) return this.confirmWebReview(event, value.token);
+      const access = Object.entries(this.proposals.read()).find(([,row])=>row.accessReview?.card?.messageId===event.messageId);
+      if (access && typeof value.token==="string") {
+        await this.direct.decideAccess(access[0],access[1],event,value.token);
+        return;
+      }
       const temporary = Object.entries(this.proposals.read()).find(([, row]) =>
         row.temporary?.card?.messageId === event.messageId && !!event.messageId);
       if (temporary && typeof value.token === "string")
@@ -1686,6 +1874,7 @@ export class GroupPolicyRuntime {
       (value.decision === "continue" && !r.plan) ||
       r.state !== "pending" ||
       card.tokenHash !== hash(value.token) ||
+      (card.dm && card.dm !== event.chatId) ||
       (card.actor ? card.actor !== event.actor : r.chat !== event.chatId)
     )
       return;
@@ -1730,7 +1919,7 @@ export class GroupPolicyRuntime {
     click?: { decision: string },
   ) {
     const r = this.proposals.read()[id];
-    if (!r || r.escalation || r.selector || r.temporary || r.chat !== msg.chatId || r.topic !== topic)
+    if (!r || r.escalation || r.selector || r.temporary || r.accessReview || r.chat !== msg.chatId || r.topic !== topic)
       return "本话题没有对应提案。";
     const actor = msg.senderId;
     if (check) {
@@ -1739,6 +1928,7 @@ export class GroupPolicyRuntime {
         ? this.verify(id, r, true)
         : "当前记录状态 " + r.state + "，不会重复执行。";
     }
+    if (r.processing?.direct && !click) return "请在本次审批卡上确认或取消。";
     const parent = r.caseId ? this.proposals.read()[r.caseId] : undefined;
     if (r.caseId) {
       if (
@@ -1766,6 +1956,7 @@ export class GroupPolicyRuntime {
     }
     const mode = r.patch || r.grant ? "owner" : r.binding?.confirm;
     const permitted = () => {
+      if (r.reviewOwner && (actor !== r.reviewOwner || this.ctx.ownerId?.() !== actor)) return false;
       const denied = this.policy(r.chat)?.deny?.users[actor] ?? [];
       if (r.patch || r.grant) return this.ctx.owner(actor) && actor === r.actor;
       if (denied.includes("*") || denied.includes(r.binding!.id)) return false;
@@ -1849,7 +2040,7 @@ export class GroupPolicyRuntime {
       const conflict =
         r.key && Object.values(snapshot).some((x) => x.key === r.key && !["pending", "failed"].includes(x.state));
       const live = this.entries(r.chat);
-      if (conflict || (live && live.grantVersion !== policy.version) || r.expires <= Date.now()) {
+      if (conflict || (live && (r.scopeHash ? this.direct.scope(live,r)!==r.scopeHash : live.grantVersion !== policy.version)) || r.expires <= Date.now()) {
         const error = conflict ? "同一业务操作已有记录，请核实结果。" : "本群授权已变化或提案已过期，请重新发起。";
         r.state = "failed";
         if (!click) r.confirmationMessage = msg.messageId;
@@ -1881,7 +2072,8 @@ export class GroupPolicyRuntime {
             return rows;
           });
         r.state = "failed";
-        const text = "已取消，未执行。";
+        if (r.reviewOwner) r.declinedAt = Date.now();
+        const text = r.reviewOwner ? "负责人未批准本次操作，未执行。" : "已取消，未执行。";
         save(text);
         return text;
       }
@@ -2016,6 +2208,12 @@ export class GroupPolicyRuntime {
     dir.catalog.audit("escalate", r.chat, { id, actor: r.actor });
     if (natural) {
       this.linked.set(natural, id);
+      if (r.actor!==this.ctx.ownerId?.() && this.ctx.notifyCase) {
+        const sent = await this.direct.alertOwner(id,this.proposals.read()[id]!,"有一笔问题需要技术排查").catch(()=>false);
+        dir.catalog.audit(sent?"escalation_notified":"escalation_notice_failed",r.chat,{id});
+        if (sent) return "已登记技术排查并通知负责人，后续结果会回复到本话题。";
+        return "已登记技术排查，未能核实负责人通知送达。负责人可在本话题回复“我来处理”。";
+      }
       return "已登记技术排查，负责人可以引用这条消息回复“我来处理”。";
     }
     return "升级单 " + id + " 已登记，未执行修改。所有者可在原话题回复 /takeover " + id + " 接管排查。";
@@ -2762,6 +2960,14 @@ export class GroupPolicyRuntime {
     }
     this.current(r);
     const allowed = this.available(p, r.actor);
+    const grant = this.entries(r.chat);
+    const profile = grant?.agents?.[r.actor];
+    const forms = grant && m.mentionedBot && this.ctx.ownerId?.() && this.ctx.chooseCase && this.ctx.deliver
+      ? (grant.requestableReads ?? []).flatMap(pin=>{
+          const tool=this.direct.policy(grant,r.actor,pin.capabilityId);
+          return tool?.read==="ask_owner" ? [tool.item] : [];
+        }) : [];
+    if (profile && !allowed.size && !forms.length) return "当前助手没有有效工具，请联系负责人核对授权和审核版本。";
     if ((explicit || intent === "group_run") && !allowed.size)
       return "你在本群没有可用的受控能力，不会调用个人 Agent。";
     if (!intent && !explicit && (text === "/my-access" || /查看.*权限|谁能|权限配置/.test(text))) {
@@ -2773,6 +2979,12 @@ export class GroupPolicyRuntime {
             ([id, name]) => name + " · " + ([...this.available(p, id, visible).keys()].join("、") || "无"),
           ),
         ].join("\n");
+      }
+      if (profile) {
+        const names = [...allowed].map(([id, binding]) =>
+          (this.dir!.catalog.get(id)?.manifest.displayName ?? id) +
+          ((binding as Binding).readOnly ? "（只读）" : binding.confirm === "owner" ? "（负责人确认）" : "（本人确认）"));
+        return profile.name + " · " + names.join("、");
       }
       return "本群当前可用能力 " + ([...allowed.keys()].join("、") || "无");
     }
@@ -2813,23 +3025,31 @@ export class GroupPolicyRuntime {
         defs[id]!.supportedPhases.filter(
           (phase) => phase === "inspect" || (phase === "preview" && !(b as Binding).readOnly &&
             (!packages.get(id)?.manifest.processingRequest || offer?.operation === id)),
-        ).map((phase) => ({ id, phase, schema: defs[id]!.inputSchema })),
+        ).map((phase) => ({ id, phase, schema: defs[id]!.inputSchema,
+          ...(profile ? { purpose: packages.get(id)!.manifest.summary } : {}),
+          ...(packages.get(id)?.manifest.processingRequest?.start==="message" ? {directProcess:true}
+            : packages.get(id)?.manifest.processingRequest ? {twoStepRequest:true} : {}) })),
       );
       const previous = this.history.get(scope);
       const history = previous && Date.now() - previous.at < 1800000 ? previous.turns : [];
       const results: Input[] = [];
       const inspected = new Set<string>();
       const prompts = this.entries(r.chat)
-        ? [...packages].filter(([id]) => allowed.has(id)).map(([, item]) => item.skill)
+        ? [...packages].filter(([id]) => allowed.has(id)).map(([id, item]) =>
+            profile ? { tool: id, skill: item.skill } : item.skill)
         : skills(this.ctx.dataDir, p)
             .filter((s) => !s.capabilities.length || s.capabilities.some((id) => allowed.has(id)))
             .map((s) => s.prompt);
-      for (let step = 0; step < 4; step++) {
+      const infer = (prompt: string) => profile ? this.ctx.infer(prompt, false, profile.model) : this.ctx.infer(prompt);
+      for (let step = 0; step < (profile ? 8 : 4); step++) {
+        if (profile && r.expires <= Date.now()) return "本轮核查超时，请重新发起。";
         const output = offer ? JSON.stringify({
           id: offer.operation, phase: step ? "preview" : "inspect", input: offer.input,
-        }) : await this.ctx.infer(
+        }) : await infer(
           JSON.stringify({
-            groupProtocol: 1,
+            groupProtocol: 2,
+            ...(profile ? { assistant: {name:profile.name} } : {}),
+            requestableReads:forms.map(({manifest:m})=>({id:m.id,name:m.displayName,schema:m.inputSchema})),
             canEscalate: !!this.entries(r.chat) && !!allowed.size,
             prompts,
             tools,
@@ -2838,6 +3058,7 @@ export class GroupPolicyRuntime {
             results,
           }),
         );
+        if (profile && r.expires <= Date.now()) return "本轮核查超时，请重新发起。";
         this.current(r);
         if (!(await this.ctx.members(r.chat)).some((x) => x.id === r.actor)) return "成员身份已变化。";
         this.current(r);
@@ -2850,13 +3071,21 @@ export class GroupPolicyRuntime {
             m,
           );
         if (typeof intent.answer === "string" && intent.answer.trim()) {
+          // Don't store hidden model text as a previous reply. An inference is never an execution receipt.
+          const reply = results.length ? [...new Set(results.map(x => x.summary))].join("\n") : intent.answer;
+          if (profile && !results.length && (enforceOutputGate(caseGate, reply).blocked ||
+              [...packages].some(([id, item]) => allowed.has(id) && enforceOutputGate(item.manifest, reply).blocked)))
+            return "回复含受限内容，请联系负责人核实。";
           if (this.history.size >= 200) this.history.delete(this.history.keys().next().value!);
           this.history.set(scope, {
             at: Date.now(),
-            turns: [...history, text.slice(0, 2000), intent.answer.slice(0, 2000)].slice(-6),
+            turns: [...history, text.slice(0, 2000), (profile ? reply : intent.answer).slice(0, 2000)].slice(-6),
           });
-          return results.length ? results.map((x) => x.summary).join("\n") : intent.answer;
+          return profile ? reply : results.length ? results.map((x) => x.summary).join("\n") : intent.answer;
         }
+        const form = forms.find(x => x.manifest.id === intent.id);
+        if (form && intent.phase === "request_access" && isRecord(intent.input))
+          return this.direct.requestReadAccess(m,r,form,intent.input);
         const b = typeof intent.id === "string" && allowed.get(intent.id);
         if (!b || !isRecord(intent.input) || !tools.some((t) => t.id === b.id && t.phase === intent.phase))
           return "本群未授权此操作。";
@@ -2869,18 +3098,52 @@ export class GroupPolicyRuntime {
           return "请先核查相同的业务对象。";
         if (required && intent.phase === "preview" && !inspected.has(hash([required, intent.input])))
           return "请先完成相同对象的只读核查。";
-        const request = { ...r, binding: b, input: intent.input };
-        const requiredRequest = packages.get(b.id)?.manifest.processingRequest;
+        const request: Pending = { ...r, binding: b, input: intent.input };
+        const manifest = packages.get(b.id)?.manifest;
+        const requiredRequest = manifest?.processingRequest;
         if (offer && !(await this.processingSource(request))) return "核查来源或有效期已改变，请重新核查。";
         if (intent.phase === "inspect" && inspected.has(hash([b.id, intent.input])))
           return results.map((x) => x.summary).join("\n");
-        const result = await this.call(request, intent.phase as GroupPhase);
+        let result = await this.call(request, intent.phase as GroupPhase);
         if (!(await this.ctx.members(r.chat)).some((x) => x.id === r.actor)) return "成员身份已变化。";
         this.current(r);
         if (intent.phase === "inspect") {
           if (result.status === "escalate" && this.entries(r.chat))
             return result.summary + "\n" + (await this.escalate(r, [result.summary], m));
           if (result.status !== "ready") return result.summary;
+          if (requiredRequest?.start === "message") {
+            // The classifier can propose a preview, never authorize the write.
+            if (intent.process !== true || /只查|仅查|只问|只(?:需|要)?核查|仅核查|(?:不(?:要|用|必)|暂不|别)(?:再|帮我|帮忙|直接|去|做|进行)?(?:改|动|处理|修|同步|操作|执行|提交)/.test(native.text))
+              return result.summary;
+            if (!p.writeEnabled) return result.summary + "\n本群已暂停写入，未执行。";
+            const exceptional = (b as Binding).readOnly === true;
+            const tool=this.direct.policy(grant!,r.actor,b.id);
+            if (!tool?.writeBinding || (exceptional && !tool.isOwnerException))
+              return result.summary + "\n你只有查询权限，未执行。";
+            const conflict = this.direct.conflict(request,b.id,false);
+            if (conflict) return conflict;
+            const ttl = result.expiresInSec ?? 300;
+            if (typeof result.targetRef !== "string" || !result.targetRef.trim() || result.targetRef.length>512 ||
+                typeof ttl!=="number" || !Number.isSafeInteger(ttl) || ttl<1)
+              return "处理对象或时限无法核实，未建立提案。";
+            const proof = {question:r.source,questionHash:r.sourceHash,objectHash:hash([b.id,intent.input]),
+              expectedCount:requiredRequest.expectedCount,target:result.targetRef,direct:true as const, ownerException:exceptional ? true as const : undefined};
+            request.processing={...proof,reply:r.source};
+            request.expires=Math.min(r.expires,Date.now()+1000*Math.min(ttl,b.proposalTtlSec??300));
+            offer={operation:b.id,input:intent.input,expires:request.expires,scope,proof};
+            if (exceptional) request.binding = {...b,confirm:"owner",readOnly:false,proposalTtlSec:tool.writeBinding.proposalTtlSec};
+            request.expires=Math.min(request.expires,Date.now()+1000*Math.min(300,tool.writeBinding.proposalTtlSec));
+            request.scopeHash=this.direct.scope(grant!,request);
+            if (request.binding!.confirm==="owner") {
+              request.reviewOwner=this.ctx.ownerId?.();
+              if (!request.reviewOwner || !this.ctx.owner(request.reviewOwner) || !members.has(request.reviewOwner))
+                return "负责人身份无法核实，未执行。";
+            }
+            if (!(await this.processingSource(request))) return "原请求已变化，未执行。";
+            result=await this.call(request,"preview");
+            if (!(await this.ctx.members(r.chat)).some(x=>x.id===r.actor)) return "成员身份已变化。";
+            this.current(request);
+          } else {
           if (requiredRequest && (b as Binding).readOnly === false) {
             if (typeof result.targetRef !== "string" || !result.targetRef.trim() || result.targetRef.length > 512 ||
                 (offer && result.targetRef !== offer.proof.target))
@@ -2902,6 +3165,7 @@ export class GroupPolicyRuntime {
           inspected.add(hash([b.id, intent.input]));
           results.push({ id: b.id, summary: result.summary });
           continue;
+          }
         }
         if (result.status !== "ready") return result.summary;
         if (
@@ -2920,10 +3184,13 @@ export class GroupPolicyRuntime {
             result.expectedCount !== requiredRequest.expectedCount || !Number.isSafeInteger(result.expiresInSec) ||
             !(await this.processingSource(request))))
           return "处理对象、预计影响或来源已变化，请重新核查。";
-        request.expires = Math.min(offer?.expires ?? Infinity,
+        request.expires = Math.min(request.expires, offer?.expires ?? Infinity,
           Date.now() + 1000 * Math.min(b.proposalTtlSec ?? 300, result.expiresInSec));
+        if (grant && !request.scopeHash) request.scopeHash=this.direct.scope(grant,request);
         request.frozen = result.freezeHash;
         request.key = hash([p.environment, b.id, result.targetRef, result.freezeHash]);
+        if (request.processing?.direct)
+          return this.direct.stageDirect(m,request,result,manifest!.displayName,!!defs[b.id]!.privatePreview,members);
         if (defs[b.id]!.privatePreview) {
           if (
             (!this.ctx.privatePreview && !this.ctx.sendPrivateCard) ||

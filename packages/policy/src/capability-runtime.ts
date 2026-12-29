@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -189,6 +189,111 @@ export class CliCapabilityAdapter implements CapabilityAdapter {
         resolve({ output: parseOutput(stdout), metadata: { stderr: stderr.trim() || undefined } });
       });
       child.stdin.end(JSON.stringify(invocation.input));
+    });
+  }
+}
+
+/** One reviewed stdio server and one tool per invocation. No discovery, host credentials or client services. */
+export class GroupMcpCapabilityAdapter implements CapabilityAdapter {
+  readonly kind = "mcp" as const;
+
+  constructor(
+    readonly id: string,
+    private readonly options: { command: string; groupSha256: string; tool: string; timeoutMs?: number },
+  ) {}
+
+  async execute({ input, context }: CapabilityInvocation): Promise<CapabilityExecutionResult> {
+    const { command, groupSha256, tool, timeoutMs = 20000 } = this.options;
+    const { signal } = context;
+    signal?.throwIfAborted();
+    if (!groupSha256) throw Error("Missing MCP executable digest");
+    new CliCapabilityAdapter(this.id, { command, groupSha256 }).preflight();
+    const callId = randomUUID();
+    const call = JSON.stringify({
+      jsonrpc: "2.0", id: callId, method: "tools/call", params: { name: tool, arguments: input },
+    });
+    if (Buffer.byteLength(call) > 65536) throw Error("Group MCP input too large");
+    return new Promise((resolve, reject) => {
+      const isolatedGroup = process.platform !== "win32";
+      const child = spawn(command, [], {
+        cwd: path.dirname(command),
+        detached: isolatedGroup,
+        env: { PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8" },
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      const stopServer = () => {
+        if (isolatedGroup && child.pid) {
+          try { process.kill(-child.pid, "SIGKILL"); return; }
+          catch (err) { if ((err as NodeJS.ErrnoException).code === "ESRCH") return; }
+        }
+        child.kill("SIGKILL");
+      };
+      let ready = false;
+      let finished = false;
+      let bytes = 0;
+      let pending = Buffer.alloc(0);
+      const finish = (output?: Record<string, unknown>) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", fail);
+        child.stdout.destroy();
+        if (output) {
+          child.stdin.end();
+          const stop = setTimeout(stopServer, 250).unref();
+          child.once("close", () => {
+            clearTimeout(stop);
+            if (isolatedGroup) stopServer();
+          });
+          resolve({ output });
+        } else {
+          child.stdin.destroy();
+          stopServer();
+          reject(Error("Group MCP call failed"));
+        }
+      };
+      const fail = () => finish();
+      const timer = setTimeout(fail, timeoutMs);
+      signal?.addEventListener("abort", fail, { once: true });
+      child.once("error", fail);
+      child.once("close", fail);
+      child.stdin.on("error", fail);
+      child.stdout.on("error", fail);
+      const object = (v: unknown): v is Record<string, unknown> =>
+        !!v && typeof v === "object" && !Array.isArray(v);
+      child.stdout.on("data", (chunk: Buffer) => {
+        bytes += chunk.length;
+        if (bytes > 65536) return fail();
+        pending = Buffer.concat([pending, chunk]);
+        for (let end; (end = pending.indexOf(10)) >= 0;) {
+          let message: unknown;
+          try {
+            message = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(pending.subarray(0, end)));
+          } catch {
+            return fail();
+          }
+          pending = pending.subarray(end + 1);
+          if (!object(message) || message.jsonrpc !== "2.0" || "error" in message) return fail();
+          if (typeof message.method === "string" && message.method.startsWith("notifications/") &&
+              !("id" in message)) continue;
+          const result = message.result;
+          if ("method" in message || message.id !== (ready ? callId : 1) || !object(result)) return fail();
+          if (ready) {
+            if ((result.isError !== undefined && result.isError !== false) || !object(result.structuredContent))
+              return fail();
+            return finish(result.structuredContent);
+          }
+          if ((result.protocolVersion !== "2025-11-25" && result.protocolVersion !== "2025-06-18") ||
+              !object(result.capabilities) || !object(result.capabilities.tools) || !object(result.serverInfo) ||
+              typeof result.serverInfo.name !== "string" || typeof result.serverInfo.version !== "string") return fail();
+          ready = true;
+          child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n' + call + "\n");
+        }
+      });
+      child.stdin.write(JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "initialize",
+        params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "codebridge", version: "1.0" } },
+      }) + "\n");
     });
   }
 }

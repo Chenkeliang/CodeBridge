@@ -8,6 +8,8 @@ export type DecisionView = {
   deadline?: number;
   hint?: string;
   summary?: string;
+  readAccess?: { group?: { chat: string; source: string; thread: boolean } };
+  businessDecision?: "requester" | "owner";
 };
 export type DecisionSummary = Pick<DecisionView, "fields" | "summary">;
 export type CardButtons = {
@@ -67,15 +69,26 @@ function decision(text: string, view: DecisionView, buttons: Button[]) {
       } else elements.push(block(content));
     }
   } else elements.push(block(text));
-  const deadline = view.deadline ? new Date(view.deadline).toLocaleTimeString("zh-CN", {
+  const deadline = view.deadline ? new Date(view.deadline).toLocaleString("zh-CN", {
     hour12: false, timeZoneName: "short",
   }) + " 前有效" : undefined;
   const note = [view.hint, deadline].filter(Boolean).join(" · ");
   if (note) elements.push({ tag: "note", elements: [plain(note)] });
-  if (view.kind === "choice") {
+  if (view.readAccess) {
+    const [approve, reject] = buttons;
+    if (!approve || !reject || buttons.length !== 2) throw Error("Invalid access choices");
+    elements.push({ tag: "form", name: "read_access", elements: [
+      { tag: "select_static", name: "duration", required: true, initial_option: "10h",
+        placeholder: plain("选择只读期限"), options: [
+          ["once", "仅查本次"], ["1h", "1 小时"], ["10h", "10 小时"], ["7d", "7 天"], ["permanent", "永久只读"],
+        ].map(([value, label]) => ({ value, text: plain(label!) })) },
+      { tag: "button", name: "approve", type: "primary", action_type: "form_submit",
+        text: plain(approve.label), value: approve.value },
+    ] }, actions([reject]));
+  } else if (view.kind === "choice") {
     for (const button of buttons) elements.push(actions([button]));
   } else elements.push(actions(buttons));
-  return card(color, view.kind === "approval" && view.summary ? "待审批 · " + view.summary : title, elements);
+  return card(color, view.readAccess ? "申请只读权限" : view.kind === "approval" && view.summary ? "待审批 · " + view.summary : title, elements);
 }
 
 export function proposalCard(text: string, buttons: CardButtons) {
@@ -88,10 +101,11 @@ export function proposalCard(text: string, buttons: CardButtons) {
   }
   const value = { kind, proposalId, token };
   const choices: Button[] = [
-    { label: view?.kind === "permission" ? "确认变更" : "确认执行", type: "primary", value: { ...value, decision: "confirm" } },
+    { label: view?.businessDecision === "owner" ? "仅批准本次" : view?.businessDecision === "requester" ? "确认处理" :
+        view?.kind === "permission" ? "确认变更" : "确认执行", type: "primary", value: { ...value, decision: "confirm" } },
   ];
   if (canContinue) choices.push({ label: "继续排查", value: { ...value, decision: "continue" } });
-  choices.push({ label: "取消", type: "danger", value: { ...value, decision: "cancel" } });
+  choices.push({ label: view?.businessDecision === "owner" ? "拒绝" : "取消", type: "danger", value: { ...value, decision: "cancel" } });
   return decision(text, view ?? { kind: "approval" }, choices);
 }
 

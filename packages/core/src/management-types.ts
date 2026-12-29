@@ -32,13 +32,30 @@ export interface ManagedChannelConnection {
 }
 export interface ChannelVerification { valid: true; identity: string; message: string }
 /** Public contracts only. Values are loaded from private per-host runtime configuration. */
+/** A named collaboration configuration. Approved entries stay in the group grant. */
+export interface GroupAgentProfile {
+  name: string;
+  allowRequestableReads?: boolean;
+  model?: string;
+  tools: Array<{ id: string; mode: "read" | "owner" | "requester" }>;
+}
+
 export interface ManagedChannel {
   catalog?: Array<{epoch?:number;id:string;name:string;status:string;version:string;risk:string;
-    summary?: string; environments?:string[]; confirmation?:string; privatePreview?:boolean; expectedCount?:number;
+    summary?: string; environments?:string[]; confirmation?:string; confirmations?:string[]; privatePreview?:boolean; expectedCount?:number;
+    messageRequest?:boolean; groupConfirmation?:boolean; requestAccess?:boolean;
     visibility?:string; adapter?:string; phases?:string[]; parameters?:string[]; aliases?:string[]}>;
   groupAccess?: Array<{
     grantVersion?:number;
-    bindings?:Record<string,Array<{id:string;version:string;epoch:number;reason?:string}>>;
+    agents?: Record<string, GroupAgentProfile>;
+    accessRequestDelivery?: "auto" | "dm";
+    requestableReads?: string[];
+    ownerWriteRequests?: string[];
+    readLeases?: Record<string, Array<{
+      capabilityId: string; approvedVersion: string; approvedEpoch: number;
+      grantedBy: string; grantedAt: number; expiresAt: number;
+    }>>;
+    bindings?:Record<string,Array<{id:string;version:string;epoch:number;reason?:string;expiresAt?:number}>>;
     temporary?: Array<{id:string;grantedBy:string;expiresAt:number}>;
     effectiveRules?:Record<string, Record<string,{readOnly:boolean;confirm:string}>>;
     denied?: Record<string,string[]>;
@@ -118,3 +135,63 @@ export interface WorkbenchSidebar {
 export interface BotSummary { total: number; enabled: number; ready: number; attention: number; }
 /** Keep the historical shape for periods without Slack or named bot turns. */
 export type WorkbenchActivity = Record<"web" | "feishu" | "telegram" | "other", number> & { slack?: number; bots?: number };
+
+export interface GroupSandboxView {
+  session: string;
+  turn: number;
+  events: Array<{ kind: "group" | "private" | "actor" | "trace"; text: string; sender?:string }>;
+  card?: { kind: "access" | "operation"; destination: "group" | "private"; reviewer: "owner" | "sender"; text: string };
+  submissions: number;
+  checkable: boolean;
+  template?:SandboxSource;
+  canRequest?:boolean;
+  exposed?:number;
+  phases?:string[];
+  state?:string;
+}
+
+export interface SandboxSource {
+  key:string;
+  kind:"Skill"|"CLI"|"MCP"|"能力包";
+  name:string;
+  mode:"read"|"write"|"choose";
+  fields:Record<string,string|number|boolean>;
+  transport?:"mcp"|"cli";
+  previewDestination?:"group"|"private";
+  policy?:Pick<import("./capability-package.js").CapabilityPackage,"defaultConfirmation"|"allowedConfirmations"|"requestAccess"|"processingRequest"|"requirePrivatePreview"|"supportedPhases"|"proposalTtlSec">;
+  readiness?:"missing"|"unknown"|"found";
+  detail:string;
+  agents?:string[];
+}
+export interface SandboxInventory {
+  sources:SandboxSource[];
+  warnings:string[];
+  agents:string[];
+}
+
+export interface SandboxReport {
+  readiness?:"missing"|"unknown"|"found";
+  subject:string;
+  source:string;
+  mode:string;
+  revision:string;
+  verifiedAt:string;
+  detail:string;
+  rows: Array<{name:string; passed:boolean; expected:string; actual:string; submissions:number}>;
+}
+
+export interface GroupReplayPlan {
+  name:string;
+  environment:string;
+  source:"history"|"paste";
+  model:string;
+  question:string;
+  rights:Array<{name:string; read:string; write:string; reason?:string}>;
+  response:string;
+  selected?:{name:string;id:string;version:string;adapter:string;input:Record<string,unknown>};
+  ticket?:string;
+}
+export interface GroupReplayHistory {
+  messages:Array<{id:string;time:number;text:string}>;
+  truncated:boolean;
+}

@@ -607,3 +607,78 @@ it("keeps interaction opt-ins off and validates scoped system patches before wri
   expect(f.store.reload()).toMatchObject(changes);
   expect((await f.request("/runtime-check", "POST", {}, before.revision)).status).toBe(409);
 });
+
+it("isolates sandbox sessions from management, requires model opt-in and rejects run callers",async()=>{
+  const f=fixture(), {revision}=await f.snapshot();
+  const body={action:"send",room:"team",permission:"request",fault:"normal",text:"请查询"};
+  const path="/group-sandbox";
+  const call=(input:unknown)=>f.request(path,"POST",input,revision);
+  expect((await call({...body,model:true})).status).toBe(403);
+  expect((await f.request(path,"POST",body,revision,"https://example.invalid")).status).toBe(403);
+  expect((await f.app.request("/v1/management"+path,{method:"POST",headers:{
+    authorization:"Bearer fixture-management-runner","x-codebridge-run-id":"demo","if-match":revision,
+    "content-type":"application/json"},body:JSON.stringify(body)})).status).toBe(403);
+  const result=await (await call(body)).json() as {session:string;turn:number;card:{kind:string}};
+  expect(result.card.kind).toBe("access");
+  expect(await f.snapshot()).toMatchObject({revision});
+  expect(f.chats).not.toHaveBeenCalled();
+  expect(f.members).not.toHaveBeenCalled();
+  const close={action:"reset",session:result.session,turn:result.turn};
+  expect((await call(close)).status).toBe(200);
+  expect((await call(close)).status).toBe(400);
+});
+
+it("generates isolated templates from local metadata without exposing paths, values or secrets",async()=>{
+  const f=fixture();
+  const check=vi.fn(async()=>({cli:[{name:"sampletool",available:true}],mcp:[]}));
+  const skills=[{name:"Example",id:"demo",source_path:"/hidden/local",description:"private-description",
+    targets:[{agent_id:"codex",state:"linked"}],global_state:"enabled"}];
+  const candidate={toolName:"lookup",serverId:"local",status:"accepted",id:"tool",risk:"read_only",revision:"v1",
+    inputSchema:{properties:{name:{default:"private-value"},secret:{type:"string"},limit:{type:"integer"}}}};
+  const runtime={agents:()=>[{agentId:"codex"}],runner:{listTaskSkills:async()=>({skills}),checkTaskDependencies:check},
+    mcpRegistry:{listCandidates:()=>[candidate,{...candidate,status:"stale",id:"old"}],getServer:()=>({enabled:true})}};
+  const app=createManagementApp({store:f.store,dataDir:f.dataDir,token:"test",runtime:runtime as never,
+    local:new LocalTaskManager({dataDir:f.dataDir,home:f.root,platform:"darwin",run:()=>""}),runbooks:new ManagedRunbooks(f.dataDir)});
+  const headers={authorization:"Bearer test","content-type":"application/json","if-match":(await f.snapshot()).revision};
+  const url="/v1/management/group-sandbox";
+  const sources=async()=>app.request(url+"/sources",{headers});
+  expect((await app.request(url+"/sources",{headers:{...headers,"x-codebridge-run-id":"run"}})).status).toBe(403);
+  const list=await (await sources()).json() as import("@codebridge/core").SandboxInventory;
+  expect(list.sources).toHaveLength(2);
+  expect(JSON.stringify(list)).not.toMatch(/private-|hidden|secret/);
+  expect(list.sources[1]?.fields).toEqual({name:"DEMO-1",limit:2});
+  const send=(body:object)=>app.request(url,{method:"POST",headers,body:JSON.stringify({action:"send",text:"请处理",room:"team",permission:"self",fault:"normal",...body})});
+  expect((await send({action:"checks",session:"stale"})).status).toBe(400);
+  expect((await send({cli:"invalid --arg",agent:"codex"})).status).toBe(400);
+  expect(check).not.toHaveBeenCalled();
+  for(const input of [{source:list.sources[0]!.key},{source:list.sources[1]!.key},{cli:"sampletool",agent:"codex"}]){
+    const res=await send(input);
+    expect(res.status).toBe(200);
+    const view=await res.json() as import("@codebridge/core").GroupSandboxView;
+    expect(view.submissions).toBe(0);
+    expect(view.card).toBeUndefined();
+    expect(view.phases).toEqual(["inspect"]);
+    expect((await send({action:"reset",session:view.session,turn:view.turn})).status).toBe(200);
+  }
+  candidate.revision="v2";
+  expect((await send({source:list.sources[1]!.key})).status).toBe(400);
+  expect(check).toHaveBeenCalledTimes(2);
+  check.mockResolvedValueOnce({cli:[{name:"missing",available:false}],mcp:[]});
+  expect(await (await send({cli:"missing",agent:"codex"})).json()).toMatchObject({error:"sandbox_source"});
+},30000);
+
+it("rejects replay without local consent or with a runner identity before accessing a message",async()=>{
+  const f=fixture(), revision=(await f.snapshot()).revision;
+  const members=vi.fn();
+  const app=createManagementApp({dataDir:f.dataDir,store:f.store,token:"example",replay:{members} as never,
+    chats:async()=>[{id:"oc_fixture",name:"示例"}],
+    local:new LocalTaskManager({dataDir:f.dataDir,home:f.root,platform:"darwin",run:()=>""}),runbooks:new ManagedRunbooks(f.dataDir)});
+  const replay=(action:string,headers:Record<string,string>={})=>app.request("/v1/management/group-replay",{
+    method:"POST",headers:{authorization:"Bearer example","if-match":revision,"content-type":"application/json",...headers},
+    body:JSON.stringify({action,chat:"oc_fixture",user:"ou_example"})});
+  expect((await replay("plan")).status).toBe(403);
+  expect((await replay("inspect")).status).toBe(403);
+  expect((await replay("history",{"x-codebridge-run-id":"run"})).status).toBe(403);
+  expect((await replay("history",{origin:"https://example.invalid"})).status).toBe(403);
+  expect(members).not.toHaveBeenCalled();
+});

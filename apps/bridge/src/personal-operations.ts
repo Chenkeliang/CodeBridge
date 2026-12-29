@@ -20,7 +20,7 @@ export type PersonalPlan = Intent & {
 // The model sees only the read capability, never this package or its credential.
 export function eligibleOperation(item:CatalogItem) {
   const m=item.manifest;
-  return !m.caseScope && m.sideEffects && m.risk==="production_write" && m.requirePrivatePreview &&
+  return m.adapter.kind!=="mcp" && !m.caseScope && m.sideEffects && m.risk==="production_write" && m.requirePrivatePreview &&
     m.defaultConfirmation==="owner" && m.allowedConfirmations.length===1 &&
     m.supportedPhases.length===3 && !m.supportedPhases.includes("inspect");
 }

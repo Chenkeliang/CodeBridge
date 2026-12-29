@@ -33,7 +33,7 @@ import { McpRuntime, McpServerRegistry, SdkMcpClientFactory } from "@codebridge/
 import { FeishuAlertMonitor } from "./feishu-alert-monitor.js";
 import { catalogCheck } from "./cap-command.js";
 import { registerCapCommand } from "./cap-command.js";
-import { GroupDirectory } from "./group-grants.js";
+import { GroupDirectory, catalogCapability } from "./group-grants.js";
 import { GroupPolicyRuntime } from "./group-policy-runtime.js";
 import { FeishuCollaboration, feishuRole } from "./feishu-collaboration.js";
 import { initDefaults, runInitWizard, terminalIo } from "./init-wizard.js";
@@ -281,12 +281,27 @@ program
     });
     const directory = new GroupDirectory(dataDir,config.feishu.appId);
     capabilityRegistry.bindGroupCapabilities((id,catalog) => {
-      const tool = catalog ? directory.catalog.get(id)?.tool : store.get().access?.groupCapabilities?.[id];
+      if (catalog) {
+        const item = directory.catalog.get(id);
+        return item?.tool.enabled ? catalogCapability(item) : undefined;
+      }
+      const tool = store.get().access?.groupCapabilities?.[id];
       if (!tool?.enabled) return undefined;
       const source = "url" in tool.endpoint ? {kind:"http" as const,ref:tool.endpoint.url}
         : {kind:"cli" as const,ref:tool.endpoint.command};
       return { ...tool, id, adapter:"group-"+source.kind, source:{...source,revision:tool.revision} };
     });
+    const inferCollaboration = async (prompt:string, investigation?:boolean, model?:string) => {
+        let answer="";
+        for await (const e of runnerClient.run({
+          runId:"collab_"+crypto.randomUUID(),sessionKey:{chatId:"group-policy",backendId:investigation?"owner-investigation":"feishu-collaboration",cwd:""},
+          model:model ?? store.get().access?.collaborationModel,prompt,
+        },{signal:AbortSignal.timeout(95_000)})) {
+          if (e.type==="error") throw Error("group inference failed");
+          if (e.type==="text_delta" && e.phase==="final_answer") answer+=e.text;
+        }
+        return answer;
+      };
     const groups = new GroupPolicyRuntime({
       config: () => store.get(), dataDir, policy: policyEngine, owner:isHostOwner, directory,
       ownerId:()=>store.get().access?.superAdmin??store.get().access?.admins?.find(isHostOwner),
@@ -329,17 +344,7 @@ program
           return c;
         });
       },
-      infer: async (prompt, investigation) => {
-        let answer="";
-        for await (const e of runnerClient.run({
-          runId:"collab_"+crypto.randomUUID(),sessionKey:{chatId:"group-policy",backendId:investigation?"owner-investigation":"feishu-collaboration",cwd:""},
-          model:store.get().access?.collaborationModel,prompt,
-        },{signal:AbortSignal.timeout(95_000)})) {
-          if (e.type==="error") throw Error("group inference failed");
-          if (e.type==="text_delta" && e.phase==="final_answer") answer+=e.text;
-        }
-        return answer;
-      },
+      infer: inferCollaboration,
     });
     const reconcileGrants=setInterval(()=>{
       try {
@@ -980,7 +985,18 @@ skillApp,
 );
     questions.mount(apiApp);
     apiApp.route("/", createManagementApp({
-      groups, isHostOwner, personal,
+      groups, isHostOwner, personal, sandboxInfer:prompt=>inferCollaboration(prompt),
+      replay:{
+        config:()=>store.get(),directory,policy:policyEngine,owner:isHostOwner,
+        bot:app=>!deployment.isMaintenance()&&!connections?.isApplying("feishu")?bridge?.replayBotId(app):undefined,
+        members:async chat=>await bridge?.listManagedChatMembers(chat)??[],
+        read:async id=>bridge?.readAlertUserMessage(id),
+        list:async (...args)=>{
+          if(!bridge?.isConnected)throw Error("Feishu unavailable");
+          return bridge.readAlertMessages(...args);
+        },
+        infer:(prompt,model)=>inferCollaboration(prompt,false,model),
+      },
       store, dataDir, token: config.runner.token,
       local: new LocalTaskManager({ dataDir }), runbooks: new ManagedRunbooks(dataDir),
       connections, slack:slackControl, bots, tasks, attention,

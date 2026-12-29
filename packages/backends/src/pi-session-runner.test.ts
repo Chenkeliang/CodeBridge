@@ -575,3 +575,13 @@ it("Pi bash receives isolated Run environment without changing the Runner proces
   expect(results[1].content[0].text).toBe("run_second");
   expect(process.env.FCB_RUN_ID).toBe(original);
 });
+
+it("combines assistant and approval instructions regardless of JSON key order",async()=>{
+  const {groupSystemPrompt}=await import("./pi-session-runner.js");
+  for (const groupProtocol of [1,2]) {
+    const system=groupSystemPrompt(JSON.stringify({question:"示例",groupProtocol}));
+    for(const name of ["assistant","directProcess","twoStepRequest","request_access"])expect(system).toContain(name);
+    if(groupProtocol===2) expect(system).not.toContain("requestRequired");
+  }
+  expect(groupSystemPrompt("ordinary")).toBeUndefined();
+});

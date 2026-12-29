@@ -73,12 +73,13 @@ async function fixture(isPrivate = false) {
     fs.rmSync(root, { recursive: true, force: true });
   });
   await bridge.connect();
-  const click = () =>
+  const click = (duration?: string) =>
     handlers.get("cardAction")!({
       operator: { openId: "ou_example" },
       chatId: "oc_example",
       messageId: "om_card",
-      action: { value: { kind: "group_proposal", decision: "confirm" } },
+      raw: {action:{form_value:duration ? {duration} : undefined}},
+      action: { value: { kind: "group_proposal", decision: "confirm" }, option:duration },
     });
   return { bridge, click, handleCard, onLog, text, received, get, reply, patch };
 }
@@ -223,4 +224,31 @@ it("uses a single reply action row and keeps the approved public message on the 
   expect(done.header.template).toBe("green");
   expect(JSON.stringify(done)).toContain("请重新尝试。");
   expect(JSON.stringify(done)).not.toMatch(/opaque|button|actions/);
+});
+
+it("forwards the native option and raw form separately and rejects residual selectors",async()=>{
+  const f=await fixture();
+  const old=f.received(f.text);
+  old.data.items[0]!.body.content=JSON.stringify({elements:[{tag:"div",text:{tag:"lark_md",content:f.text},child:{tag:"select_static"}}]});
+  f.get.mockResolvedValueOnce(old);
+  f.click("7d");
+  expect(f.handleCard).toHaveBeenCalledWith(expect.objectContaining({option:"7d",formValue:{duration:"7d"}}));
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(f.get.mock.calls.length).toBeGreaterThan(1);
+});
+
+it("repairs late access form restoration independently of the original topic receipt",async()=>{
+  const f=await fixture();
+  const cardText="已批准（1 小时），已完成查询。";
+  const old=f.received(cardText);
+  old.data.items[0]!.body.content=JSON.stringify({elements:[{tag:"div",text:{content:cardText},child:{tag:"form"}}]});
+  f.get.mockResolvedValue(f.received(cardText)).mockResolvedValueOnce(f.received(cardText)).mockResolvedValueOnce(old);
+  const outcome={source:"om_source",thread:true,private:true,ids:["om_card"],text:"核查结果",cardText,proposalId:"access"};
+  const sent=f.bridge.deliverProposalResult(outcome);
+  await vi.advanceTimersByTimeAsync(30000);
+  await sent;
+  expect(f.patch).toHaveBeenCalledTimes(2);
+  expect(JSON.stringify(f.patch.mock.calls)).toContain(cardText);
+  expect(f.reply).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(f.reply.mock.calls)).not.toContain(cardText);
 });

@@ -101,7 +101,7 @@ export function computePackageDigest(directory: string): CatalogItem {
     return [path.join(dir, asset), sha(bytes)];
   });
   let endpoint: GroupTool["endpoint"];
-  if (adapter.kind === "cli") {
+  if (adapter.kind === "cli" || adapter.kind === "mcp") {
     const stat = fs.lstatSync(adapter.command);
     if (
       !stat.isFile() ||

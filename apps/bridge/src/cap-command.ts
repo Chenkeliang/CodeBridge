@@ -5,8 +5,9 @@ import { createInterface } from "node:readline/promises";
 import { groupSourceDigest } from "@codebridge/policy";
 import { type Command } from "commander";
 import { ConfigStore, DEFAULT_DATA_DIR, type AppConfig } from "@codebridge/core";
-import { computePackageDigest, CapabilityCatalog, type CatalogItem } from "./catalog.js";
-import { GroupDirectory, allEntries, grantEntry } from "./group-grants.js";
+import { computePackageDigest, CapabilityCatalog } from "./catalog.js";
+import { GroupDirectory, allEntries, grantEntry, memberEntries } from "./group-grants.js";
+import { resolveMemberPolicy } from "./group-policy-eval.js";
 import { scaffoldCase, testPackage, packageDiff } from "./case-draft.js";
 import { groupReviewDigest, legacyVisible } from "./group-policy-runtime.js";
 
@@ -104,12 +105,9 @@ function writePlan(dir: GroupDirectory, cfg: AppConfig, chat: string, environmen
   if (!grant || grant.appId !== cfg.feishu.appId || grant.environment !== environment)
     throw Error("群、应用或环境不匹配。");
   if (grant.writeEnabled === enable) throw Error("写入开关已经处于目标状态。");
-  const entries = allEntries(grant);
   if (enable) {
     if (!allowedChat(cfg, chat)) throw Error("当前配置不允许该群使用目录授权。");
-    if (!entries.some((x) => !x.readOnly)) throw Error("该群没有受控写入能力。");
-    if (entries.some((x) => !dir.find(grant, x) || (x.confirm === "designated_approver" && !x.approvers?.length)))
-      throw Error("存在已停用、失效或未通过审核的能力，请重新核对授权。");
+    if (!dir.canEnableWrite(grant)) throw Error("该群没有有效的写入路径，能力可能已停用或授权已失效。");
   }
   const target = { ...grant, writeEnabled: enable };
   const plan = {
@@ -122,6 +120,7 @@ function writePlan(dir: GroupDirectory, cfg: AppConfig, chat: string, environmen
     to: enable,
     defaults: grant.defaultCapabilities,
     users: grant.userAllows,
+    ownerWriteRequests: grant.ownerWriteRequests,
     denies: grant.userDenies,
     impact: "仅调整本群写入，群默认包含未来成员。旧待确认提案将失效，已提交的操作不会撤销。",
   };
@@ -156,20 +155,28 @@ export function registerCapCommand(program: Command) {
             id = String(opts.capability);
           if (!grant || !/^ou_\w+$/.test(user)) throw Error("群没有目录授权或用户 ID 无效。");
           const denied = grant.userDenies[user] ?? [];
-          const entries = [...grant.defaultCapabilities, ...(grant.userAllows[user] ?? [])].filter(
+          const entries = memberEntries(grant, user).filter(
             (x) => x.capabilityId === id,
           );
           const valid = allowedChat(cfg, chat);
-          const snapshot = new Map<string, CatalogItem | undefined>();
-          const binding = valid ? dir.effective(grant, user, snapshot).get(id) : undefined;
-          const active = entries.reverse().find((x) => dir.find(grant, x, snapshot));
+          const identity = {
+            ownerId: cfg.access?.superAdmin,
+            temporaryAgent: !!dir.grants.temporary(chat, user),
+          };
+          const policy = valid ? resolveMemberPolicy(grant, dir.snapshot([id]), user, Date.now(), identity).get(id) : undefined;
+          const read = policy?.read ?? "deny", write = policy?.write ?? "deny";
           let reason = "需按审批策略确认";
           if (!valid) reason = "配置限制";
           else if (denied.includes("*") || denied.includes(id)) reason = "个人明确拒绝";
-          else if (!entries.length) reason = "未授予此能力";
-          else if (!active) reason = "能力停用、版本变化或绑定失效";
-          else if (!grant.writeEnabled && !active.readOnly) reason = "本群暂停写入";
-          else if (binding?.readOnly) reason = "只读授权";
+          else if (read === "ask_owner") reason = "可向负责人申请查询";
+          else if (policy?.readSource === "lease") reason = "限时只读";
+          else if (policy?.isOwnerException) reason = "可提报负责人单次审批";
+          else if (read === "deny" && write === "deny") {
+            reason = entries.length ? "能力停用、版本变化或绑定失效" :
+              grant.agents?.[user] ? "超出受限助手范围" : "未授予此能力";
+          } else if (write === "deny") {
+            reason = !grant.writeEnabled && entries.at(-1)?.readOnly === false ? "本群暂停写入" : "只读授权";
+          }
           print({
             chat,
             environment: grant.environment,
@@ -178,8 +185,10 @@ export function registerCapCommand(program: Command) {
             id,
             scope: "仅核对本地策略，实际请求仍需验证真人、在群状态与业务数据范围。",
             reason,
-            effective: binding ? (binding.readOnly ? "read_only" : "controlled_write") : "none",
-            confirmation: binding?.confirm,
+            read, write, readSource: policy?.readSource,
+            effective: write !== "deny" && !policy?.isOwnerException ? "controlled_write" :
+              read === "allow" ? "read_only" : "none",
+            confirmation: policy?.writeBinding?.confirm ?? (read === "allow" ? "none" : undefined),
           });
           return;
         }

@@ -12,7 +12,7 @@ import type {Source} from "./personal-sources.js";
 const owner="ou_owner", actor="ou_author", chat="oc_room";
 const close:Array<()=>void>=[];
 afterEach(()=>{while(close.length)close.pop()!();});
-function setup(enableGroupOperation=false) {
+function setup(enableGroupOperation=false,mcp?:"check"|"modify") {
   const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"personal-check-")));
   const cfg=defaultConfig();
   cfg.feishu.appId="cli_fixture";
@@ -36,7 +36,7 @@ function setup(enableGroupOperation=false) {
       supportedPhases:write?(enableGroupOperation?["preview","execute","verify"]:["inspect","preview","execute","verify"]):["inspect"],
       inputSchema:{type:"object",properties:{ref:{type:"string"}},required:["ref"],additionalProperties:false},
       outputGate:{maxPublicSummaryChars:128,forbiddenPublicPatterns:[{pattern:"restricted",flags:"i"}]},
-      adapter:{kind:"cli",command:bin}};
+      adapter:id===mcp?{kind:"mcp",command:bin,tool:"reviewed"}:{kind:"cli",command:bin}};
     fs.writeFileSync(path.join(folder,"capability.yaml"),JSON.stringify(m),{mode:0o600});
     fs.writeFileSync(path.join(folder,"SKILL.md"),"只查指定编号。",{mode:0o600});
     directory.catalog.publish(folder,computePackageDigest(folder).digest);
@@ -92,6 +92,13 @@ it("invokes a real pinned CLI once, in the native asker's scope, and returns onl
   f.directory.grants.revoke(chat,actor);
   await expect(f.checks.recheck(f.source,owner,results,settings)).rejects.toThrow();
   expect(f.log()).toHaveLength(1);
+});
+it.each(["check","modify"] as const)("never offers a group MCP %s as a personal CLI",async mcp=>{
+  const f=setup(true,mcp);
+  const rooms=(await f.checks.offers()).filter(o=>!o.privateChat);
+  expect(rooms).toHaveLength(mcp==="check"?0:1);
+  expect(rooms.flatMap(o=>o.operations)).toEqual([]);
+  expect(f.log()).toHaveLength(0);
 });
 it("offers an owner operation only under a writable matching group grant and revokes it on pause",async()=>{
   const f=setup(true);

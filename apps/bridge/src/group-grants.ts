@@ -1,17 +1,33 @@
 import type { AppConfig, GroupPolicy, TemporaryAgentGrant } from "@codebridge/core";
+import { accessDelivery, validLeaseDuration, canEnableWrite, mayHoldReadLease, resolveMemberPolicy, validBinding } from "./group-policy-eval.js";
 import { CapabilityCatalog, privateDatabase, type CatalogItem } from "./catalog.js";
-import { groupSourceDigest } from "@codebridge/policy";
+import { groupSourceDigest, type CapabilityDefinition } from "@codebridge/policy";
+
+export function catalogCapability(item: CatalogItem): CapabilityDefinition {
+  const { manifest: { id, adapter }, tool } = item;
+  const ref = adapter.kind === "http" ? adapter.url :
+    adapter.kind === "mcp" ? adapter.command + "#" + adapter.tool : adapter.command;
+  return { ...tool, id, adapter: "group-" + adapter.kind,
+    source: { kind: adapter.kind, ref, revision: tool.revision } };
+}
 
 export type GrantEntry = {
   capabilityId: string;
   approvedVersion: string;
   approvedDigest: string;
   approvedEpoch: number;
-  confirm: "none" | "requester" | "owner" | "designated_approver";
+  confirm: "none" | "requester" | "designated_approver" | "owner";
   approvers?: string[];
   proposalTtlSec: number;
   readOnly: boolean;
 };
+
+export type ReadLease = Pick<GrantEntry, "capabilityId" | "approvedVersion" | "approvedDigest" | "approvedEpoch"> & {
+  grantedBy: string;
+  grantedAt: number;
+  expiresAt: number;
+};
+
 export interface GroupGrantRecord {
   platform: "feishu";
   appId: string;
@@ -20,11 +36,55 @@ export interface GroupGrantRecord {
   grantVersion: number;
   writeEnabled: boolean;
   defaultCapabilities: GrantEntry[];
+  accessRequestDelivery?: "auto" | "dm";
+  requestableReads?: GrantEntry[];
+  ownerWriteRequests?: GrantEntry[];
   userAllows: Record<string, GrantEntry[]>;
+  agents?: Record<string, { name: string; model?: string; allowRequestableReads?: boolean }>;
   userDenies: Record<string, string[]>;
+  readLeases?: Record<string, ReadLease[]>;
   updatedAt: number;
   updatedBy: string;
   migrated?: boolean;
+}
+
+function cleanGrant(g: GroupGrantRecord) {
+  return {
+    ...g,
+    accessRequestDelivery: accessDelivery(g.accessRequestDelivery),
+    defaultCapabilities: g.defaultCapabilities.filter(b => !("expiresAt" in b)),
+    userAllows: Object.fromEntries(Object.entries(g.userAllows).map(([id, entries]) =>
+      [id, entries.filter(b => !("expiresAt" in b))])),
+  };
+}
+
+function decodeGrant(raw: string): GroupGrantRecord {
+  const stored: Omit<GroupGrantRecord,"userAllows"> & {userAllows: Record<string,(GrantEntry & {expiresAt?:number})[]>} = JSON.parse(raw);
+  const g = cleanGrant(stored);
+  const now = Date.now();
+  for (const [actor, entries] of Object.entries(stored.userAllows)) {
+    for (const entry of entries) {
+      const { expiresAt, capabilityId, approvedVersion, approvedEpoch, approvedDigest } = entry;
+      if (expiresAt === undefined || !Number.isSafeInteger(expiresAt) || expiresAt <= now ||
+          entry.readOnly !== true || entry.confirm !== "none" || !mayHoldReadLease(g, actor, capabilityId) ||
+          g.readLeases?.[actor]?.some(l => l.capabilityId === capabilityId)) continue;
+      // Historical rows have no reliable issuer or approval time. Preserve only
+      // their original expiry and pins, without attributing them to a later editor.
+      ((g.readLeases ??= {})[actor] ??= []).push({ capabilityId, approvedVersion, approvedEpoch,
+        approvedDigest, grantedAt: 0, grantedBy: "legacy", expiresAt });
+    }
+  }
+  return g;
+}
+function leaseInScope(g: GroupGrantRecord, actor: string, lease: ReadLease) {
+  return mayHoldReadLease(g, actor, lease.capabilityId) && g.requestableReads?.some(b =>
+    b.readOnly && b.capabilityId === lease.capabilityId && b.approvedVersion === lease.approvedVersion &&
+    b.approvedDigest === lease.approvedDigest && b.approvedEpoch === lease.approvedEpoch);
+}
+
+export function memberEntries(g: GroupGrantRecord, actor: string) {
+  const direct = g.userAllows[actor] ?? [];
+  return g.agents?.[actor] ? direct : [...g.defaultCapabilities, ...direct];
 }
 export function allEntries(g: GroupGrantRecord) {
   return [...g.defaultCapabilities, ...Object.values(g.userAllows).flat()];
@@ -63,6 +123,7 @@ export class GroupGrantStore {
   }
 
   activateTemporary(chat: string, user: string, grant: TemporaryAgentGrant) {
+    if (this.read(chat)?.agents?.[user]) throw Error("受限助手与个人临时授权不能并存");
     if (!/^oc_\w+$/.test(chat) || grant.appId !== this.appId || !/^ou_\w+$/.test(user) ||
         user === grant.grantedBy || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= Date.now())
       throw Error("Invalid temporary grant");
@@ -162,29 +223,112 @@ export class GroupGrantStore {
   }
   read(chat: string): GroupGrantRecord | undefined {
     const row = this.db.prepare("SELECT body FROM grants WHERE app=? AND chat=?").get(this.appId, chat);
-    if (row) return JSON.parse(String(row.body));
+    if (row) return decodeGrant(String(row.body));
   }
   list(): GroupGrantRecord[] {
-    return this.db
-      .prepare("SELECT body FROM grants WHERE app=?")
-      .all(this.appId)
-      .map((row) => JSON.parse(String(row.body)));
+    return this.db.prepare("SELECT body FROM grants WHERE app=?").all(this.appId)
+      .map(row => decodeGrant(String(row.body)));
   }
-  save(grant: GroupGrantRecord, actor: string) {
+
+  private persist(next: GroupGrantRecord, actor: string, at: number) {
+    const body = JSON.stringify(next);
+    this.db.prepare("INSERT OR REPLACE INTO grants VALUES(?,?,?,?)")
+      .run(this.appId, next.chatId, next.grantVersion, body);
+    this.db.prepare("INSERT INTO changes(app,chat,actor,at,version,body) VALUES(?,?,?,?,?,?)")
+      .run(this.appId, next.chatId, actor, at, next.grantVersion, body);
+    return next;
+  }
+
+  grantReadLease(chat: string, user: string, lease: ReadLease, expectedVersion: number) {
+    return this.transaction(() => {
+      const g = this.read(chat);
+      if (!g || g.grantVersion !== expectedVersion) throw Error("Grant version conflict");
+      const at = Date.now();
+      if (!/^ou_\w+$/.test(user) || !/^ou_\w+$/.test(lease.grantedBy) || lease.grantedBy === user ||
+          !Number.isSafeInteger(lease.grantedAt) || lease.grantedAt > at ||
+          !Number.isSafeInteger(lease.expiresAt) || lease.expiresAt <= at ||
+          !validLeaseDuration(lease.expiresAt - lease.grantedAt) ||
+          g.readLeases?.[user]?.some(l => l.capabilityId === lease.capabilityId && l.grantedAt >= lease.grantedAt) ||
+          this.temporary(chat, user) || !leaseInScope(g, user, lease))
+        throw Error("Invalid read lease");
+      const leases = g.readLeases ??= {};
+      leases[user] = [...(leases[user] ?? []).filter(l => l.capabilityId !== lease.capabilityId && l.expiresAt > at), lease];
+      return this.persist(g, lease.grantedBy, at);
+    });
+  }
+
+  revokeReadLease(chat: string, user: string, capabilityId: string, actor: string, grantedAt?: number) {
+    return this.transaction(() => {
+      const g = this.read(chat);
+      const leases = g?.readLeases?.[user];
+      if (!g || !leases || !actor) throw Error("Unknown read lease");
+      const keep = leases.filter(l => l.capabilityId !== capabilityId ||
+        (grantedAt !== undefined && l.grantedAt !== grantedAt));
+      if (keep.length === leases.length) throw Error("Read lease changed");
+      if (keep.length) g.readLeases![user] = keep;
+      else delete g.readLeases![user];
+      if (!Object.keys(g.readLeases!).length) delete g.readLeases;
+      return this.persist(g, actor, Date.now());
+    });
+  }
+
+  save(grant: GroupGrantRecord, actor: string, removeFor?: readonly string[] | "all") {
     if (!actor || grant.appId !== this.appId || grant.platform !== "feishu" || !/^oc_[\w]+$/.test(grant.chatId))
       throw Error("Invalid grant scope");
     return this.transaction(() => {
-      if ((this.read(grant.chatId)?.grantVersion ?? 0) !== grant.grantVersion)
-        throw Error("Grant version conflict");
-      const next = { ...grant, grantVersion: grant.grantVersion + 1, updatedBy: actor, updatedAt: Date.now() };
-      this.db
-        .prepare("INSERT OR REPLACE INTO grants VALUES(?,?,?,?)")
-        .run(this.appId, next.chatId, next.grantVersion, JSON.stringify(next));
-      this.db
-        .prepare("INSERT INTO changes(app,chat,actor,at,version,body) VALUES(?,?,?,?,?,?)")
-        .run(this.appId, next.chatId, actor, next.updatedAt, next.grantVersion, JSON.stringify(next));
-      return next;
+      const live = this.read(grant.chatId);
+      if ((live?.grantVersion ?? 0) !== grant.grantVersion) throw Error("Grant version conflict");
+      for (const id of Object.keys(grant.agents ?? {})) {
+        if (this.temporary(grant.chatId, id)) throw Error("请先收回成员的个人临时授权");
+      }
+      const at = Date.now();
+      // Management drafts carry a configuration version, not a lease revision. Merge
+      // only current tickets under the same lock so an old draft cannot resurrect one.
+      const next = cleanGrant({ ...grant, grantVersion: grant.grantVersion + 1, updatedBy: actor, updatedAt: at });
+      if (next.agents && !Object.keys(next.agents).length) delete next.agents;
+      const leases = live ? live.readLeases : next.readLeases;
+      delete next.readLeases;
+      for (const [user, list] of Object.entries(leases ?? {})) {
+        if (removeFor === "all" || removeFor?.includes(user)) continue;
+        const keep = list.filter(l => {
+          if (l.expiresAt <= at) return false;
+          if (leaseInScope(next, user, l)) return true;
+          // Older groups did not have a request list. Preserve an existing ticket
+          // across unrelated edits, never after a scope removal or a group reset.
+          return l.grantedBy === "legacy" && l.grantedAt === 0 &&
+            !live?.requestableReads?.some(b => b.capabilityId === l.capabilityId) &&
+            !next.requestableReads?.some(b => b.capabilityId === l.capabilityId) &&
+            grant.readLeases?.[user]?.some(b => b.capabilityId === l.capabilityId) &&
+            mayHoldReadLease(next, user, l.capabilityId);
+        });
+        if (keep.length) (next.readLeases ??= {})[user] = keep;
+      }
+      return this.persist(next, actor, at);
     });
+  }
+
+  private invalidateMemberProposals(chat: string, users?: readonly string[], departure = false) {
+    const selected = (actor?: string) => !users || (!!actor && users.includes(actor));
+    // Some installations predate the journal. Never initialize it from a revoke.
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proposal_journal'").get()) return;
+    const row = this.db.prepare("SELECT body FROM proposal_journal WHERE app=?").get(this.appId);
+    if (!row) return;
+    const rows = JSON.parse(String(row.body));
+    let changed = false;
+    for (const item of Object.values(rows) as Array<{
+      chat: string; actor: string; state: string; reviewOwner?: string; accessReview?: { owner: string };
+      binding?: { approvers?: string[] }; escalation?: { owner?: string }; targets?: string[];
+      targetMember?: string; temporary?: { user: string };
+    }>) {
+      if (item?.chat !== chat || item.state !== "pending") continue;
+      if (selected(item.actor) || selected(item.reviewOwner) || (!departure && selected(item.accessReview?.owner)) ||
+          selected(item.escalation?.owner) || item.binding?.approvers?.some(selected) ||
+          selected(item.targetMember) || selected(item.temporary?.user) || item.targets?.some(selected)) {
+        item.state = "failed";
+        changed = true;
+      }
+    }
+    if (changed) this.db.prepare("UPDATE proposal_journal SET body=? WHERE app=?").run(JSON.stringify(rows), this.appId);
   }
   revoke(chat: string, user?: string, actor = "local", pause = false) {
     const row = this.read(chat);
@@ -192,18 +336,25 @@ export class GroupGrantStore {
     if (user) {
       if (!/^ou_\w+$/.test(user)) throw Error("Invalid user");
       delete row.userAllows[user];
+      delete row.agents?.[user];
       row.userDenies[user] = ["*"];
     } else {
       row.writeEnabled = false;
       if (!pause) {
         row.defaultCapabilities = [];
         row.userAllows = {};
+        delete row.requestableReads;
+        delete row.ownerWriteRequests;
+        delete row.agents;
         row.userDenies = {};
       }
     }
     return this.transaction(() => {
-      if (!pause) this.revokeTemporary(chat, user);
-      return this.save(row, actor);
+      if (!pause) {
+        this.revokeTemporary(chat, user);
+        this.invalidateMemberProposals(chat, user ? [user] : undefined);
+      }
+      return this.save(row, actor, pause ? undefined : user ? [user] : "all");
     });
   }
   depart(chat: string, users: string[]) {
@@ -211,6 +362,7 @@ export class GroupGrantStore {
     if (!row) return;
     for (const id of users) {
       delete row.userAllows[id];
+      delete row.agents?.[id];
       const approvals = allEntries(row)
         .filter((b) => b.approvers?.includes(id))
         .map((b) => b.capabilityId);
@@ -218,7 +370,8 @@ export class GroupGrantStore {
     }
     this.transaction(() => {
       for (const user of users) this.revokeTemporary(chat, user);
-      this.save(row, "departure");
+      this.invalidateMemberProposals(chat, users, true);
+      this.save(row, "departure", users);
     });
   }
 }
@@ -269,6 +422,7 @@ export class GroupDirectory {
       environment,
       grantVersion: 0,
       writeEnabled: false,
+      accessRequestDelivery: "auto",
       defaultCapabilities: [],
       userAllows: {},
       userDenies: {},
@@ -278,27 +432,30 @@ export class GroupDirectory {
   }
   find(g: GroupGrantRecord, b: GrantEntry, snapshot = new Map<string, CatalogItem | undefined>()) {
     if (!snapshot.has(b.capabilityId)) snapshot.set(b.capabilityId, this.catalog.get(b.capabilityId));
-    const x = snapshot.get(b.capabilityId);
-    if (
-      !x ||
-      x.manifest.visibility !== "group" ||
-      x.digest !== b.approvedDigest ||
-      x.manifest.version !== b.approvedVersion ||
-      x.epoch !== b.approvedEpoch ||
-      !x.manifest.environments.includes(g.environment)
-    )
-      return;
-    if (
-      b.readOnly
-        ? !x.manifest.supportedPhases.includes("inspect")
-        : !x.manifest.allowedConfirmations.includes(b.confirm) || b.confirm === "none" || !x.manifest.sideEffects
-    )
-      return;
-    return x;
+    const item = snapshot.get(b.capabilityId);
+    return item && validBinding(g, item, b) ? item : undefined;
   }
+
+  // The store is the only I/O boundary. Pass the evaluator only the requested IDs.
+  snapshot(ids: Iterable<string>, cache = new Map<string, CatalogItem | undefined>()) {
+    const items = new Map<string, CatalogItem | undefined>();
+    for (const id of ids) {
+      if (!cache.has(id)) cache.set(id, this.catalog.get(id));
+      items.set(id, cache.get(id));
+    }
+    return items;
+  }
+
+  canEnableWrite(g: GroupGrantRecord) {
+    const entries = [...allEntries(g), ...(g.ownerWriteRequests ?? [])];
+    return canEnableWrite(g, this.snapshot(entries.map(x => x.capabilityId)));
+  }
+
   version(g: GroupGrantRecord) {
     const snapshot = new Map<string, CatalogItem | undefined>();
-    return groupSourceDigest([g, allEntries(g).map((b) => this.find(g, b, snapshot)?.digest ?? null)]);
+    const { readLeases: _leases, ...config } = g;
+    const pins = [...allEntries(g), ...(g.requestableReads ?? []), ...(g.ownerWriteRequests ?? [])];
+    return groupSourceDigest([config, pins.map(b => this.find(g, b, snapshot)?.digest ?? null)]);
   }
   policy(g: GroupGrantRecord): GroupPolicy {
     return {
@@ -307,7 +464,7 @@ export class GroupDirectory {
       environment: g.environment,
       version: g.grantVersion,
       writeEnabled: g.writeEnabled,
-      allow: { default: [], users: Object.fromEntries(Object.keys(g.userAllows).map((id) => [id, []])) },
+      allow: { default: [], users: Object.fromEntries([...new Set([...Object.keys(g.userAllows), ...Object.keys(g.readLeases ?? {})])].map(id => [id, []])) },
       deny: { users: g.userDenies },
       skills: [],
     };
@@ -324,20 +481,23 @@ export class GroupDirectory {
         readOnly: boolean;
       }
     >();
-    const denies = g.userDenies[actor] ?? [];
-    for (const b of [...g.defaultCapabilities, ...(g.userAllows[actor] ?? [])]) {
-      const id = b.capabilityId;
-      if (denies.includes("*") || denies.includes(id)) continue;
-      const item = this.find(g, b, snapshot);
-      if (!item) continue;
-      const readOnly = b.readOnly || !g.writeEnabled;
-      if (readOnly && !item.manifest.supportedPhases.includes("inspect")) continue;
+    const entries = memberEntries(g, actor);
+    const ids = [...entries, ...(g.readLeases?.[actor] ?? [])].map(b => b.capabilityId);
+    const catalog = this.snapshot(ids, snapshot);
+    const policies = resolveMemberPolicy(g, catalog, actor, Date.now());
+    for (const [id, tool] of policies) {
+      if (tool.read !== "allow" && tool.write === "deny") continue;
+      // The legacy binding view must never expose an exception as standing write access.
+      const readOnly = tool.write === "deny" || !!tool.isOwnerException;
+      const b = tool.readSource === "lease" ? undefined :
+        tool.readSource === "default" ? g.defaultCapabilities.find(x => x.capabilityId === id) :
+        (g.userAllows[actor] ?? []).find(x => x.capabilityId === id) ?? tool.writeBinding;
       result.set(id, {
         id,
-        revision: b.approvedVersion,
-        confirm: b.confirm,
-        approvers: b.approvers,
-        proposalTtlSec: b.proposalTtlSec,
+        revision: tool.item.manifest.version,
+        confirm: b?.confirm ?? "none",
+        approvers: b?.approvers,
+        proposalTtlSec: b?.proposalTtlSec ?? tool.item.manifest.proposalTtlSec,
         readOnly,
       });
     }
@@ -370,18 +530,27 @@ export class GroupDirectory {
         if (!/全群|所有|全部/.test(text)) throw Error("Missing recipient");
         next.defaultCapabilities = [];
         next.userAllows = {};
+        delete next.readLeases;
+        delete next.ownerWriteRequests;
+        delete next.requestableReads;
+        delete next.agents;
         next.writeEnabled = false;
       } else
         for (const u of targets) {
           delete next.userAllows[u];
+          delete next.readLeases?.[u];
+          delete next.agents?.[u];
           next.userDenies[u] = ["*"];
         }
+    } else if (targets.some(u => next.agents?.[u])) {
+      throw Error("请在工作台编辑或移除受限助手");
     } else if (/恢复默认|跟.*一样/.test(text) && targets.length) {
       for (const u of targets) {
         delete next.userAllows[u];
         delete next.userDenies[u];
       }
     } else if (/恢复.*写|开启.*写/.test(text) && existing && !targets.length) {
+      if (!this.canEnableWrite(next)) throw Error("No reviewed write path");
       next.writeEnabled = true;
     } else {
       const items = this.catalog.list().flatMap((r) => (r.item && r.visibility === "group" ? [r.item] : []));
@@ -436,7 +605,7 @@ export class GroupDirectory {
                 : undefined,
         );
         if (!entry.readOnly && !next.writeEnabled) {
-          if (existing && allEntries(next).some((e) => !e.readOnly)) throw Error("Writing paused");
+          if (existing && this.canEnableWrite(next)) throw Error("Writing paused");
           next.writeEnabled = true;
         }
         if (designated || !targets.length || (mixed && !m.sideEffects))
@@ -445,7 +614,7 @@ export class GroupDirectory {
           if (mixed && m.sideEffects) {
             next.defaultCapabilities = next.defaultCapabilities.filter((e) => e.capabilityId !== m.id);
             if (m.supportedPhases.includes("inspect")) next.defaultCapabilities.push(grantEntry(x, true));
-            for (const u of Object.keys(next.userAllows))
+            for (const u of Object.keys(next.userAllows).filter(id => !next.agents?.[id]))
               next.userAllows[u] = next.userAllows[u]!.filter((e) => e.capabilityId !== m.id);
           }
           for (const u of targets) next.userAllows[u] = put(next.userAllows[u] ?? [], entry);

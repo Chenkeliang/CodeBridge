@@ -1,11 +1,14 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { setTimeout as wait } from "node:timers/promises";
+import { describe, expect, it, vi } from "vitest";
 import {
   CapabilityRuntime,
   CliCapabilityAdapter,
   FunctionCapabilityAdapter,
+  GroupMcpCapabilityAdapter,
   McpCapabilityAdapter,
   SkillCapabilityAdapter,
   discoverSkillDocuments,
@@ -30,6 +33,72 @@ describe("capability runtime", () => {
     await expect(runtime.execute("mcp.lookup", { input: { id: "x" }, context: {} })).resolves.toMatchObject({ output: { found: true } });
     expect(calls).toEqual([["lookup", { id: "x" }]]);
   });
+
+  it.each(["valid", "error", "unexpected id", "text only", "server request", "too large", "timeout"])(
+    "checks a reviewed MCP response without retrying or disclosing failed output (%s)", async reason => {
+      const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "group-mcp-")));
+      const command = path.join(dir, "server");
+      // Use a tiny stdio peer for malformed replies. The catalog suite covers the Node server.
+      const script = `#!/bin/sh
+set -eu
+IFS= read -r init
+printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}}'
+IFS= read -r initialized
+IFS= read -r request
+id=\${request#*\\"id\\":\\"}
+id=\${id%%\\"*}
+printf 1 >>seen
+case "${reason}" in
+  "timeout") sleep 8 & echo $! >helper; wait; exit ;;
+  "unexpected id") id=wrong ;;
+  "server request") printf '{"jsonrpc":"2.0","id":"%s","method":"roots/list"}\\n' "$id"; exit ;;
+  "too large") printf '%066000d' 0; exit ;;
+esac
+case "${reason}" in
+  "error") result='{"isError":true,"structuredContent":{"value":"private"}}' ;;
+  "text only") result='{"content":[{"type":"text","text":"private"}]}' ;;
+  *) result='{"structuredContent":{"value":"private"}}' ;;
+esac
+printf '{"jsonrpc":"2.0","id":"%s","result":%s}\\n' "$id" "$result"
+`;
+      try {
+        fs.writeFileSync(command, script, { mode: 0o700 });
+        const adapter = new GroupMcpCapabilityAdapter("lookup", {
+          command, tool: "lookup", groupSha256: createHash("sha256").update(script).digest("hex"),
+          timeoutMs: reason === "timeout" ? 1000 : 3000,
+        });
+        const call = () => adapter.execute({ input: { envelope: { phase: "inspect" }, input: {} }, context: {} });
+        // Advance the deadline only after the real child has accepted its one call.
+        // In a busy parallel suite, process startup alone can exceed the fake response delay.
+        if (reason === "timeout") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const checked = reason === "valid"
+          ? expect(call()).resolves.toEqual({ output: { value: "private" } })
+          : expect(call()).rejects.toThrow(/^Group MCP call failed$/);
+        if (reason === "timeout") {
+          const deadline = Date.now() + 3500;
+          const started = path.join(dir, process.platform === "win32" ? "seen" : "helper");
+          while (!fs.existsSync(started) && Date.now() < deadline) await wait(10);
+          vi.advanceTimersByTime(1000);
+        }
+        await checked;
+        if (reason === "timeout" && process.platform !== "win32") {
+          const pid = Number(fs.readFileSync(path.join(dir, "helper"), "utf8"));
+          const exited = () => {
+            try { process.kill(pid, 0); return false; }
+            catch (err) { return (err as NodeJS.ErrnoException).code === "ESRCH"; }
+          };
+          for (let n = 0; n < 100 && !exited(); n++) await wait(10);
+          expect(exited()).toBe(true);
+        }
+        fs.appendFileSync(command, "\n// modified");
+        await expect(call()).rejects.toThrow("not approved");
+        expect(fs.readFileSync(path.join(dir, "seen"), "utf8")).toBe("1");
+      } finally {
+        if (reason === "timeout") vi.useRealTimers();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("discovers standard SKILL.md and exposes it as agent context", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "codebridge-skills-"));

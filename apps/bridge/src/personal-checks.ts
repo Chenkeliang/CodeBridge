@@ -39,7 +39,7 @@ function validateInput(item:CatalogItem,input:unknown,text:string) {
 
 function valid(item:CatalogItem) {
   const m=item.manifest;
-  return m.risk==="read_only" && !m.sideEffects && !m.caseScope && !m.requirePrivatePreview &&
+  return m.adapter.kind!=="mcp" && m.risk==="read_only" && !m.sideEffects && !m.caseScope && !m.requirePrivatePreview &&
     m.defaultConfirmation==="none" && m.supportedPhases.length===1 && m.supportedPhases[0]==="inspect";
 }
 
