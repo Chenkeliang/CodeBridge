@@ -100,21 +100,26 @@ export class PersonalSources {
   private async pages(query: Query, limit = 40) {
     const values: Raw[] = [];
     const seen = new Set<string>();
+    let filtered=false;
     let next: string | undefined;
     for (let i = 0; i < limit; i++) {
       this.active();
       const page = await this.cli.personalPage(query, next);
       this.active();
       const rows = page.messages ?? page.items;
-      if (!Array.isArray(rows) || page.notice || (query.kind === "thread" && page.thread_id !== query.thread)
+      // Feishu omits restricted search hits but still returns a valid continuation.
+      const restricted=query.kind==="search" &&
+        page.notice==="Some restricted messages were filtered from the search results; use page_token to continue when has_more is true.";
+      if(restricted)filtered=true;
+      if (!Array.isArray(rows) || (page.notice && !restricted) || (query.kind === "thread" && page.thread_id !== query.thread)
         || (query.kind === "replies" && page.comment_id !== query.comment)) throw new Error("incomplete_source");
       values.push(...list(rows));
-      if (!page.has_more) return { values, truncated: false };
+      if (!page.has_more) return { values, filtered, truncated: false };
       next = str(page.page_token);
       if (!next || next.startsWith("-") || next.length > 4096 || seen.has(next)) throw new Error("bad_cursor");
       seen.add(next);
     }
-    return { values, truncated: true };
+    return { values, filtered, truncated: true };
   }
 
   private async comments(url: string) {
@@ -148,6 +153,7 @@ export class PersonalSources {
       try {
         const page = await this.pages({ kind: "search", start: iso(since), end: iso(now), atMe: mentions,
           audience:lane==="mentions"?undefined:lane });
+        if(page.filtered)output.issues.push(label+"中有受限消息，飞书已过滤，已跳过这些消息。");
         if (page.truncated) {
           output.issues.push(label + "超过分页上限，请缩短时间范围");
           if(lane!=="direct-apps")output.messagesComplete=false;

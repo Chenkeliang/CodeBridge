@@ -715,6 +715,25 @@ describe("Personal work inbox",()=>{
     expect((await sending).status).toBe("sent");
     expect(f.personalReply).toHaveBeenCalledTimes(1);
   });
+  it("continues a filtered Feishu search without trusting other notices or bad cursors",async()=>{
+    const f=fixture(),second=message("later","second DM","ou_friend",{chat_type:"p2p"});
+    let notice="Some restricted messages were filtered from the search results; use page_token to continue when has_more is true.";
+    let token="next";
+    f.personalPage.mockImplementation(async (q,cursor)=>{
+      if(q.kind==="tasks")return {items:[]};
+      if(q.kind!=="search" || q.audience!=="people")return {messages:[]};
+      return cursor?{messages:[second],has_more:false}:{messages:[],has_more:true,page_token:token,notice};
+    });
+    expect(await f.enable()).toHaveLength(1);
+    expect(f.assistant.snapshot().lastSync?.issues.join("")).toContain("受限消息");
+    token="-bad";
+    await f.assistant.refresh();
+    expect(f.assistant.snapshot().lastSync?.issues.join("")).toContain("未读全");
+    token="next";
+    notice="unavailable";
+    await f.assistant.refresh();
+    expect(f.assistant.snapshot().lastSync?.issues.join("")).toContain("未读全");
+  });
   it("reads the second page, keeps document/IM scopes separate and aborts an invalid cursor",async()=>{
     const f=fixture();
     const second=message("second","second DM","ou_friend",{chat_type:"p2p"});
