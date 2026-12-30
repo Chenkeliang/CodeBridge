@@ -6,6 +6,7 @@ import { HTTPException } from "hono/http-exception";
 import type { ChannelConnections, ManagedChannelId } from "./channel-connections.js";
 import type { SlackService, SlackConfig, SlackStatus } from "./slack.js";
 import { verifySlackBot } from "./slack-api.js";
+import { installationFact } from "./delivery-facts.js";
 
 type StoredSlack = NonNullable<AppConfig["slack"]>;
 type Action = (body: Record<string,unknown>, recheck: () => void) => Promise<unknown>;
@@ -20,7 +21,7 @@ interface ChannelEntry {
 /** Transport registration is trusted application code. Request data can only select an entry. */
 export class ConnectionDirectory {
   private entries = new Map<string,ChannelEntry>();
-  constructor(connections: ChannelConnections) {
+  constructor(private readonly connections: ChannelConnections) {
     for(const channel of ["feishu","telegram"] as const satisfies readonly ManagedChannelId[]) {
       this.register(channel, {
         metadata:()=>connections.metadata(channel),
@@ -33,6 +34,14 @@ export class ConnectionDirectory {
   register(id:string, entry:ChannelEntry) {
     if (!/^[a-z][a-z0-9-]*$/.test(id) || this.entries.has(id)) throw Error("渠道 ID 无效或重复");
     this.entries.set(id,entry);
+  }
+  deliverySources(bots?: Pick<import("./bot-accounts.js").BotAccounts, "deliverySources">) {
+    const slack = this.entries.get("slack");
+    return [
+      ...this.connections.deliverySources(),
+      ...(slack instanceof SlackControl ? slack.deliverySources() : []),
+      ...(bots?.deliverySources() ?? []),
+    ];
   }
   mount(app:Hono, revision:()=>string, snapshot:()=>unknown, bots?:()=>import("@codebridge/core").BotSummary) {
     const entry=(name:string)=>{
@@ -70,7 +79,8 @@ interface SlackControlOptions {
   /** Directory choices must originate from a previously authorized local scope. */
   directories: (agent: string) => string[];
   busy: () => boolean;
-  service: Pick<SlackService,"status"|"connect"|"disconnect"|"startPairing"|"confirmPairing"|"revoke">;
+  service: Pick<SlackService,"status"|"connect"|"disconnect"|"startPairing"|"confirmPairing"|"revoke">
+    & Partial<Pick<SlackService, "deliveryIdentity">>;
   secrets?: SecretOptions;
   fetch?: typeof fetch;
 }
@@ -81,6 +91,12 @@ export class SlackControl implements ChannelEntry {
   private switching = false;
   private problem?: string;
   constructor(private opts:SlackControlOptions) {}
+  deliverySources() {
+    const stored = this.opts.store.get().slack;
+    if (!stored) return [];
+    const live = !this.switching && stored.enabled && this.config() ? this.opts.service.deliveryIdentity?.() : undefined;
+    return [installationFact("slack", "slack", "Slack", stored.appId, stored.enabled, live)];
+  }
   private revision(id:string) {
     const revision=this.opts.agentRevision?.(id);
     return revision?.trim() && revision.length<=128 ? revision : undefined;

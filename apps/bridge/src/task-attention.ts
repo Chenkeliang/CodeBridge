@@ -4,14 +4,21 @@ import type { SessionCatalogStore } from "@codebridge/session-catalog";
 import type { SqliteEventStore } from "@codebridge/work-items";
 import type { AgentTaskStore } from "./agent-task-store.js";
 import type { PendingAgentPermission } from "./agent-tasks.js";
-import { projectFollowups, type FollowupInput } from "./task-attention-followups.js";
+import { projectFollowups, projectWorkLinks, type FollowupInput } from "./task-attention-followups.js";
+import type { Installation } from "./delivery-facts.js";
+
+// Older stores expose only the full run reader. Keep that adapter usable without changing its output.
+function attentionRuns(store: Pick<SqliteEventStore, "listRunsByStatus"> & Partial<Pick<SqliteEventStore, "attentionRuns">>) {
+  return store.attentionRuns?.() ?? store.listRunsByStatus(
+    ["queued", "running", "waiting", "failed", "interrupted", "succeeded", "cancelled"]);
+}
 
 /** A read-only projection. Resolving an item still uses its original domain command. */
 export class TaskAttentionService {
   constructor(private readonly options: {
     catalog: SessionCatalogStore;
     workItems: SqliteEventStore;
-    approvals: Pick<ApprovalService, "listForRun">;
+    approvals: Pick<ApprovalService, "listForRun"> & Partial<Pick<ApprovalService, "pendingForRuns">>;
     tasks: AgentTaskStore;
     pendingPermissions: () => Promise<PendingAgentPermission[]>;
     missedMentionIssues?: () => string[];
@@ -20,11 +27,34 @@ export class TaskAttentionService {
   followups(input: FollowupInput) {
     return projectFollowups(input,this.options);
   }
+  workLinks(input: FollowupInput, account: Installation) {
+    return projectWorkLinks(input, this.options, account);
+  }
   async list(input: { offset: number; limit: number; kind?: TaskAttentionItem["kind"] }) {
     const now = (this.options.now ?? (() => new Date()))();
-    const sessions = new Map(this.options.catalog.listSessions().filter((session) => session.status !== "closed").map((session) => [session.id, session]));
-    const runs = this.options.workItems.listRunsByStatus(["queued", "running", "waiting", "failed", "interrupted", "succeeded", "cancelled"])
-      .filter((run) => run.sessionId && sessions.has(run.sessionId));
+    const { catalog, workItems, tasks } = this.options;
+    const visible = catalog.attentionSessions?.() ?? catalog.listSessions().filter(s => s.status !== "closed");
+    const sessions = new Map(visible.map(s => [s.id, s]));
+    const runs = attentionRuns(workItems);
+    type Row = (typeof runs)[number];
+    const latestBySession = new Map<string, { run: Row; position: number }>();
+    const running = new Map<string, Row>(), waiting: Row[] = [];
+    for (const run of runs) {
+      if (!run.sessionId || !sessions.has(run.sessionId)) continue;
+      if (run.status === "running") running.set(run.id, run);
+      if (run.status === "waiting") waiting.push(run);
+      // Keep all live rows for permission/approval lookup, but only the ranked winner can surface a failure.
+      if ("ordinal" in run) {
+        if (run.ordinal === 1) latestBySession.set(run.sessionId, { run, position: 0 });
+        continue;
+      }
+      const prior = latestBySession.get(run.sessionId);
+      const position = run.turnId ? workItems.getTurn(run.turnId)?.queuePosition ?? 0 : 0;
+      if (!prior || position > prior.position ||
+          (position === prior.position && run.createdAt.localeCompare(prior.run.createdAt) > 0)) {
+        latestBySession.set(run.sessionId, { run, position });
+      }
+    }
     const items: TaskAttentionItem[] = [], issues = [...(this.options.missedMentionIssues?.() ?? [])];
     let permissionsAvailable = true;
     let permissions: PendingAgentPermission[] = [];
@@ -37,36 +67,40 @@ export class TaskAttentionService {
     for (const permission of permissions) {
       if (permissionRuns.has(permission.runId)) continue;
       permissionRuns.add(permission.runId);
-      const run = runs.find((run) => run.id === permission.runId && run.status === "running");
+      const run = running.get(permission.runId);
       const session = run?.sessionId ? sessions.get(run.sessionId) : undefined;
       if (!run || !session) continue;
       items.push({ id: `permission:${run.id}:${permission.requestId}`, kind: "agent_permission", title: session.title ?? "Agent权限请求", summary: permission.title,
         sessionId: session.id, agentId: session.agentId, runId: run.id, approvalId: permission.requestId, updatedAt: run.updatedAt });
     }
-    for (const run of runs.filter((run) => run.status === "waiting")) {
+    const pending = this.options.approvals.pendingForRuns?.(waiting.map(r => r.id));
+    for (const run of waiting) {
       const session = sessions.get(run.sessionId!)!;
-      const approvals = this.options.approvals.listForRun(run.id);
-      for (const approval of approvals.filter((approval) => approval.status === "requested" && new Date(approval.expiresAt) > now)) {
+      const approvals = pending ? pending.get(run.id) ?? [] : this.options.approvals.listForRun(run.id);
+      const live = approvals.filter(approval => approval.status === "requested" && new Date(approval.expiresAt) > now);
+      for (const approval of live) {
         items.push({ id: `approval:${approval.id}`, kind: "runtime_approval", title: session.title ?? "执行步骤审批", summary: [approval.capabilityId, approval.environment, approval.targetResource].filter(Boolean).join(" · "),
           sessionId: session.id, agentId: session.agentId, runId: run.id, approvalId: approval.id, expiresAt: approval.expiresAt, updatedAt: approval.createdAt });
       }
-      if (!approvals.some((approval) => approval.status === "requested" && new Date(approval.expiresAt) > now)) items.push({
+      if (!live.length) items.push({
         id: `approval-expired:${run.id}`, kind: "runtime_approval", title: session.title ?? "等待中的任务", summary: "当前步骤没有有效审批，请进入会话核对、取消或重新发起", sessionId: session.id,
         agentId: session.agentId, runId: run.id, updatedAt: run.updatedAt,
       });
     }
+    const queues = workItems.attentionQueues?.();
+    const failed = (run: Row) => run.status === "failed" || run.status === "interrupted";
+    const attempts = tasks.attemptsForRuns?.([...latestBySession.values()].filter(({run}) => failed(run)).map(({run}) => run.id));
     for (const session of sessions.values()) {
-      const runtime = this.options.workItems.getSessionRuntime(session.id);
-      const sessionRuns = runs.filter((run) => run.sessionId === session.id).sort((a, b) => (b.turnId ? this.options.workItems.getTurn(b.turnId)?.queuePosition ?? 0 : 0) - (a.turnId ? this.options.workItems.getTurn(a.turnId)?.queuePosition ?? 0 : 0) || b.createdAt.localeCompare(a.createdAt));
-      const latest = sessionRuns[0];
+      const runtime = queues ? queues.get(session.id) : workItems.getSessionRuntime(session.id);
+      const latest = latestBySession.get(session.id)?.run;
       if (runtime?.queueState === "paused") {
-        const queued = this.options.workItems.listQueuedTurns(session.id, { limit: 1 }).total;
-        const activeQueued = runtime.activeRunId ? this.options.workItems.getRun(runtime.activeRunId)?.status === "queued" : false;
-        if (queued || activeQueued) items.push({ id: `queue:${session.id}`, kind: "paused_queue", title: session.title ?? "暂停的会话队列", summary: `${queued + Number(activeQueued)}条消息或任务等待继续；原因：${({ failed: "上一轮失败", interrupted: "上一轮中断", cancelled: "已取消", stale: "排队已过期" } as Record<string, string>)[runtime.queuePauseReason ?? ""] ?? "队列已暂停"}`,
+        const queued = "queued" in runtime ? runtime.queued : workItems.listQueuedTurns(session.id, { limit: 1 }).total
+          + Number(!!runtime.activeRunId && workItems.getRun(runtime.activeRunId)?.status === "queued");
+        if (queued) items.push({ id: `queue:${session.id}`, kind: "paused_queue", title: session.title ?? "暂停的会话队列", summary: `${queued}条消息或任务等待继续；原因：${({ failed: "上一轮失败", interrupted: "上一轮中断", cancelled: "已取消", stale: "排队已过期" } as Record<string, string>)[runtime.queuePauseReason ?? ""] ?? "队列已暂停"}`,
           sessionId: session.id, agentId: session.agentId, runId: runtime.activeRunId, updatedAt: session.updatedAt });
       }
-      if (latest && ["failed", "interrupted"].includes(latest.status) && !runtime?.activeRunId) {
-        const scheduled = this.options.tasks.forRun(latest.id);
+      if (latest && failed(latest) && !runtime?.activeRunId) {
+        const scheduled = attempts ? attempts.get(latest.id) : tasks.forRun(latest.id);
         if (scheduled && (this.options.tasks.get(scheduled.taskId)?.lifecycle || this.options.tasks.latestAttempt(scheduled.taskId)?.id !== scheduled.id)) continue;
         items.push({ id: `failure:${latest.id}`, kind: "failed_run", title: session.title ?? "执行未完成",
           summary: latest.status === "interrupted" || latest.replaySafety === "outcome_unknown" ? "运行结果需要核对；不会自动重新执行" : latest.terminalReason ?? "上一轮执行失败，请进入会话查看原因", sessionId: session.id,

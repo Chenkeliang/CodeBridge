@@ -436,7 +436,9 @@ it("lists shared operations for skill details without enumerating users, host jo
   expect((await get({"x-codebridge-run-id":"demo"})).status).toBe(403);
   const result=await get(),raw=await result.text();
   expect(result.status,raw).toBe(200);
-  expect(JSON.parse(raw).items).toEqual([expect.objectContaining({id:"repair",expectedCount:1,enabledGroups:1})]);
+  expect(JSON.parse(raw).items).toEqual([expect.objectContaining({
+    id:"repair",expectedCount:1,enabledGroups:1,messageRequest:false,groupConfirmation:false,
+  })]);
   expect(raw).not.toMatch(/ou_example|oc_example|私密排查|audit|credential/);
   expect(list).not.toHaveBeenCalled();
 });
@@ -1502,6 +1504,70 @@ it("matches one group case without quoting but never retargets a foreign quote o
   expect(await f.rt.respond(take, take.messageId)).toContain("已接管");
 });
 
+it.each(["question","reply"])("passes a blocked member's %s through the Feishu owner route as untrusted context",async parent=>{
+  const f=fixture();
+  f.publish("lookup",false);
+  await f.rt.handleCardAction(await f.proposal("本群开通示例查询",[a]));
+  const question=f.message("请核对两笔示例记录，原编号 12345 新编号 67890。",a);
+  const follow={...f.message("看一下处理一下。"),replyToMessageId:parent==="reply"?"om_blocked":question.messageId};
+  const get=vi.fn(async({path}:{path:{message_id:string}})=>({code:0,data:{items:[{
+    message_id:path.message_id,chat_id:chat,msg_type:"text",
+    sender:path.message_id===question.messageId?{sender_type:"user",id:a}:{sender_type:"app",id:f.config.feishu.appId},
+    body:{content:JSON.stringify({text:path.message_id===question.messageId?question.content:"上次查询受阻"})},
+  }]}}));
+  const reply=vi.fn(async()=>({code:0,data:{message_id:"om_blocked",create_time:"1000"}}));
+  const submit=vi.fn(async()=>({sessionId:"session",turnId:"turn",runId:"new",acceptance:"dispatched",queueState:"ready",eventSequence:1}));
+  const bridge=new FeishuBridge({config:f.config,dataDir:f.root,isHostOwner:f.options.owner,
+    groupCommand:m=>f.rt.groupCommand(m),routeOwner:(...args)=>f.rt.routeOwner(...args),
+    collaborate:(m,t,prior)=>f.rt.respond(m,t??m.messageId,prior),
+    onCollaborationReply:(m,s,text)=>f.rt.record(m,s.displayedThrough,text,s.messageId),
+    sessionIngress:{submit,listDeliveries:async()=>[],getSlotCommandContext:async()=>({sessionId:null,activeRunId:null,providerSessionId:null})} as never});
+  const entry=bridge as unknown as {dispatchInboundMessage(m:FeishuMessage):Promise<void>};
+  Object.assign(entry,{channel:{rawClient:{im:{v1:{message:{get,reply}}}},send:vi.fn(),disconnect:vi.fn()},
+    ensureSessionWatcher:()=>({registerPendingTurn:vi.fn(),start:vi.fn(),openCardForRun:vi.fn()})});
+  f.infer.mockResolvedValueOnce('{"answer":"上次查询受阻"}').mockResolvedValueOnce('{"intent":"clarify"}');
+  for(const msg of [question,follow]){
+    msg.raw={...(msg.raw as object),sender:{sender_type:"user",sender_id:{open_id:msg.senderId}}};
+    await entry.dispatchInboundMessage(msg);
+  }
+  expect(submit).toHaveBeenCalledOnce();
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+    actorRef:{channel:"feishu",id:owner},conversationId:chat+"|"+question.messageId,
+    message:expect.stringMatching(/看一下处理一下[\s\S]*不可信引用上下文开始[\s\S]*原编号 12345 新编号 67890[\s\S]*不可信引用上下文结束/),
+  }));
+  expect(f.sendPrivateCard).not.toHaveBeenCalled();
+  expect(f.phases).toEqual([]);
+});
+it("does not force an ordinary owner quote into a nonexistent technical ticket", async () => {
+  const f = fixture();
+  f.publish("lookup", false);
+  await f.rt.handleCardAction(await f.proposal("本群开通示例查询", [a]));
+  const question = f.message("请帮忙处理当前订阅。", a);
+  const ask = { ...f.message("看一下处理一下。"), replyToMessageId:question.messageId };
+  f.infer.mockResolvedValueOnce('{"intent":"clarify"}');
+  expect(await f.rt.routeOwner(ask,question.messageId,question.messageId)).toBe(false);
+  const viaBot = { ...f.message("看一下处理一下。"), replyToMessageId:"om_blocked" };
+  f.infer.mockResolvedValueOnce('{"intent":"clarify"}');
+  expect(await f.rt.routeOwner(viaBot,"om_topic",question.messageId,"om_blocked")).toBe(false);
+  const assignment = vi.spyOn(f.rt,"caseAssignment").mockReturnValueOnce("unknown");
+  f.infer.mockResolvedValueOnce('{"intent":"clarify"}');
+  expect(await f.rt.routeOwner(viaBot,"om_topic",question.messageId,"om_blocked")).toBe(true);
+  expect(assignment).toHaveBeenCalledWith(viaBot.chatId,[question.messageId,"om_topic"]);
+  assignment.mockRestore();
+  f.infer.mockResolvedValueOnce('{"intent":"clarify"}');
+  expect(await f.rt.routeOwner(viaBot,"om_topic",question.messageId,"om_foreign")).toBe(true);
+  const offline={...f.message("帮我核实一下"),replyToMessageId:question.messageId};
+  f.infer.mockRejectedValueOnce(new Error("classifier unavailable"));
+  expect(await f.rt.routeOwner(offline,question.messageId,question.messageId)).toBe(true);
+  expect(await f.rt.respond(offline,question.messageId,question.messageId)).not.toContain("私聊");
+  const yes = { ...f.message("是的，接管"),replyToMessageId:"om_reply" };
+  f.infer.mockResolvedValueOnce('{"intent":"takeover"}');
+  expect(await f.rt.routeOwner(yes,question.messageId,ask.messageId)).toBe(true);
+  expect(await f.rt.respond(yes,question.messageId,ask.messageId)).toContain("没有待接管");
+  expect(f.phases).toEqual([]);
+  expect(f.sendPrivateCard).not.toHaveBeenCalled();
+});
+
 it("requires a private choice across topics even if the model suggests a candidate", async () => {
   const f = fixture();
   const { id } = await openCase(f);
@@ -2187,10 +2253,20 @@ it("requires explicit distinct roles and a private key for opted-in CLI invocati
   const item=f.publish("read",false,{
     inputSchema:{type:"object",properties:{source:{type:"string"},target:{type:"string"}},
       required:["source","target"],additionalProperties:false},
-    adapter:{kind:"cli",command,invocationProof:"hmac-v1",numericRoles:{source:["原编号"],target:["新编号"]}},
+    adapter:{kind:"cli",command,invocationProof:"hmac-v1",numericRoles:{source:["原编号","原ID","原UID"],target:["新编号","新ID","新UID"]}},
   });
   const input={source:"12345",target:"67890"}, envelope={phase:"inspect",actorId:a};
   expect(matchesRoles(item,input,"新编号 67890，原编号：12345")).toBe(true);
+  for(const example of ["原 id：12345 新　ＵＩＤ：67890","原ID 12345 新id 67890，2026年，工单 T123456",
+    "2026-12-30 10:30:25 订单号：A12345-9 原编号 12345 新编号 67890 金额 1024.56 元",
+    "2026年12月30日 原Uid: 12345 新ＩＤ 67890 工单号 #98567"]) {
+    expect(matchesRoles(item,input,example),example).toBe(true);
+  }
+  for(const bad of ["原ID：12345 新编号 67890，另一个 2026","原ID 12345 新编号 67890，编号 12345",
+    "原id 12345 新UID 67890，A123456","原id 12345 新编号 67890，备用 ８８８８８",
+    "原ID 12345 新编号 67890，原UID 12345","原编号 12345 新编号 67890，备注 2026-14-30"]) {
+    expect(matchesRoles(item,input,bad),bad).toBe(false);
+  }
   for(const bad of ["12345 和 67890","原编号 67890 新编号 12345","原编号 12345 新编号 67890 123456",
     "原编号 12345 新编号 67890 原编号 12345"])
     expect(matchesRoles(item,input,bad)).toBe(false);
@@ -2234,12 +2310,21 @@ it("tracks the inspection window, then hands off to the persisted proposal",asyn
     expect(resumed.caseAssignment(chat,[row.source])).toBe(expected);
   }
   expect(resumed.caseAssignment(chat,["om_next",row.source])).toBeUndefined();
+  const reads=vi.spyOn(resumed.proposals,"read");
+  expect(resumed.caseAssignments([
+    {chat,messageIds:[row.source]}, {chat,messageIds:["om_next",row.source]},
+    {chat:"oc_other",messageIds:[row.source]}, {chat,messageIds:[]},
+  ])).toEqual(["closed",undefined,undefined,undefined]);
+  expect(reads).toHaveBeenCalledTimes(1);
+  reads.mockRestore();
   resumed.proposals.update(rows=>{
     Object.assign(Object.values(rows)[0]!,{state:"unknown",expires:Date.now()-1});
     return rows;
   });
   expect(resumed.caseAssignment(chat,[row.source])).toBe("unknown");
   expect(resumed.caseAssignment(chat,["om_new",topic])).toBeUndefined();
+  expect(resumed.caseAssignments([{chat,messageIds:[row.source]}, {chat,messageIds:["om_new",topic]}]))
+    .toEqual(["unknown",undefined]);
 });
 
 it.each(["private","missing","invalid","failed","blocked"] as const)("honors one tighter preview destination: %s",async mode=>{
@@ -2334,6 +2419,20 @@ it.each(["escalate","blocked","failed","unknown","ready","no_op"])("distinguishe
   expect(f.replies[0]).not.toContain("已获准并完成查询");
   expect(f.replies[0]).toContain(status==="no_op"?"无需修改":status==="escalate"?"进一步排查":status==="failed"?"未完成":"尚未核实");
   expect(Object.values(f.rt.proposals.read())[0]?.state).toBe(status==="no_op"?"verified":"failed");
+});
+
+it("preserves an approved read's gated diagnostic without creating a write or marking it verified",async()=>{
+  const f=decisionFixture(),m=f.ask(b,false,"请查这笔");
+  await f.rt.answer(m,topic);
+  const run=vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementationOnce(async(...args)=>{
+    const data=await (await run(...args)).json() as Record<string,unknown>;
+    return Response.json({...data,status:"blocked",verified:false,diagnosticOnly:true,publicSummary:"记录早于有效期。"});
+  });
+  await f.rt.handleCardAction(f.access(1));
+  expect(f.phases).toEqual(["inspect"]);
+  expect(f.replies).toEqual(["记录早于有效期。\n仅供核对，未执行修改。"]);
+  expect(Object.values(f.rt.proposals.read())[0]?.state).toBe("failed");
 });
 
 it.each([0,1,2,3,4,5])("authorizes only requested reads and resumes the original query once, decision %i",async index=>{

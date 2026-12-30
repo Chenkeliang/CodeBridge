@@ -133,7 +133,8 @@ describe("SkillControlPlanePage", () => {
     apiMock.skills.mockResolvedValue(linked);
     apiMock.management.mockResolvedValue({items:[
       {id:"sample.read",name:"查受阻原因",version:"v1",status:"published",adapter:"cli",risk:"read_only",visibility:"group",enabledGroups:1},
-      {id:"sample.write",name:"提交修复",version:"v2",status:"disabled",adapter:"http",risk:"production_write",visibility:"group"},
+      {id:"sample.write",name:"提交修复",version:"v2",status:"disabled",adapter:"http",risk:"production_write",visibility:"group",
+        expectedCount:1,messageRequest:true,groupConfirmation:true,confirmation:"requester"},
       {id:"secret",name:"隐藏的私聊操作",visibility:"owner_private"},
     ]});
     const view=await renderPage();
@@ -143,6 +144,8 @@ describe("SkillControlPlanePage", () => {
     const dialog=view.host.querySelector("dialog")!;
     expect(dialog.textContent).toContain("查受阻原因");
     expect(dialog.textContent).toContain("1 个群有有效授权");
+    expect(dialog.textContent).toContain("发起人可在原群确认");
+    expect(dialog.textContent).not.toContain("须本人引用");
     expect(dialog.textContent).toContain("已停用");
     expect(dialog.textContent).not.toContain("隐藏的私聊操作");
     expect(apiMock.applySkillPlan).not.toHaveBeenCalled();

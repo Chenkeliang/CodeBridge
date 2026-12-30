@@ -18,6 +18,8 @@ const channel = vi.hoisted(() => ({
   disconnect: vi.fn().mockResolvedValue(undefined),
   updateCard: vi.fn().mockResolvedValue(undefined),
   rawClient: {
+    request: vi.fn(),
+    im:{v1:{message:{create:vi.fn()}}},
     cardkit: {
       v1: {
         card: {
@@ -50,6 +52,92 @@ describe("FeishuBridge interrupted stream recovery", () => {
     vi.clearAllMocks();
   });
 
+  it("keeps the reviewed run and exact permission through the native slash-command path",async()=>{
+    const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),"codebridge-native-approval-"));
+    let run="run1";
+    const resolvePermission=vi.fn().mockResolvedValue(true);
+    const sessionIngress={getSlotCommandContext:async()=>({activeRunId:run,sessionId:"sess",providerSessionId:null}),
+      listDeliveries:async()=>[],resolvePermission};
+    const bridge=new FeishuBridge({config:defaultConfig(),dataDir,sessionIngress:sessionIngress as unknown as ChannelSessionIngress,
+      listAlertPermissions:async()=>[{runId:run,requestId:"req1",title:"一步"}],
+      prepareAlertReply:()=>({allowed:true,instructions:"",topicId:"om_root",permission:{runId:"run1",requestId:"req1"}})});
+    const entry=bridge as unknown as {handleMessage:(m:import("./bridge.js").FeishuMessage)=>Promise<void>};
+    Object.assign(bridge,{channel:{send:vi.fn()}});
+    const input={messageId:"om_cmd",chatType:"group" as const,chatId:"oc_test",rootId:"om_root",senderKind:"user" as const,
+      senderId:"ou_owner",mentionedBot:true,content:"/approve"};
+    try{
+      await entry.handleMessage(input);
+      expect(resolvePermission).toHaveBeenCalledWith("run1",true,"req1");
+      run="run2";
+      await entry.handleMessage({...input,messageId:"om_cmd_two"});
+      expect(resolvePermission).toHaveBeenCalledOnce();
+    }finally{fs.rmSync(dataDir,{recursive:true,force:true});}
+  });
+
+  it("creates an owner-only interactive daily card and patches that same receipt without fallback",async()=>{
+    const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),"codebridge-center-"));
+    const config=defaultConfig();
+    config.feishu.appId="cli_example";
+    const bridge=new FeishuBridge({config,dataDir,isHostOwner:id=>id==="ou_owner"});
+    try {
+      await bridge.connect();
+      const create=channel.rawClient.im.v1.message.create;
+      create.mockResolvedValueOnce({code:0,data:{message_id:"om_center",chat_id:"oc_dm"}});
+      const value={kind:"work_view_v1" as const,token:"pc_"+"x".repeat(32)};
+      const view={day:"2026-4-7",time:"12:03",page:1,pages:2,count:4,entries:[{title:"群里提到我",body:"10:03"}],
+        note:"本机清单",buttons:[{label:"查看 1",row:0,value}]};
+      await expect(bridge.workCard("ou_other",view,undefined,config.feishu)).rejects.toThrow();
+      await expect(bridge.workCard("ou_owner",view,undefined,{appId:"cli_other"})).rejects.toThrow();
+      const target=await bridge.workCard("ou_owner",view,undefined,config.feishu);
+      expect(create).toHaveBeenCalledOnce();
+      const sent=create.mock.calls[0]![0];
+      expect(sent.params.receive_id_type).toBe("open_id");
+      expect(sent.data.receive_id).toBe("ou_owner");
+      expect(sent.data.msg_type).toBe("interactive");
+      const json=JSON.parse(sent.data.content);
+      expect(json.elements.find((e:{extra?:unknown})=>e.extra).extra.value).toEqual(value);
+      expect(json.config.update_multi).toBe(true);
+      channel.rawClient.request.mockResolvedValueOnce({code:0});
+      const body='<at id="all">**资料**';
+      await bridge.workCard("ou_owner",{...view,entries:[{title:"原文",body}],buttons:[
+        {label:"已处理",value:{...value,kind:"work_action_v1"}}]},target,config.feishu);
+      const update=channel.rawClient.request.mock.calls.at(-1)![0];
+      expect(update).toMatchObject({method:"PATCH",url:"open-apis/im/v1/messages/om_center"});
+      const elements=JSON.parse(update.data.content).elements;
+      expect(elements[2].text).toEqual({tag:"plain_text",content:"原文\n"+body});
+      expect(elements[3].actions[0].value.kind).toBe("work_action_v1");
+      channel.rawClient.request.mockResolvedValueOnce({code:230001});
+      await expect(bridge.workCard("ou_owner",view,target,config.feishu)).rejects.toThrow();
+      expect(create).toHaveBeenCalledOnce();
+    } finally {fs.rmSync(dataDir,{recursive:true,force:true});}
+  });
+
+  it("preserves alert source failures and checks delivery receipts before recheck",async()=>{
+    const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),"codebridge-review-"));
+    try {
+      const listDeliveries=vi.fn().mockResolvedValueOnce([{status:"completed"}]).mockResolvedValue([]);
+      const bridge=new FeishuBridge({config:defaultConfig(),dataDir,
+        sessionIngress:{listDeliveries,getSlotCommandContext:async()=>({})} as unknown as ChannelSessionIngress});
+      Object.assign(bridge,{channel});
+      const item={sender:{sender_type:"user",id:"ou_me"},chat_id:"oc_t",msg_type:"text",
+        message_id:"om_text",root_id:"om_root",body:{content:'{"text":"看一下"}'}};
+      const read=()=>bridge.readAlertUserMessage("om_text",true);
+      for (const code of [99991400,99991672]) {
+        channel.rawClient.request.mockResolvedValueOnce({code});
+        await expect(read()).rejects.toMatchObject({code});
+      }
+      for(const [extra,code] of [[{deleted:true},"withdrawn"],[{updated:true},"changed"],
+        [{sender:{sender_type:"app"}},"mismatch"],[{message_id:"om_other"},"mismatch"]] as const) {
+        channel.rawClient.request.mockResolvedValueOnce({code:0,data:{items:[{...item,...extra}]}});
+        await expect(read()).rejects.toMatchObject({code});
+      }
+      channel.rawClient.request.mockResolvedValueOnce({code:0,data:{items:[item]}});
+      expect(await read()).toMatchObject({content:"看一下",senderId:"ou_me"});
+      expect(await bridge.alertInputState("oc_t","om_root","om_text")).toBe("recorded");
+      expect(await bridge.alertInputState("oc_t","om_root","om_text")).toBe("not_started");
+    } finally {fs.rmSync(dataDir,{recursive:true,force:true});}
+  });
+
   it("replaces an unfinished streaming card after reconnecting", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "codebridge-recovery-"));
     const pendingPath = path.join(dataDir, "feishu-pending-streams.json");
@@ -77,6 +165,7 @@ describe("FeishuBridge interrupted stream recovery", () => {
     expect(JSON.stringify(channel.updateCard.mock.calls[0]?.[1])).toContain(
       "服务重启",
     );
+    expect(JSON.stringify(channel.updateCard.mock.calls[0]?.[1])).toContain("勿重复操作");
     expect(JSON.parse(fs.readFileSync(pendingPath, "utf8"))).toEqual({});
   });
 

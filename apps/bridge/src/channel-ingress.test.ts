@@ -34,6 +34,17 @@ function sessionEventWire(
 
 describe("channel session ingress", () => {
 
+  it("pins only a supplied permission reference, keeping other callers' payloads intact",async()=>{
+    const app=new Hono(),requests:unknown[]=[];
+    app.post("/v1/runs/:id/permission",async c=>{
+      requests.push(await c.req.json());
+      return c.json({resolved:true});
+    });
+    const ingress=createChannelSessionIngress(app,"token");
+    await ingress.resolvePermission("run",true,"request-1");
+    await ingress.resolvePermission("run",false);
+    expect(requests).toEqual([{approve:true,request_id:"request-1"},{approve:false}]);
+  });
   it("submits a channel message and returns a receipt", async () => {
     const app = new Hono();
     app.post("/v1/channels/:channel/conversations/:conversation/messages", async (c) => {

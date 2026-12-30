@@ -397,7 +397,7 @@ export interface ChannelSessionIngress {
     prompt: string,
     sourceRef?: string,
   ): Promise<{ ok: boolean; outcome?: string; error?: string }>;
-  resolvePermission(runId: string, approve: boolean): Promise<boolean>;
+  resolvePermission(runId: string, approve: boolean, requestId?: string): Promise<boolean>;
   resumeQueue(
     sessionId: string,
     commandId: string,

@@ -9,6 +9,8 @@ import { ApprovalService } from "@codebridge/policy";
 import { AgentTaskStore } from "./agent-task-store.js";
 import { TaskAttentionService } from "./task-attention.js";
 import { defaultConfig } from "@codebridge/core";
+import { WorkSchema } from "@codebridge/core/coordination";
+import { installationFact } from "./delivery-facts.js";
 import { createManagementApp } from "./management-api.js";
 import { LocalTaskManager } from "./managed-local-tasks.js";
 import { ManagedRunbooks } from "./managed-runbooks.js";
@@ -29,6 +31,49 @@ function fixture() {
   return { root, items, catalog, tasks, coordinator, approvals, pending, service, session, submit };
 }
 describe("task attention read projection", () => {
+  it("lists failures without reading per-session runtime, turn bodies or unrelated approval rows", async () => {
+    const f = fixture(), first = f.submit("failed");
+    f.coordinator.finishRun({ sessionId: f.session.id, runId: first.run!.id, status: "failed", reason: "fixture" });
+    const runtime = vi.spyOn(f.items, "getSessionRuntime");
+    const turn = vi.spyOn(f.items, "getTurn");
+    const tasks = vi.spyOn(f.tasks, "forRun");
+    const sessions = vi.spyOn(f.catalog, "listSessions");
+    const response = await f.service.list({offset: 0, limit: 20});
+    expect(response.items[0]).toMatchObject({id:"failure:"+first.run!.id, summary:"fixture"});
+    for (const spy of [runtime, turn, tasks, sessions]) expect(spy).not.toHaveBeenCalled();
+  });
+  it("uses the ranked winner even when a tied running row arrives first",async()=>{
+    const f=fixture(), submitted=f.submit("tie");
+    f.coordinator.finishRun({sessionId:f.session.id,runId:submitted.run!.id,status:"failed"});
+    const failure=f.items.attentionRuns()[0];
+    const active={...failure,id:"running",status:"running" as const,ordinal:2};
+    const winner={...failure,ordinal:1};
+    vi.spyOn(f.items,"attentionRuns").mockReturnValue([active,winner]);
+    expect((await f.service.list({limit:20,offset:0})).items.map(item=>item.id)).toEqual(["failure:"+failure.id]);
+  });
+  it("keeps local and Telegram tasks out of Feishu while preserving the original local view",()=>{
+    const f=fixture(),config=defaultConfig();
+    config.feishu.appId="cli_example";
+    const account=installationFact("feishu","feishu","example",config.feishu.appId,true,{epoch:"1",botRef:"bot"});
+    const list:ReturnType<typeof f.tasks.list>=[];
+    for (const channel of ["local","telegram","feishu"] as const) {
+      const task=f.tasks.create({agentId:"codex",name:channel,prompt:"private",enabled:true,
+        schedule:"interval",timezone:"UTC",notification:"result",target:{channel,chatId:channel==="telegram"?"100":"oc_work"},
+        cwd:f.root,skills:[],model:null,effort:null,permissionMode:null,catchUp:"once"},
+        {kind:"interval",minutes:1,label:"test"},new Date());
+      list.push({...task,pendingReviewAttemptId:null});
+    }
+    vi.spyOn(f.tasks,"list").mockReturnValue(list);
+    const input={config,records:[],incidents:[],offset:0,issues:[]};
+    expect(f.service.followups(input).total).toBe(3);
+    expect(f.service.workLinks(input,account).items).toHaveLength(1);
+    const people=(["personal","operation"] as const).map(kind=>({id:kind,event:{kind,title:"",at:1,owner:"",
+      execution:"",verification:"",delivery:"",outcome:""},facts:{owner:"codex",execution:"ended" as const,
+      ownership:"held" as const,factState:"unverified" as const}}));
+    const [person,other,agent]=f.service.workLinks({...input,records:people},account).items;
+    expect(person.ownerRef).toEqual(other.ownerRef);
+    expect(person.ownerRef).not.toEqual(agent.ownerRef);
+  });
   it("links an exact source across sessions and displays evidence without reviving a closed alert",async()=>{
     const f=fixture(), config=defaultConfig(), now=new Date();
     const chat="oc_fixture", actor="cli_alarm", source="om_source";
@@ -82,8 +127,23 @@ describe("task attention read projection", () => {
     expect(f.items.countAllChanges()).toBe(before);
     expect(f.pending).not.toHaveBeenCalled();
     expect(f.tasks.latestAttempt(task.id)?.deliveryState).toBe("unknown");
+    const account=installationFact("feishu","feishu","Example",config.feishu.appId,true,{epoch:"1",botRef:"bot_test"});
+    const input={config,records:[],incidents:[incident],offset:0,issues:[]};
+    const snapshot=f.service.workLinks(input,account);
+    expect(snapshot.items).toHaveLength(2);
+    expect(new Set(snapshot.items.map(x=>x.workRef)).size).toBe(1);
+    expect(snapshot.items.every(x=>WorkSchema.safeParse(x).success && x.relationKind==="native" && x.factState!=="verified")).toBe(true);
+    expect(JSON.stringify(snapshot)).not.toMatch(/private|ou_owner|om_source|oc_fixture/);
+    expect(f.service.workLinks({...input,issues:["partial"]},account).items.every(x=>x.freshness==="stale")).toBe(true);
+    expect(f.service.workLinks(input,{...account,status:"paused"}).items).toHaveLength(0);
+    expect(f.service.workLinks(input,{...account,installation:"changed"}).items).toHaveLength(0);
+    const ambiguous=f.service.workLinks({...input,incidents:[incident,{...incident,id:"om_another"}]},account);
+    expect(ambiguous.items.find(x=>x.sourceKind==="task")?.relationKind).toBe("possible");
+    expect(new Set(ambiguous.items.map(x=>x.workRef)).size).toBe(3);
+    expect(f.items.countAllChanges()).toBe(before);
     expect(f.service.followups({config,records:[],incidents:[{...incident,sourceMessageIds:["om_other"]}],offset:0,issues:[]}).total).toBe(2);
     config.access.allowedChats=["oc_elsewhere"];
+    expect(f.service.workLinks(input,account).items).toHaveLength(0);
     expect(f.service.followups({config,records:[],incidents:[incident],offset:0,issues:[]}).total).toBe(0);
   });
   it("includes reconnect warnings without scheduling an item or changing permission counts", async () => {
@@ -112,8 +172,10 @@ describe("task attention read projection", () => {
     const f = fixture(), submitted = f.submit("step approval"), run = submitted.run!;
     f.items.updateRunControl(run.id, { status: "waiting" });
     const approval = f.approvals.request({ workItemId: run.workItemId, runId: run.id, stepId: "step", capabilityId: "fixture.read", inputHash: "fixture-hash", requestedBy: "system", sessionId: f.session.id, environment: "test", targetResource: "fixture" });
+    const lookup = vi.spyOn(f.approvals, "listForRun");
     const current = await f.service.list({ offset: 0, limit: 30 });
     expect(current.items).toContainEqual(expect.objectContaining({ kind: "runtime_approval", approvalId: approval.id }));
+    expect(lookup).not.toHaveBeenCalled();
     expect(current.items.some((item) => item.kind === "agent_permission")).toBe(false);
     const expired = new TaskAttentionService({ catalog: f.catalog, workItems: f.items, tasks: f.tasks, approvals: f.approvals, pendingPermissions: f.pending, now: () => new Date("2099-01-01T00:00:00Z") });
     const expiredItems = (await expired.list({ offset: 0, limit: 30 })).items;

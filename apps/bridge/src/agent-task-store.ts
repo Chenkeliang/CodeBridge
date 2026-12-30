@@ -245,6 +245,16 @@ export class AgentTaskStore {
     const row = this.db.prepare("SELECT data FROM agent_task_attempts WHERE session_id=?").get(sessionId) as { data: string } | undefined;
     return row ? JSON.parse(row.data) : undefined;
   }
+  attemptsForRuns(runIds: readonly string[]) {
+    const result = new Map<string, Pick<AgentTaskAttempt, "id" | "taskId">>();
+    if (!runIds.length) return result;
+    const rows = this.db.prepare(`
+      SELECT id, task_id AS taskId, run_id AS runId FROM agent_task_attempts
+       WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY rowid ASC
+    `).all(JSON.stringify(runIds)) as Array<{ id: string; taskId: string; runId: string }>;
+    for (const row of rows) if (!result.has(row.runId)) result.set(row.runId, row);
+    return result;
+  }
   forRun(runId: string): AgentTaskAttempt | undefined {
     const row = this.db.prepare("SELECT data FROM agent_task_attempts WHERE run_id=?").get(runId) as { data: string } | undefined;
     return row ? JSON.parse(row.data) : undefined;

@@ -428,13 +428,14 @@ export function createChannelSessionIngress(
   const resolvePermission = async (
     runId: string,
     approve: boolean,
+    requestId?: string,
   ): Promise<boolean> => {
     const response = await app.request(
       `/v1/runs/${encodeURIComponent(runId)}/permission`,
       {
         method: "POST",
         headers: { ...auth, "content-type": "application/json" },
-        body: JSON.stringify({ approve }),
+        body: JSON.stringify({ approve, request_id: requestId }),
       },
     );
     if (!response.ok) {

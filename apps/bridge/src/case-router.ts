@@ -67,7 +67,7 @@ export function hasAnchor(rows: Record<string, CaseRow>, m: FeishuMessage) {
   if (!anchor) return false;
   return Object.values(rows).some(
     (x) =>
-      (m.chatType !== "p2p" || x.escalation?.handoff !== "owner_agent") &&
+      (m.chatType === "p2p" ? x.escalation?.handoff !== "owner_agent" : x.chat === m.chatId) &&
       (x.escalation?.links?.includes(anchor) ||
         (x.escalation && x.source === anchor) ||
         (x.caseId && x.cards && Object.hasOwn(x.cards, anchor))),
@@ -83,8 +83,8 @@ export async function classifyOwner(
   completed: number,
   quoted: boolean,
   history: GroupLine[],
-): Promise<{ intent: Intent; ref?: string }> {
-  const unclear = { intent: "clarify" as const };
+): Promise<{ intent: Intent; ref?: string; invalid?: true }> {
+  const unclear = { intent: "clarify" as const, invalid: true as const };
   if (m.rawContentType !== "text") return unclear;
   try {
     const raw = await infer(
@@ -110,7 +110,10 @@ export async function classifyOwner(
           !candidates.slice(0, 12).some((item) => item.ref === ref)) return unclear;
       return { intent: "takeover", ref };
     }
-    return { intent: parseIntent(result) };
+    const intent = parseIntent(result);
+    if (intent === "clarify" && (!result || typeof result !== "object" || !("intent" in result)
+      || result.intent !== "clarify" || Object.keys(result).length !== 1)) return unclear;
+    return { intent };
   } catch {
     return unclear;
   }

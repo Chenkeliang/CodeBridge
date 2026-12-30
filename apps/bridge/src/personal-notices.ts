@@ -5,7 +5,8 @@ import type { PersonalAssistantSettings } from "@codebridge/core";
 import { hash } from "./personal-sources.js";
 
 export type AssistantChannel = Pick<FeishuBridge,
-  "sendCaseChoices" | "updateProposalCards" | "sendCaseNotice" | "replyAsPersonalAssistant">;
+  "sendCaseChoices" | "updateProposalCards" | "sendCaseNotice" | "replyAsPersonalAssistant"> &
+  Partial<Pick<FeishuBridge, "workCard">>;
 export type AssistantClick = {actor:string;chatId:string;messageId:string;value:unknown};
 type Choice = "approve" | "edit" | "continue" | "take" | "dismiss" | "allow" | "deny" | "execute" | "cancel_action";
 export type ChoiceSpec = { action:Choice; label:string; token?:string };

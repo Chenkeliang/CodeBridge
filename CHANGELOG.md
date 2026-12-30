@@ -2,6 +2,8 @@
 
 ## Unreleased — source after npm 0.1.0
 
+- Combine personal Feishu reminders in one daily private card. Keep local inbox decisions separate from business approvals. Recheck alert sources without replaying an operation and route ordinary quoted group questions without requiring a technical case.
+
 - Separate personal draft review from permission to send. Check message and comment grants independently, support signed local CLI requests with labeled identifiers, and verify the result after approving a group read.
 
 - Track in-flight group checks and original approvals in the personal inbox. Verify quoted and multi-mention read requests separately from reply and operation permissions. Keep assistant scheduling independent of Web. Direct previews can require private confirmation for a single request.

@@ -9,6 +9,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./coordination": {
+      "types": "./dist/coordination.d.ts",
+      "import": "./dist/coordination.js"
+    },
     "./session-event-wire": {
       "types": "./dist/session-event-wire.d.ts",
       "import": "./dist/session-event-wire.js"

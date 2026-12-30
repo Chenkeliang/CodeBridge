@@ -444,6 +444,22 @@ export class ApprovalService {
     return row ? toApproval(row) : undefined;
   }
 
+  pendingForRuns(runIds: readonly string[]) {
+    const result = new Map<string, ApprovalRecord[]>();
+    if (!runIds.length) return result;
+    const rows = this.database.prepare(`
+      SELECT * FROM approvals WHERE run_id IN (SELECT value FROM json_each(?))
+      AND status = 'requested' ORDER BY created_at ASC
+    `).all(JSON.stringify(runIds));
+    for (const row of rows) {
+      const approval = toApproval(row);
+      const group = result.get(approval.runId);
+      if (group) group.push(approval);
+      else result.set(approval.runId, [approval]);
+    }
+    return result;
+  }
+
   listForRun(runId: string): ApprovalRecord[] {
     return (this.database.prepare("SELECT * FROM approvals WHERE run_id = ? ORDER BY created_at ASC").all(runId) as Record<string, unknown>[]).map(toApproval);
   }

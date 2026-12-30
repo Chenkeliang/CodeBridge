@@ -373,6 +373,13 @@ export class SessionCatalogStore {
     return row ? toSession(row) : undefined;
   }
 
+  attentionSessions() {
+    return this.database.prepare(`
+      SELECT id, agent_id AS agentId, title, updated_at AS updatedAt
+      FROM agent_sessions WHERE archived_at IS NULL AND status <> 'closed'
+    `).all() as Array<Pick<AgentSession, "id" | "agentId" | "title" | "updatedAt">>;
+  }
+
   listSessions(agentId?: string, options: ListSessionsOptions = {}): AgentSession[] {
     const archiveFilter = options.includeArchived ? "" : agentId ? " AND archived_at IS NULL" : " WHERE archived_at IS NULL";
     const order = " ORDER BY pinned_at IS NULL ASC, pinned_at DESC, updated_at DESC";

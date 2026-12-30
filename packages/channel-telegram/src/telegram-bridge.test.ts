@@ -133,7 +133,7 @@ describe("TelegramBridge inbound commands", () => {
       config,
       dataDir,
       api: {
-        getMe: vi.fn().mockResolvedValue({ username: "bridge_bot" }),
+        getMe: vi.fn().mockResolvedValue({ id: 123, is_bot: true, username: "bridge_bot" }),
         setMyCommands: vi.fn().mockImplementation(async (commands) => {
           calls.push("commands");
           expect(commands).toEqual(
@@ -157,7 +157,9 @@ describe("TelegramBridge inbound commands", () => {
 
     await bridge.connect();
     expect(calls.slice(0, 2)).toEqual(["commands", "poll"]);
+    expect(bridge.verifiedBotId).toBe("123");
     await bridge.disconnect();
+    expect(bridge.verifiedBotId).toBeUndefined();
   });
 
   it("continues polling when native command registration is unavailable", async () => {

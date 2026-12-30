@@ -120,8 +120,15 @@ export class AgentTaskService {
     return this.store.list().filter((task) => { try { this.assertTaskAccess(task.id, sourceRunId); return true; } catch { return false; } });
   }
   hasActiveFollowup(chatId: string, topicId: string): boolean {
-    return this.store.list().some((task) => task.followup?.status === "waiting" && (task.enabled || task.pendingReviewAttemptId !== undefined)
-      && task.target.chatId === chatId && task.target.topicId === topicId);
+    return this.activeFollowupIndex()(chatId, topicId);
+  }
+  activeFollowupIndex() {
+    const active = new Set<string>();
+    for (const task of this.store.list()) {
+      if (task.followup?.status === "waiting" && (task.enabled || task.pendingReviewAttemptId !== undefined))
+        active.add(JSON.stringify([task.target.chatId, task.target.topicId]));
+    }
+    return (chat: string, topic: string) => active.has(JSON.stringify([chat, topic]));
   }
   async createFollowup(runId: string, input: unknown, key?: string, checkRevision: () => void = () => {}): Promise<AgentTaskDefinition> {
     if (this.options.isMaintenance?.()) throw new TaskConflictError("服务正在维护，请稍后再登记跟进");

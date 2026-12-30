@@ -15,6 +15,7 @@ import { openTelegram } from "./direct-telegram.js";
 import { openWeixin, WeixinLogins } from "./direct-weixin.js";
 import { openWecom } from "./direct-wecom.js";
 import { openSlack } from "./slack.js";
+import { installationFact } from "./delivery-facts.js";
 
 const transports:Record<BotProvider,OpenTransport>={
   feishu:(config,events)=>openPrivateFeishu(config.appId!,config.botToken!,events),
@@ -99,6 +100,15 @@ export class BotAccounts {
   revision(channel:BotChannel) {
     const entry=this.entries.get(channel);
     return entry && this.get(channel) ? entry.current?.agentRevision : undefined;
+  }
+
+  deliverySources() {
+    return this.list().map(b => {
+      const entry = this.entries.get(key(b));
+      const live = b.enabled && entry && !entry.changing && !this.closed
+        ? entry.session.deliveryIdentity() : undefined;
+      return installationFact(b.provider, key(b), b.name, b.appId, b.enabled, live);
+    });
   }
 
   private services(id:string,field:Field) {

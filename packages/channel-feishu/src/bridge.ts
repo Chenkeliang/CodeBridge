@@ -1,7 +1,8 @@
-import { choiceCard, proposalCard, resultCard, type CardButtons, type DecisionView, type DecisionSummary } from "./decision-card.js";
+import { choiceCard, proposalCard, resultCard, workCenterCard, type WorkCardView, type CardButtons, type DecisionView, type DecisionSummary } from "./decision-card.js";
 import { FeishuCli } from "./feishu-cli.js";
 import { canonicalSlashCommand, parseNativeSessionCommand } from "@codebridge/core/native-session-command";
 import type { FeishuAlertMessage, FeishuAlertPage, FeishuAlertReply, FeishuAlertReaction } from "./alert-types.js";
+import { isAlertDismissal } from "./alert-types.js";
 import { clearOwnedReaction, setAlertReaction, findHumanDoneReaction } from "./alert-reactions.js";
 import { escapeGroupPostMentions, groupPostReply, groupPostUuid } from "./group-post-reply.js";
 import {
@@ -115,7 +116,7 @@ export interface FeishuBridgeOptions {
   temporaryAgent?: (message: FeishuMessage) => TemporaryAgentGrant | undefined;
   onDeparture?: (chat: string, users: string[]) => void;
   groupCommand?: (msg: FeishuMessage) => boolean;
-  routeOwner?: (msg:FeishuMessage,topic:string)=>Promise<boolean>;
+  routeOwner?: (msg:FeishuMessage,topic:string,priorSource?:string,priorReply?:string)=>Promise<boolean>;
   collaborate?: (msg: FeishuMessage, topicId: string | undefined, prior?:string) => Promise<string | null>;
   onCollaborationReply?: (msg: FeishuMessage, result: { messageId: string; displayedThrough?: number }, reply: string) => void;
   config: AppConfig;
@@ -126,6 +127,7 @@ export interface FeishuBridgeOptions {
   isMaintenance?: () => boolean;
   isSealed?: () => boolean;
   prepareAlertReply?: (message: FeishuMessage, topicId: string | undefined) => FeishuAlertReply | undefined | Promise<FeishuAlertReply | undefined>;
+  listAlertPermissions?:()=>Promise<Array<{runId:string;requestId:string;title:string}>>;
   isAlertMessage?: (chatId: string, messageId: string) => boolean;
   isAlertSourceMessage?: (chatId: string, messageId: string) => boolean;
   isAlertNoticeCurrent?: (chatId: string, rootId: string, version: string, recipients: string[]) => boolean | undefined;
@@ -207,7 +209,7 @@ function interruptedStreamCard(): object {
         {
           tag: "markdown",
           content:
-            "⚠️ **任务因 CodeBridge 服务重启而中断。**\n\n请重新发送上一条消息继续。",
+            "⚠️ **服务重启，回复中断。**\n\n操作可能已经提交。请先核对本次结果，勿重复操作。",
         },
       ],
     },
@@ -740,9 +742,11 @@ export class FeishuBridge {
     const boundTopic=prior?prior.topic:topicId;
     const direct=action || this.options.groupCommand?.(msg);
     if (saved[scope]) return;
+    const parent = prior && (prior.source === msg.replyToMessageId || prior.reply === msg.replyToMessageId) ? prior : undefined;
     const natural = !restricted && !direct && collaboration && this.options.routeOwner && hostOwner &&
       !this.options.isMaintenance?.() && (isDm || msg.mentionedBot || prior || route.replyingToBot || !resolveRequireMention(policy,msg.chatId)) &&
-      await this.options.routeOwner(msg,boundTopic??msg.messageId);
+      await this.options.routeOwner(msg,boundTopic??msg.messageId,parent?.source,parent?.reply);
+    if (!isDm && hostOwner && parent && topicId === parent.reply) topicId = parent.topic;
     if (restricted || ((direct || natural) && collaboration)) {
       topicId=boundTopic;
       const root = msg.rootId ?? topicId;
@@ -774,8 +778,12 @@ export class FeishuBridge {
       }
       // Acknowledging a case is distinct from authorizing a business operation.
       if (alert && msg.senderKind === "user" && msg.rawContentType === "text"
-        && /^(?:无需处理|不用处理|不需要处理|不用再处理|不用处理了|这条无需处理|这个无需处理|这条不用处理|这几条无需处理)[。！!]*$/u.test(msg.content.trim())) {
+        && isAlertDismissal(msg.content)) {
         const decision = await this.options.prepareAlertReply?.(msg, topicId);
+        if (decision && !decision.allowed) {
+          if (decision.notice) await this.sendMarkdown(msg.chatId,decision.notice,msg.messageId);
+          return;
+        }
         if (decision?.handled) return;
       }
       if (msg.threadId) this.botParticipatedTopics.add(msg.threadId);
@@ -992,6 +1000,8 @@ export class FeishuBridge {
       listConfigOptions: () =>
         this.orchestrator.listConfigOptions(msg.chatId, topicId),
       resolvePermission: async (approve) => {
+        if (alertReply && this.options.listAlertPermissions && !alertReply.permission) return false;
+        if (alertReply?.permission && !this.sessionIngress) return false;
         if (!this.sessionIngress) {
           return this.orchestrator.resolveActivePermission(
             msg.chatId,
@@ -1003,6 +1013,10 @@ export class FeishuBridge {
           this.buildFullSlot(msg.chatId, topicId),
         );
         if (!ctx.activeRunId) return false;
+        if (alertReply?.permission) {
+          if (alertReply.permission.runId!==ctx.activeRunId) return false;
+          return this.sessionIngress.resolvePermission(ctx.activeRunId,approve,alertReply.permission.requestId);
+        }
         return this.sessionIngress.resolvePermission(ctx.activeRunId, approve);
       },
       cancelActiveRun: async () => {
@@ -1826,6 +1840,26 @@ export class FeishuBridge {
     this.decisionSummaries.set(id, { fields: view.fields, summary: view.summary });
   }
 
+  async workCard(owner:string,view:WorkCardView,target:{chatId:string;messageId:string}|undefined,
+    account:{appId:string;domain?:string}) {
+    if (this.config.feishu.appId!==account.appId || this.config.feishu.domain!==account.domain) throw Error("应用已切换");
+    if (!this.channel || !this.isConnected || this.options.isMaintenance?.() || !/^ou_\w+$/.test(owner)
+        || !this.options.isHostOwner?.(owner)) throw Error("个人提醒不可用");
+    const client=this.channel.rawClient;
+    const content=workCenterCard(view);
+    if (target) {
+      if (!/^om_\w+$/.test(target.messageId) || !/^oc_\w+$/.test(target.chatId)) throw Error("个人提醒目标无效");
+      const result=await client.request<{code:number}>({method:"PATCH",
+        url:"open-apis/im/v1/messages/"+encodeURIComponent(target.messageId),data:{content},timeout:5_000});
+      if (result.code!==0) throw Error("个人提醒更新未确认");
+      return target;
+    }
+    const sent=await client.im.v1.message.create({params:{receive_id_type:"open_id"},data:{
+      receive_id:owner,msg_type:"interactive",content,uuid:groupPostUuid(JSON.stringify(["work_card",this.config.feishu.appId,owner,view.day]))}});
+    if (sent.code!==0 || !sent.data?.message_id || !sent.data.chat_id) throw Error("个人提醒送达未确认");
+    return {chatId:sent.data.chat_id,messageId:sent.data.message_id};
+  }
+
   async updateProposalCards(ids: string[], text: string) {
     await Promise.all(ids.map(async id => {
       if (!this.channel || this.disconnecting) return;
@@ -1889,7 +1923,7 @@ export class FeishuBridge {
   }
 
   /** Native identities from this app only; no organization-wide search or role inference. */
-  async sendCaseChoices(actor:string,heading:string,choices:{label:string;value:{kind:"case_choice" | "question" | "personal_review";token:string}}[],view?:DecisionView){
+  async sendCaseChoices(actor:string,heading:string,choices:{label:string;value:{kind:"case_choice" | "question" | "personal_review" | "work_action_v1";token:string}}[],view?:DecisionView){
     if(!this.channel||!/^ou_\w+$/.test(actor)||!choices.length||choices.length>5)throw Error("Invalid case choice");
     const content = choiceCard(heading, choices, view);
     const group = view?.readAccess?.group;
@@ -2173,6 +2207,20 @@ export class FeishuBridge {
   }
 
   async displayAlertClosure(chatId: string, topicId: string, sourceMessageId: string, runId: string, text: string, isCurrent: () => boolean, proposalId?: string, incidentRootId = topicId): Promise<{ messageId: string; displayedThrough: number } | undefined> {
+    // A native dismissal shortcut has no agent turn. Recovered requests still
+    // require the same full list and a later, independent human decision.
+    if (!runId && proposalId && isCurrent()) {
+      const key=groupPostUuid("closure-recovered:"+proposalId);
+      const prior=this.groupPostReceipts.read()[key];
+      if (prior) return prior.displayedThrough ? {messageId:prior.messageId,displayedThrough:prior.displayedThrough} : undefined;
+      const post=groupPostReply(text,()=>undefined);
+      if(post.overflow || !isCurrent())throw Error("结案清单无法完整展示");
+      const sent=await this.sendGroupPost(sourceMessageId,true,key,post.content,"post",chatId);
+      this.groupPostReceipts.update(all=>({...all,[key]:sent}));
+      this.clearGroupPostAttempt(key);
+      if(sent.displayedThrough && isCurrent())return {messageId:sent.messageId,displayedThrough:sent.displayedThrough};
+      throw Error("无法核实清单展示时间");
+    }
     const delivery = await this.readAlertDelivery(chatId, topicId, sourceMessageId, runId);
     if (delivery?.replyContext?.deliveryMode === "group_post" && !delivery.surfaceCardId) {
       if (!proposalId || !delivery.replyContext.alert) throw new Error("结案清单缺少已绑定的告警提案");
@@ -2298,15 +2346,40 @@ export class FeishuBridge {
     if (context.sessionId && context.activeRunId && context.activeRunId !== excludeRunId) await this.sessionIngress.cancelRun(context.sessionId, context.activeRunId);
   }
 
-  async readAlertUserMessage(messageId: string): Promise<FeishuMessage | undefined> {
+  async readAlertUserMessage(messageId: string, strict = false): Promise<FeishuMessage | undefined> {
     if (!this.channel) throw new Error("飞书未连接，无法核实结案指令");
-    const result = await this.channel.rawClient.im.v1.message.get({ path: { message_id: messageId } });
-    if (result.code !== 0) throw new Error("飞书原始消息读取失败，未确认人工结案");
+    const client = this.channel.rawClient;
+    const result = strict ? await client.request<Awaited<ReturnType<typeof client.im.v1.message.get>>>({
+      method:"GET", url:"open-apis/im/v1/messages/"+encodeURIComponent(messageId), timeout: 1_000,
+    }) : await client.im.v1.message.get({ path: { message_id: messageId } });
+    if (result.code !== 0) throw Object.assign(new Error("飞书原始消息读取失败，未确认人工结案"), {code: result.code});
     const message = result.data?.items?.find(item => item.message_id === messageId);
-    if (!message || message.sender?.sender_type !== "user" || !message.sender.id?.startsWith("ou_")
-      || !message.chat_id || !["text", "post"].includes(message.msg_type ?? "")) return undefined;
+    if (strict && !message && result.data?.items?.length) throw Object.assign(new Error("消息标识不符"), {code:"mismatch"});
+    if (strict && (message?.deleted || message?.updated))
+      throw Object.assign(new Error("原消息不可用"), {code:message.deleted ? "withdrawn":"changed"});
+    if (!message) return undefined;
+    if (message.sender?.sender_type !== "user" || !message.sender.id?.startsWith("ou_")
+      || !message.chat_id || !["text", "post"].includes(message.msg_type ?? "")) {
+      if (strict) throw Object.assign(new Error("消息来源或格式不符"), {code:"mismatch"});
+      return undefined;
+    }
     return { messageId, chatId: message.chat_id, chatType: "group", senderId: message.sender.id,
       content: extractMessageText(message.msg_type, message.body?.content ?? "", message.mentions?.map(item => ({ key: item.key!, name: item.name! }))), raw: message };
+  }
+
+  async pendingAlertPermission(chatId:string,rootId:string) {
+    if (!this.sessionIngress || this.disconnecting || this.options.isMaintenance?.())return;
+    const slot=await this.sessionIngress.getSlotCommandContext(this.buildFullSlot(chatId,rootId));
+    if(!slot.activeRunId)return;
+    const matches=(await this.options.listAlertPermissions?.())?.filter(p=>p.runId===slot.activeRunId);
+    if(matches?.length===1 && matches[0]?.requestId)return matches[0];
+  }
+
+  async alertInputState(chatId:string, rootId:string, messageId:string) {
+    if (!this.sessionIngress || this.disconnecting || this.options.isMaintenance?.()) return "unknown";
+    const deliveries = await this.sessionIngress.listDeliveries("feishu", undefined, messageId);
+    if (deliveries.length) return "recorded";
+    return await this.isAlertActive(chatId,rootId) ? "running" : "not_started";
   }
 
   async isAlertActive(chatId: string, rootId: string): Promise<boolean> {

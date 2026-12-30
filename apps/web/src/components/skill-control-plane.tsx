@@ -366,7 +366,11 @@ function SharedOperations({ ids }: { ids: string[] }) {
       {item ? <>
         <p>{item.version} · {item.adapter?.toUpperCase() ?? "未核实"} · {item.risk==="read_only"?"只读":"受控写入"}</p>
         {item.summary && <p className="text-muted">{item.summary}</p>}
-        {item.expectedCount && <p>须本人引用核查结果申请处理，再私聊审批。</p>}
+        {item.expectedCount && <p>{item.messageRequest
+          ? item.confirmation==="owner" ? "核查通过后，由负责人在私聊中审批。"
+            : item.groupConfirmation ? "核查通过后，发起人可在原群确认。预览有歧义时转私聊。"
+              : "核查通过后，在指定确认人的私聊中审批。"
+          : "请根据本次核查结果中的提示申请处理。"}</p>}
         <p>{item.status==="published" ? "已上架 · "+item.enabledGroups+" 个群有有效授权" :
           item.status==="disabled" ? "已停用" : "已变化，请重新审核"}</p>
       </> : <p>未找到对应群操作，请核对目录和操作编号。</p>}

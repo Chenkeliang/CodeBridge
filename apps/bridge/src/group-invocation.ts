@@ -5,20 +5,41 @@ import type { CatalogItem } from "./catalog.js";
 
 export const clarifyRoles="请分别标明每个账号的用途和完整编号，确认编号不同后重发。尚未查询或修改。";
 
-/** Match labels against the native text, independently of the model's choice of direction. */
+// For a signed, explicitly labelled CLI only. Strip recognised non-account references
+// from the leftover text, never from the values being bound to roles.
+function otherNumber(text:string) {
+  const rest=text
+    .replace(/(?<![\p{N}A-Za-z_])((?:19|20)\d{2})(?:[-/.年])(\d{1,2})(?:[-/.月])(\d{1,2})日?(?![\p{N}A-Za-z_])/gu,
+      (all,y,m,d)=>{
+        const date=new Date(Date.UTC(+y,+m-1,+d));
+        return date.getUTCFullYear()===+y && date.getUTCMonth()+1===+m && date.getUTCDate()===+d ? " " : all;
+      })
+    .replace(/(?<![\p{N}A-Za-z_])(?:19|20)\d{2}年(?!\d)/gu," ")
+    .replace(/(?:工单|订单)(?:编号|号码|号|id)?[ \t]*[:：#]?[ \t]*(?=[A-Z0-9_-]*\d)[A-Z0-9][A-Z0-9_-]{2,63}(?![A-Z0-9_-])/giu," ")
+    .replace(/(?<![\p{N}A-Za-z_])(?:[￥¥]\s*\d+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?\s*元)(?![\p{N}A-Za-z_.])/gu," ");
+  return /\p{Nd}{4,}/u.test(rest);
+}
+
 export function matchesRoles(item:CatalogItem|undefined, input:Record<string,unknown>, text:string) {
   const adapter=item?.manifest.adapter;
   if(adapter?.kind!=="cli" || !adapter.numericRoles)return true;
-  const seen=new Set<string>();
+  const narrow=(s:string)=>s.replace(/[Ａ-Ｚａ-ｚ]/gu,c=>String.fromCharCode(c.charCodeAt(0)-0xfee0));
+  const normalized=narrow(text);
+  const bound=new Set<string>();
+  const positions=new Set<number>();
   for(const [key,labels] of Object.entries(adapter.numericRoles)){
     const value=input[key];
-    if(typeof value!=="string" || !/^[1-9][0-9]{0,18}$/.test(value) || seen.has(value))return false;
-    const names=[...labels,key].sort((a,b)=>b.length-a.length).join("|");
-    const found=[...text.matchAll(new RegExp("(?:^|[^\\p{L}\\p{N}_])(?:"+names+")\\s*[:：=]?\\s*([0-9]+)(?![A-Za-z0-9_.-])","gu"))];
+    if(typeof value!=="string" || !/^[1-9][0-9]{0,18}$/.test(value) || bound.has(value))return false;
+    const names=[...labels,key].sort((a,b)=>b.length-a.length).map(label=>narrow(label)
+      .replace(/[.]/g,"\\.").replace(/\s*(uid|id)$/i,"\\s*$1")).join("|");
+    const found=[...normalized.matchAll(new RegExp("(?:^|[^\\p{L}\\p{N}_])(?:"+names+")\\s*[:：=]?\\s*([0-9]+)(?![\\p{N}A-Za-z_.年元-])","giu"))];
     if(found.length!==1 || found[0]![1]!==value)return false;
-    seen.add(value);
+    positions.add(found[0]!.index!+found[0]![0].length-value.length);
+    bound.add(value);
   }
-  return (text.match(/[0-9]{4,}/g)??[]).every(id=>seen.has(id));
+  // A second occurrence, even if numerically identical, cannot silently change the direction.
+  const remaining=normalized.replace(/\p{Nd}+/gu,(number,index)=>positions.has(index)?" ":number);
+  return !otherNumber(remaining);
 }
 
 // Only called after the relevant entry point has rechecked the live grant or original approval.

@@ -5,6 +5,7 @@ import { isPairedChannel, type BotChannel, type ChannelDeliveryRow, type Channel
 import { slackReply, type PostResult, type SlackMessage } from "./slack-api.js";
 import { SlackJournal, slackKey, type SlackBinding, type SlackReceipt } from "./slack-journal.js";
 import { privateDatabase } from "./catalog.js";
+import { connectionEpoch } from "./delivery-facts.js";
 
 export type PrivateMessage = SlackMessage;
 export type { PostResult };
@@ -154,6 +155,16 @@ export class PairedSession {
 
   isConnected() {
     return !!this.connection && !!sameConfig(this.connection.config,this.options.config());
+  }
+
+  // Observe an already open transport and journal only. Pairing is not proactive-send authority.
+  deliveryIdentity() {
+    const c = this.connection;
+    if (!c || !this.active(c) || !c.transport.verified) return;
+    const binding = this.journal?.binding();
+    const pairRef = binding && this.permitted(c, binding)
+      ? slackKey(c.installation, binding.id, binding.user, binding.dm) : undefined;
+    return { epoch: connectionEpoch(c), botRef: c.installation, pairRef };
   }
 
   status(): PairedStatus {

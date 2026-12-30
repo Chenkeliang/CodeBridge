@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { FeishuAlertMonitor, ALERT_INVESTIGATION_INSTRUCTIONS } from "./feishu-alert-monitor.js";
+import { originalDigest } from "./alert-source-review.js";
 import type { FeishuAlertMessage } from "@codebridge/channel-feishu";
 
 const roots: string[] = [];
@@ -483,5 +484,342 @@ describe("repeat alert decisions", () => {
     await f.monitor.tick();
     expect(f.transport.investigateAlert).toHaveBeenCalledTimes(2);
     expect(f.monitor.listIncidents("oc_alerts")).toMatchObject([{ id: "om_example_new" }]);
+  });
+});
+
+describe("source recovery at the action boundary",()=>{
+  async function setup(content="无需处理"){
+    const f=fixture();
+    await f.monitor.tick();f.advance();
+    f.transport.readAlertMessages.mockResolvedValueOnce({messages:[f.message()],hasMore:false});
+    await f.monitor.tick();
+    const msg={chatId:"oc_alerts",chatType:"group" as const,rootId:"om_alert",messageId:"om_retry",
+      senderId:"ou_owner",senderKind:"user" as const,rawContentType:"text",content,
+      raw:{message:{content:JSON.stringify({text:content})}}};
+    const original={...msg,raw:{root_id:"om_alert",msg_type:"text",body:{content:msg.raw.message.content}}};
+    const read=vi.fn().mockResolvedValue(original),issue=vi.fn().mockResolvedValue({chatId:"oc_dm",messageId:"om_card"});
+    const status=vi.fn().mockResolvedValue("not_started"),resume=vi.fn(),edit=vi.fn().mockResolvedValue(undefined);
+    const delivery=vi.fn().mockResolvedValue({runId:"run",replyToMessageId:msg.messageId,runSnapshot:{status:"running",sessionActiveRunId:"run"}});
+    const permission=vi.fn().mockResolvedValue({runId:"run",requestId:"permission",title:"测试步骤"});
+    const opts={...f.options,reviewIdentity:()=>"app1",wait:vi.fn().mockResolvedValue(undefined),
+      transport:{...f.transport,readAlertUserMessage:read,sendCaseChoices:issue,alertInputState:status,
+        readAlertDelivery:delivery,pendingAlertPermission:permission,
+        notifyAlertOwner:resume,updateProposalCards:edit,listManagedChatMembers:async()=>[{id:"ou_owner",name:"Example"}]}};
+    const monitor=new FeishuAlertMonitor(opts);
+    const click=(i=0)=>({actor:msg.senderId,messageId:"om_card",chatId:"oc_dm",value:issue.mock.calls[0][2][i].value});
+    const close=(ref:string)=>monitor.closeFromRun(msg.chatId,msg.rootId,"已核查，可停止跟进",{
+      actorId:msg.senderId,sourceMessageId:msg.messageId,runId:"run",isCurrent:()=>true,
+      closure:{mode:"direct",sourceRef:ref}});
+    return {f,msg,original,monitor,opts,read,issue,status,resume,edit,click,close,delivery,permission}
+  }
+  it.each(["只查进度","可以结束这次跟进","看看为什么没发货"])("does not guess actions or ask for an approval at ingress: %s",async content=>{
+    const x=await setup(content);
+    x.read.mockRejectedValue({code:"ECONNRESET"});
+    const reply=await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    expect(reply?.allowed).toBe(true);expect(reply?.instructions).toContain("未授权");
+    expect(x.read).not.toHaveBeenCalled();expect(x.issue).not.toHaveBeenCalled();
+    await expect(x.close("fake-source")).rejects.toThrow();
+    expect(x.issue).not.toHaveBeenCalled();
+  });
+  it("restores a real proposal only, then requires a fresh post-display decision",async()=>{
+    const x=await setup("可以结束这次跟进");
+    const display=vi.fn().mockResolvedValue({messageId:"om_proposal",displayedThrough:1001001});
+    Object.assign(x.opts.transport,{displayAlertClosure:display});
+    const first=await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    for(let i=0;i<3;i++)x.read.mockRejectedValueOnce({code:"ECONNRESET"});
+    expect(await x.close(first!.sourceRef!)).toMatchObject({status:"waiting",pending:true});
+    expect(x.issue).toHaveBeenCalledOnce();
+    expect(JSON.stringify(x.issue.mock.calls[0])).toContain("1 个案件");
+    await expect(x.close(first!.sourceRef!)).rejects.toThrow();
+    await Promise.all([x.monitor.handleSourceReview(x.click()),x.monitor.handleSourceReview(x.click())]);
+    const row=JSON.parse(fs.readFileSync(x.f.statePath,"utf8")).oc_alerts.incidents.om_alert;
+    expect(row.inputSource.hash).toBeTruthy();expect(row.inputSource.reviewOnly).toBe(true);
+    expect(row.closureProposal.targets).toHaveLength(1);expect(row.closureProposal.displayedThrough).toBe(1001001);
+    expect(row.status).toBe("waiting");expect(row.dismissal).toBeUndefined();expect(display).toHaveBeenCalledOnce();
+    await expect(x.close(row.inputSource.ref)).rejects.toThrow();
+    const next={...x.msg,content:"确认清单",messageId:"om_later",raw:{message:{content:'{"text":"确认清单"}'}}};
+    const fresh=await x.monitor.prepareReply(next,next.rootId);
+    const final={...next,raw:{...x.original.raw,body:next.raw.message,create_time:"1003000"}};
+    x.read.mockResolvedValueOnce(final).mockResolvedValueOnce(x.original).mockResolvedValueOnce(final);
+    x.delivery.mockResolvedValueOnce({runId:"run2",replyToMessageId:next.messageId});
+    x.delivery.mockResolvedValueOnce({runId:"run",status:"completed",runSnapshot:{status:"succeeded"}});
+    const decision=await x.monitor.closeFromRun(next.chatId,next.rootId,"核实后停止跟进",{
+      actorId:next.senderId,runId:"run2",sourceMessageId:next.messageId,isCurrent:()=>true,
+      closure:{mode:"confirm",sourceRef:fresh!.sourceRef!,proposalId:row.closureProposal.id}});
+    expect(decision.status).toBe("dismissed");
+  });
+  it.each(["session","receipt","owner","withdrawn","timeout"])("does not turn uncertain evidence into an approval: %s",async problem=>{
+    const x=await setup("结束跟进");
+    const ref=(await x.monitor.prepareReply(x.msg,x.msg.rootId))!.sourceRef!;
+    x.read.mockResolvedValueOnce(undefined);
+    await x.close(ref);
+    if(problem==="session")x.delivery.mockResolvedValue({runId:"run",replyToMessageId:x.msg.messageId,
+      runSnapshot:{status:"succeeded",sessionActiveRunId:"other"}});
+    if(problem==="receipt")x.delivery.mockResolvedValue(undefined);
+    if(problem==="owner")x.f.config.groups[0]!.ownerOpenId="ou_new";
+    if(problem==="withdrawn")x.read.mockResolvedValue({...x.original,raw:{...x.original.raw,deleted:true}});
+    if(problem==="timeout")x.f.advance(300001);
+    await x.monitor.handleSourceReview(x.click());
+    const row=JSON.parse(fs.readFileSync(x.f.statePath,"utf8")).oc_alerts.incidents.om_alert;
+    expect(row.dismissal).toBeUndefined();expect(row.closureProposal).toBeUndefined();
+    expect(x.resume).not.toHaveBeenCalled();
+  });
+  it("rechecks the specific pending permission but cannot grant it on the review card",async()=>{
+    const x=await setup("/approve");
+    x.read.mockResolvedValueOnce(undefined);
+    const reply=await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    expect(reply?.allowed).toBe(false);
+    expect(x.issue).toHaveBeenCalledOnce();
+    x.permission.mockResolvedValue({runId:"run",requestId:"replaced"});
+    await x.monitor.handleSourceReview(x.click());
+    expect(x.resume).not.toHaveBeenCalled();
+    const y=await setup("/approve");
+    expect((await y.monitor.prepareReply(y.msg,y.msg.rootId))?.permission).toEqual({runId:"run",requestId:"permission"});
+  });
+  it.each(["/approve","/deny","/a","/d"])("never reuses %s for another permission, even after restart",async command=>{
+    const x=await setup(command);
+    const first=await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    expect(first?.permission).toEqual({runId:"run",requestId:"permission"});
+    x.permission.mockResolvedValue({runId:"run",requestId:"step2",title:"第二步"});
+    const next=new FeishuAlertMonitor(x.opts);
+    const duplicate=await next.prepareReply(x.msg,x.msg.rootId);
+    expect(duplicate?.allowed).toBe(false);
+    expect(duplicate?.permission).toBeUndefined();
+    expect(x.permission).toHaveBeenCalledOnce();
+    expect(x.read).toHaveBeenCalledOnce();
+    const fresh={...x.msg,messageId:"om_new_step"};
+    x.read.mockResolvedValue({...x.original,messageId:fresh.messageId});
+    expect((await next.prepareReply(fresh,fresh.rootId))?.permission?.requestId).toBe("step2");
+  });
+  it.each(["/approve","/deny"])("retires only the matched review when a fresh %s passes, leaving step two available", async command=>{
+    const x=await setup(command);
+    x.read.mockResolvedValueOnce(undefined);
+    await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    await x.monitor.handleSourceReview(x.click());
+    const first={...x.msg,messageId:"om_confirm1"};
+    const second={...x.msg,messageId:"om_confirm2"};
+    x.read.mockImplementation(async (messageId:string)=>({...x.original,messageId}));
+    expect((await x.monitor.prepareReply(first,first.rootId))?.permission?.requestId).toBe("permission");
+    x.permission.mockResolvedValue({runId:"run",requestId:"step2",title:"下一项"});
+    const next=new FeishuAlertMonitor(x.opts);
+    expect((await next.prepareReply(second,second.rootId))?.permission?.requestId).toBe("step2");
+    expect((await next.prepareReply(first,first.rootId))?.allowed).toBe(false);
+    const incident=JSON.parse(fs.readFileSync(x.f.statePath,"utf8")).oc_alerts.incidents.om_alert;
+    expect(incident.replies).toEqual(expect.arrayContaining([x.msg.messageId,first.messageId,second.messageId]));
+    expect(incident.sourceReview).toBeUndefined();
+    await next.handleSourceReview(x.click());
+    expect(x.resume).toHaveBeenCalledOnce();
+  });
+  it("claims a concurrently delivered command once across monitors before permission dispatch",async()=>{
+    const x=await setup("/approve");
+    const second=new FeishuAlertMonitor(x.opts);
+    const decisions=await Promise.all([x.monitor,second].map(m=>m.prepareReply(x.msg,x.msg.rootId)));
+    expect(decisions.filter(d=>d?.permission)).toHaveLength(1);
+    const incident=JSON.parse(fs.readFileSync(x.f.statePath,"utf8")).oc_alerts.incidents.om_alert;
+    expect(incident.replies.filter((id:string)=>id===x.msg.messageId)).toHaveLength(1);
+  });
+  it("does not revive a refused command on redelivery when a later step exists",async()=>{
+    const x=await setup("/approve");
+    x.permission.mockResolvedValueOnce(undefined);
+    expect((await x.monitor.prepareReply(x.msg,x.msg.rootId))?.allowed).toBe(false);
+    const next=new FeishuAlertMonitor(x.opts);
+    expect((await next.prepareReply(x.msg,x.msg.rootId))?.permission).toBeUndefined();
+  });
+  it("dispatches exactly one native command per step, including a lost acknowledgement and a redelivery",async()=>{
+    const [{FeishuBridge},{defaultConfig}]=await Promise.all([import("@codebridge/channel-feishu"),import("@codebridge/core")]);
+    const x=await setup("/approve");
+    let monitor=x.monitor;
+    let requestId="req_1";
+    const resolvePermission=vi.fn(async(_run:string,_approve:boolean,id:string)=>{
+      const persisted=JSON.parse(fs.readFileSync(x.f.statePath,"utf8")).oc_alerts.incidents.om_alert;
+      expect(persisted.replies).toContain(id==="req_1"?"om_p2":"om_p3");
+      expect(persisted.sourceReview).toBeUndefined();
+      if(id==="req_1")throw Error("ack_lost");
+      return true;
+    });
+    const ingress={resolvePermission,listDeliveries:async()=>[],
+      getSlotCommandContext:async()=>({sessionId:"session",activeRunId:"run",providerSessionId:null})};
+    const bridge=new FeishuBridge({config:defaultConfig(),dataDir:path.dirname(x.f.statePath),
+      sessionIngress:ingress as unknown as import("@codebridge/core").ChannelSessionIngress,
+      listAlertPermissions:async()=>[{runId:"run",requestId,title:"审批请求"}],
+      prepareAlertReply:(m,t)=>monitor.prepareReply(m,t)});
+    Object.assign(bridge,{channel:{send:vi.fn().mockResolvedValue({messageId:"om_notice"})}});
+    x.permission.mockImplementation(()=>bridge.pendingAlertPermission(x.msg.chatId,x.msg.rootId));
+    x.read.mockResolvedValueOnce(undefined);
+    await monitor.prepareReply(x.msg,x.msg.rootId);
+    await monitor.handleSourceReview(x.click());
+    x.read.mockImplementation(async(messageId:string)=>({...x.original,messageId}));
+    const entry=bridge as unknown as {handleMessage:(m:typeof x.msg & {mentionedBot:boolean})=>Promise<void>};
+    const send=(messageId:string)=>entry.handleMessage({...x.msg,messageId,mentionedBot:true});
+    try {await send("om_p2");}catch(e){expect((e as Error).message).toBe("ack_lost");}
+    expect(resolvePermission).toHaveBeenCalledWith("run",true,"req_1");
+    monitor=new FeishuAlertMonitor(x.opts);
+    requestId="req_2";
+    await send("om_p2");
+    expect(resolvePermission).toHaveBeenCalledOnce();
+    await send("om_p3");
+    expect(resolvePermission.mock.calls).toEqual([["run",true,"req_1"],["run",true,"req_2"]]);
+  });
+  it("cannot apply a fresh permission reply to a different request after a successful source review",async()=>{
+    const x=await setup("/approve");
+    x.read.mockResolvedValueOnce(undefined);
+    await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    await x.monitor.handleSourceReview(x.click());
+    expect(x.resume).toHaveBeenCalledOnce();
+    x.permission.mockResolvedValue({runId:"run",requestId:"new",title:"另一项操作"});
+    const message={...x.msg,messageId:"om_fresh"};
+    x.read.mockResolvedValue({...x.original,messageId:message.messageId});
+    const reply=await x.monitor.prepareReply(message,message.rootId);
+    expect(reply?.allowed).toBe(false);
+    expect(reply?.permission).toBeUndefined();
+    expect((await new FeishuAlertMonitor(x.opts).prepareReply(message,message.rootId))?.allowed).toBe(false);
+  });
+  it("requires the displayed action scope and a fresh acknowledgement for a recovered shortcut",async()=>{
+    const x=await setup();
+    const display=vi.fn().mockResolvedValue({messageId:"om_list",displayedThrough:1001500});
+    Object.assign(x.opts.transport,{displayAlertClosure:display});
+    x.read.mockResolvedValueOnce(undefined);
+    await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    const state=JSON.parse(fs.readFileSync(x.f.statePath,"utf8"));
+    const prior=JSON.stringify(state);
+    state.oc_alerts.incidents.om_alert.sourceReview.operationDigest="0".repeat(64);
+    fs.writeFileSync(x.f.statePath,JSON.stringify(state));
+    await x.monitor.handleSourceReview(x.click());
+    expect(x.resume).not.toHaveBeenCalled();
+    fs.writeFileSync(x.f.statePath,prior);
+    await x.monitor.handleSourceReview(x.click());
+    const row=JSON.parse(fs.readFileSync(x.f.statePath,"utf8")).oc_alerts.incidents.om_alert;
+    expect(row.closureProposal.nativeReceipt).toBe(true);
+    expect(row.dismissal).toBeUndefined();
+    const decision={...x.msg,messageId:"om_confirm",content:"确认清单",raw:{message:{content:'{"text":"确认清单"}'}}};
+    const current=await x.monitor.prepareReply(decision,decision.rootId);
+    const raw={...decision,raw:{root_id:decision.rootId,msg_type:"text",body:decision.raw.message,create_time:"1002000"}};
+    x.read.mockResolvedValueOnce(raw).mockResolvedValueOnce(x.original).mockResolvedValueOnce(raw);
+    x.delivery.mockResolvedValueOnce({runId:"run2",replyToMessageId:decision.messageId});
+    const result=await x.monitor.closeFromRun(decision.chatId,decision.rootId,"本人已核实",{
+      actorId:decision.senderId,runId:"run2",sourceMessageId:decision.messageId,isCurrent:()=>true,
+      closure:{mode:"confirm",sourceRef:current!.sourceRef!,proposalId:row.closureProposal.id}});
+    expect(result.status).toBe("dismissed");
+  });
+  it("normalizes post key order and locale wrappers without hiding mention or link changes",async()=>{
+    const x=await setup("内容");
+    const block=[[{tag:"text",text:"原文"},{tag:"a",href:"https://example.org",text:"文档"}]];
+    const id="ou_reader",key="@_user_1";
+    const before=originalDigest({...x.msg,rawContentType:"post",raw:{message:{
+      content:JSON.stringify({zh_cn:{content:block,title:"标题"}}),mentions:[{key,id:{open_id:id}}]}}});
+    const after=(user:string,content=block)=>originalDigest({...x.original,rawContentType:"post",raw:{msg_type:"post",
+      body:{content:JSON.stringify({title:"标题",content})},mentions:[{id:user,key}]}});
+    expect(before).toBeTruthy();expect(after(id)).toBe(before);
+    expect(after("ou_another")).not.toBe(before);
+    expect(after(id,[[{tag:"a",href:"https://example.com",text:"文档"}]])).not.toBe(before);
+  });
+  it("silently recovers a transient read and preserves the original attribution",async()=>{
+    const x=await setup("可以停止这次跟进了");x.read.mockRejectedValueOnce({response:{status:429,headers:{"retry-after":"1"}}});
+    const reply=await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    expect(reply?.sourceRef).toBeTruthy();expect(x.read).not.toHaveBeenCalled();
+    expect((await x.close(reply!.sourceRef!)).status).toBe("dismissed");
+    // Initial read, rate-limited retry, then an independent pre-commit freshness check.
+    expect(x.read).toHaveBeenCalledTimes(3);
+    expect(x.opts.wait).toHaveBeenCalledWith(1000);expect(x.issue).not.toHaveBeenCalled();
+  });
+  it("respects a throttle beyond the budget and never issues an early card", async()=>{
+    const x=await setup();x.read.mockRejectedValueOnce({response:{status:429,headers:{"retry-after":"120"}}});
+    expect((await x.monitor.prepareReply(x.msg,x.msg.rootId))?.allowed).toBe(false);
+    expect(x.read).toHaveBeenCalledOnce();expect(x.issue).not.toHaveBeenCalled();
+  });
+  it.each([[99991400,3],[99991401,1],[230027,1],[230011,1],[230020,3]])("classifies nested API code %i",async(code,n)=>{
+    const x=await setup();x.read.mockRejectedValue({response:{status:400,data:{code}}});
+    expect((await x.monitor.prepareReply(x.msg,x.msg.rootId))?.allowed).toBe(false);
+    expect(x.read).toHaveBeenCalledTimes(n); expect(x.issue).toHaveBeenCalledTimes(n===3?1:0);
+  });
+  it("keeps a newer reply and rejects an already executing input before sending a card",async()=>{
+    const x=await setup(); x.read.mockResolvedValueOnce(undefined);x.status.mockResolvedValue("running");
+    expect((await x.monitor.prepareReply(x.msg,x.msg.rootId))?.allowed).toBe(false);
+    expect(x.issue).not.toHaveBeenCalled();
+  });
+  it("fails closed on uncertain card delivery without duplicate sends",async()=>{
+    const x=await setup(); x.read.mockResolvedValueOnce(undefined);x.issue.mockRejectedValueOnce(Error("timeout"));
+    await Promise.all([x.monitor.prepareReply(x.msg,x.msg.rootId),x.monitor.prepareReply(x.msg,x.msg.rootId)]);
+    await new FeishuAlertMonitor(x.opts).prepareReply(x.msg,x.msg.rootId);
+    expect(x.issue).toHaveBeenCalledOnce();expect(x.resume).not.toHaveBeenCalled();
+  });
+  it("reserves one private card and consumes it once across restart",async()=>{
+    const x=await setup();
+    for(let i=0;i<3;i++)x.read.mockRejectedValueOnce({code:"ETIMEDOUT"});
+    expect((await x.monitor.prepareReply(x.msg,x.msg.rootId))?.allowed).toBe(false);
+    await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    expect(x.read).toHaveBeenCalledTimes(3);expect(x.issue).toHaveBeenCalledTimes(1);
+    const restarted=new FeishuAlertMonitor(x.opts);
+    expect(x.opts.wait.mock.calls).toEqual([[250],[500]]);
+    expect(fs.readFileSync(x.f.statePath,"utf8")).not.toContain(x.click().value.token);
+    for(const value of [{...x.click().value,kind:"work_view_v1"},{...x.click().value,action:"approve"}])
+      await restarted.handleSourceReview({...x.click(),value});
+    for(const change of [{actor:"ou_someone"},{chatId:x.msg.chatId},{messageId:"om_foreign"}])
+      await restarted.handleSourceReview({...x.click(),...change});
+    expect(x.resume).not.toHaveBeenCalled();
+    await Promise.all([restarted.handleSourceReview(x.click()),restarted.handleSourceReview(x.click())]);
+    expect(x.resume).toHaveBeenCalledTimes(1);expect(x.edit).toHaveBeenCalled();
+    expect(restarted.listIncidents(x.msg.chatId)[0]).toMatchObject({status:"waiting"});
+    expect(x.f.transport.investigateAlert).toHaveBeenCalledTimes(1);
+  });
+  it.each(["invalid","member"])("preserves a waiting card through unrelated %s input",async kind=>{
+    const x=await setup();
+    x.read.mockResolvedValueOnce(undefined);
+    await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    const extra={...x.msg,content:"新的线索",raw:{message:{content:'{"text":"新的线索"}'}},messageId:"om_other",senderId:kind==="member"?"ou_member":x.msg.senderId};
+    if(kind==="member")x.read.mockResolvedValueOnce({...x.original,messageId:extra.messageId,senderId:extra.senderId});
+    else x.read.mockRejectedValueOnce({response:{status:403}});
+    await x.monitor.prepareReply(extra,x.msg.rootId);
+    await x.monitor.handleSourceReview(x.click());
+    await x.monitor.tick();
+    expect(x.resume).toHaveBeenCalledOnce();
+    expect(x.issue).toHaveBeenCalledOnce();
+  });
+  it("checks native roots on nested replies against both the incoming root and the incident",async()=>{
+    const x=await setup("进展如何");
+    await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    const nested={...x.msg,messageId:"om_nested",rootId:x.msg.messageId,replyToMessageId:x.msg.messageId};
+    x.read.mockResolvedValueOnce({...x.original,messageId:nested.messageId,rootId:nested.rootId,
+      raw:{...x.original.raw,root_id:nested.rootId}});
+    expect(await x.monitor.prepareReply(nested,nested.rootId)).toMatchObject({topicId:x.msg.rootId,allowed:true});
+    const other={...nested,messageId:"om_wrong",rootId:"om_unknown"};
+    expect((await x.monitor.prepareReply(other,other.rootId))?.allowed).toBe(false);
+    expect(x.read).not.toHaveBeenCalled();
+  });
+  it.each(["forbidden","deleted","edited","actor","topic","format","failed"])("does not issue a review for %s",async failure=>{
+    const x=await setup(),m=structuredClone(x.original);
+    if(failure==="forbidden")x.read.mockRejectedValueOnce({response:{status:403}});
+    else if(failure==="failed")x.read.mockRejectedValueOnce(new Error("unexpected"));
+    else{
+      if(failure==="deleted")Object.assign(m.raw,{deleted:true});
+      if(failure==="edited")m.raw.body.content='{"text":"已改"}';
+      if(failure==="actor")m.senderId="ou_another";
+      if(failure==="topic")m.raw.root_id="om_elsewhere";
+      if(failure==="format")m.raw.msg_type="file";
+      x.read.mockResolvedValueOnce(m);
+    }
+    const result=await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    expect(result?.allowed).toBe(false);expect(result?.notice).toBeTruthy();
+    expect(x.read).toHaveBeenCalledTimes(1);expect(x.issue).not.toHaveBeenCalled();
+  });
+  it.each(["cancel","processed","unknown","still_missing","revoked","newer","expiry","edited","newApp","disabled","left"])("does not replay after %s", async cause=>{
+    const x=await setup();x.read.mockResolvedValueOnce(undefined);
+    await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    const event=x.click(cause==="cancel"?1:0);
+    if(cause==="processed"||cause==="unknown")x.status.mockResolvedValue(cause);
+    if(cause==="still_missing")x.read.mockResolvedValue(undefined);
+    if(cause==="revoked")x.f.config.groups[0]!.ownerOpenId="ou_other";
+    if(cause==="newer"){
+      x.read.mockResolvedValueOnce({...x.original,messageId:"om_next"});
+      await x.monitor.prepareReply({...x.msg,messageId:"om_next"},x.msg.rootId);
+      expect(x.edit).toHaveBeenCalledWith(["om_card"],expect.stringContaining("失效"));
+    }
+    if(cause==="expiry")x.f.advance(300_001);
+    if(cause==="edited")x.read.mockResolvedValue({...x.original,raw:{...x.original.raw,updated:true}});
+    if(cause==="newApp")x.opts.reviewIdentity=()=>"app2";
+    if(cause==="disabled")Object.assign(x.f.config,{enabled:false});
+    if(cause==="left")x.opts.transport.listManagedChatMembers=async()=>[];
+    await x.monitor.handleSourceReview(event);await x.monitor.handleSourceReview(event);
+    expect(x.resume).not.toHaveBeenCalled()
   });
 });

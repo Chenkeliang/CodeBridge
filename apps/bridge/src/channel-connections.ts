@@ -1,11 +1,14 @@
 import { ConfigStore, type AppConfig, type ChannelSessionIngress, type ManagedChannelConnection } from "@codebridge/core";
 import { hasFeishuCredentials, hasTelegramCredentials } from "./channel-config.js";
 import { verifyFeishu, telegramCall } from "./channel-credentials.js";
+import { connectionEpoch, directoryRef, installationFact } from "./delivery-facts.js";
 
 export type ManagedChannelId = "feishu" | "telegram";
 export interface ManagedChannelAdapter {
   readonly isConnected: boolean;
   readonly displayName?: string;
+  readonly verifiedBotId?: string;
+  replayBotId?(appId: string): string | undefined;
   connect(): Promise<void>;
   disconnect(): Promise<void>;
   updateConfig(config: AppConfig): void;
@@ -16,6 +19,7 @@ export interface ChannelVerification { valid: true; identity: string; message: s
 /** One local credential/connection lifecycle shared by both supported channels. */
 export class ChannelConnections {
   private readonly adapters = new Map<ManagedChannelId, ManagedChannelAdapter>();
+  private readonly directoryEpochs = new Map<ManagedChannelId, object>();
   private readonly applied = new Map<ManagedChannelId, AppConfig>();
   private readonly identities = new Map<ManagedChannelId, string>();
   private readonly failures = new Map<ManagedChannelId, string>();
@@ -76,7 +80,30 @@ export class ChannelConnections {
   }
 
   syncConfig(): void {
-    for (const [channel, adapter] of this.adapters) adapter.updateConfig(this.activeConfig(channel));
+    for (const [channel, adapter] of this.adapters) {
+      if (!this.credentialsMatch(this.applied.get(channel), this.options.store.get(), channel))
+        this.directoryEpochs.delete(channel);
+      adapter.updateConfig(this.activeConfig(channel));
+    }
+  }
+
+  deliverySources() {
+    const config = this.options.store.get();
+    return (["feishu", "telegram"] as const).flatMap(channel => {
+      if (!this.configured(config, channel)) return [];
+      const adapter = this.adapters.get(channel);
+      const current = adapter?.isConnected && !this.isApplying(channel) && !this.failures.has(channel)
+        && this.credentialsMatch(this.applied.get(channel), config, channel);
+      const app = channel === "feishu" ? config.feishu.appId : config.telegram!.botToken.split(":", 1)[0]!;
+      const id = current && (channel === "feishu" ? adapter.replayBotId?.(app) :
+        adapter.verifiedBotId === app ? app : undefined);
+      const connection = this.directoryEpochs.get(channel) ?? {};
+      if (id) this.directoryEpochs.set(channel, connection);
+      else this.directoryEpochs.delete(channel);
+      return [installationFact(channel, channel, adapter?.displayName || channel, app, true,
+        id ? { epoch: connectionEpoch(connection), botRef: directoryRef(channel, app, id) } : undefined,
+        channel === "feishu" ? config.feishu.domain : undefined)];
+    });
   }
 
   private environmentManaged(channel: ManagedChannelId): boolean {
@@ -172,6 +199,7 @@ export class ChannelConnections {
     // Validate the account identity again even after an external file edit.
     this.candidate(channel, {});
     this.applying.add(channel);
+    this.directoryEpochs.delete(channel);
     let previous: ManagedChannelAdapter | undefined, candidate: ManagedChannelAdapter | undefined;
     try {
       if (this.submitting > 0 || this.options.hasActiveRuns?.()) throw new Error("仍有排队、执行或等待审批的任务，请结束后重试；当前连接未中断");

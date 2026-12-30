@@ -330,6 +330,10 @@ it("registers Weixin from a confirmed scan without exposing or accepting a brows
   expect([...f.keys.values()]).toContain("credential-for-fixture");
   expect((await f.change("wx/weixin-status",{loginId})).ok).toBe(false);
   expect(f.drivers.size).toBe(0);
+  expect(f.bots.deliverySources()).toMatchObject([{provider:"weixin",status:"paused"}]);
+  expect((await f.change("wx/enable")).ok).toBe(true);
+  expect(f.bots.deliverySources()).toMatchObject([{provider:"weixin",status:"active"}]);
+  expect(JSON.stringify(f.bots.deliverySources())).not.toMatch(/credential-for-fixture|alice@im.wechat|private-code/);
 });
 
 it("validates the six manual account kinds and their credential boundaries",async()=>{
@@ -350,4 +354,33 @@ it("validates the six manual account kinds and their credential boundaries",asyn
   expect(BotAccountsSchema.safeParse([{...b!,provider:"telegram",appId:"bad"}]).success).toBe(false);
   expect(isBotChannel("bot-wecom-../../tmp")).toBe(false);
   expect(isBotChannel("bot-unknown-demo")).toBe(false);
+  expect(f.bots.deliverySources().every(r=>r.status==="paused")).toBe(true);
+  for (const provider of Object.keys(samples)) expect((await f.change(provider+"/enable")).ok).toBe(true);
+  const projected=f.bots.deliverySources();
+  expect(projected.map(r=>r.provider).sort()).toEqual(Object.keys(samples).sort());
+  expect(projected.every(r=>r.status==="active" && !r.pairRef)).toBe(true);
+  expect(f.runs).toHaveLength(0);
+});
+
+it("projects only the active pairing, isolates equal names and invalidates a revoked or replaced scope",async()=>{
+  const f=fixture();
+  for(const id of ["one","two"]) {
+    expect((await f.save(id,{name:"Same"})).ok).toBe(true);
+    expect((await f.change(id+"/enable")).ok).toBe(true);
+    await f.pair(id);
+  }
+  const rows=f.bots.deliverySources();
+  expect(rows).toHaveLength(2);
+  expect(rows.every(r=>r.status==="active" && !!r.pairRef)).toBe(true);
+  expect(rows[0].pairRef).not.toBe(rows[1].pairRef);
+  expect(JSON.stringify(rows)).not.toMatch(/fixture-secret|native-user|Alice|direct|keychain:|credentialRef/);
+  const prior=rows.find(r=>r.slot==="bot-wecom-one")!;
+  expect((await f.change("one/revoke")).ok).toBe(true);
+  expect(f.bots.deliverySources().find(r=>r.slot===prior.slot)?.pairRef).toBeUndefined();
+  await f.pair("one");
+  expect(f.bots.deliverySources().find(r=>r.slot===prior.slot)?.generation).not.toBe(prior.generation);
+  f.controls.maintenance=true;
+  expect(f.bots.deliverySources().some(r=>r.pairRef)).toBe(false);
+  expect(f.runs).toHaveLength(0);
+  expect(f.delivered).toHaveLength(0);
 });

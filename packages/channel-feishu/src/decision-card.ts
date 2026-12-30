@@ -138,3 +138,30 @@ export function resultCard(text: string, summary?: DecisionSummary) {
   elements.push(block(text));
   return card(color, title, elements);
 }
+
+export type WorkCardView = {
+  day:string; time:string; count:number; page:number; pages:number;
+  entries:Array<{title:string; body:string}>;
+  summary?:string;
+  note:string;
+  buttons:Array<{label:string; value:{kind:"work_view_v1"|"work_action_v1";token:string}; row?:number; snooze?:boolean}>;
+};
+
+export function workCenterCard(view:WorkCardView) {
+  const elements:object[]=[fields([["待跟进",view.count+" 件"],["更新于",view.time]])];
+  if (view.summary) elements.push(block(view.summary));
+  view.entries.forEach((entry,i)=>{
+    const open=view.buttons.find(b=>b.row===i);
+    elements.push(divider, { ...block(entry.title+"\n"+entry.body),
+      ...(open && {extra:{tag:"button",type:"default",text:plain(open.label),value:open.value}}) });
+  });
+  if (!view.entries.length) elements.push(divider,block("当前没有需要跟进的事项。"));
+  const decisions=view.buttons.filter(b=>b.value.kind==="work_action_v1" && !b.snooze);
+  const snoozes=view.buttons.filter(b=>b.value.kind==="work_action_v1" && b.snooze);
+  const nav=view.buttons.filter(b=>b.row===undefined && b.value.kind==="work_view_v1");
+  if (decisions.length) elements.push(actions(decisions));
+  if (snoozes.length) elements.push(actions(snoozes));
+  if (nav.length) elements.push(actions(nav));
+  elements.push({tag:"note",elements:[plain(view.note)]});
+  return card("blue","个人工作助手 · "+view.day+(view.pages>1?"  "+view.page+"/"+view.pages:""),elements);
+}

@@ -5,6 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stringify } from "yaml";
 import { ConfigStore, defaultConfig, type AppConfig, type ChannelSessionIngress } from "@codebridge/core";
 import { ChannelConnections, type ManagedChannelAdapter } from "./channel-connections.js";
+import type { Scope } from "@codebridge/core/coordination";
+import { DeliveryDirectory, type DirectoryEvidence } from "./delivery-directory.js";
+import { ConnectionDirectory } from "./connection-directory.js";
 
 const roots: string[] = [];
 beforeEach(() => { for (const name of ["FEISHU_APP_ID", "FEISHU_APP_SECRET", "TELEGRAM_BOT_TOKEN"]) vi.stubEnv(name, ""); });
@@ -128,4 +131,109 @@ it("keeps an offline startup repairable and clears the error after a real connec
 it("does not create a second client if stopping the old client fails", async () => {
   const f = fixture(); f.previous.disconnect.mockRejectedValueOnce(new Error("uncertain shutdown"));
   await expect(f.service.apply("feishu")).rejects.toThrow("尚未创建新连接"); expect(f.create).not.toHaveBeenCalled();
+});
+
+describe("read-only delivery directory", () => {
+  function example() {
+    const f = fixture();
+    Object.assign(f.previous, { replayBotId: () => "fixture_bot" });
+    const directory = new ConnectionDirectory(f.service);
+    const row = directory.deliverySources().find(r => r.provider === "feishu")!;
+    let now = 100;
+    const deadline = { expiresAt: 900_000, signal: new AbortController().signal };
+    const base = { installation:"host", accountRef:row.accountRef, actorRef:"owner", generation:row.generation, traceRef:"trace" };
+    const read = { ...base, trust:"local", role:"controller", permissions:["browse"] } as unknown as Scope;
+    const send = { ...base, trust:"internal", role:"service", permissions:["deliver"] } as unknown as Scope;
+    const proof: DirectoryEvidence = {
+      installation:row.installation, accountRef:row.accountRef, generation:row.generation,
+      verifiedAt:10, expiresAt:800_000, policyVersion:1, capabilities:{ send:"yes", callbacks:"no" }, partial:false,
+      contacts:["room_a", "room_b"].map(destinationRef => ({
+        actorRef:"owner", kind:"group", destinationRef, label:"Same", visibility:"team", membershipPolicy:"roster1",
+        membershipCurrent:true, authorizationRef:"approval", expiresAt:700_000,
+      })),
+    };
+    const directoryApi = new DeliveryDirectory({ host:"host", now:()=>now, isMaintenance:()=>false, installations:()=>directory.deliverySources(),
+      evidence:id=>id===row.accountRef ? proof : undefined });
+    const query = {accountRef:row.accountRef,kind:"group",limit:1} as const;
+    return { f, api:directoryApi, read, send, deadline, proof, query, row, changeTime:(at:number)=>now=at };
+  }
+
+  it("re-reads the actual installation and evidence, with no test call, credential or address in the UI",async()=>{
+    const {f,api,read,send,deadline,proof,query,row}=example();
+    const accounts=await api.enumerate(read,deadline);
+    expect(accounts.ok && accounts.value.items[0].capabilities.peer.value).toBe("unknown");
+    const first=await api.listTargets(read,deadline,query);
+    if(!first.ok)throw Error(first.code);
+    expect(JSON.stringify([accounts,first])).not.toMatch(/fixture-old-secret|cli_fixture|fixture_bot|room_a|approval/);
+    const target=first.value.items[0].targetRef;
+    const cursor=first.value.cursor!;
+    const next=await api.listTargets(read,deadline,{...query,cursor});
+    expect(next.ok).toBe(true);
+    expect(next.ok && next.value.items[0].targetRef).not.toBe(target);
+    expect(await api.listTargets(read,deadline,{...query,cursor,q:"Same"})).toMatchObject({code:"stale_revision"});
+    expect(await api.resolve(send,deadline,"Same",row.generation,1)).toMatchObject({code:"unavailable"});
+    expect(await api.resolve(read,deadline,target,row.generation,1)).toMatchObject({code:"scope_denied"});
+    const resolved=await api.resolve(send,deadline,target,row.generation,1);
+    if (!resolved.ok) throw Error(resolved.code);
+    expect(resolved.value.destinationRef).toBe("room_a");
+    proof.partial=true;
+    expect(await api.revalidate(send,deadline,resolved.value)).toMatchObject({code:"source_unavailable"});
+    proof.partial=false;
+    proof.contacts[0].membershipCurrent=false;
+    expect(await api.revalidate(send,deadline,resolved.value)).toMatchObject({code:"unavailable"});
+    proof.contacts[0].membershipCurrent=true;
+    proof.policyVersion++;
+    expect(await api.revalidate(send,deadline,resolved.value)).toMatchObject({code:"stale_revision"});
+    expect(f.fetch).not.toHaveBeenCalled();
+    expect(f.submit).not.toHaveBeenCalled();
+    expect(f.run).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(f.root,"coordination.sqlite"))).toBe(false);
+  });
+
+  it("fails closed on an expired cursor, incomplete capability, dropped connection or duplicate installation",async()=>{
+    const {f,api,read,deadline,proof,query,row,changeTime}=example();
+    const first=await api.listTargets(read,deadline,query);
+    if(!first.ok)throw Error(first.code);
+    changeTime(300_100);
+    expect(await api.listTargets(read,deadline,{...query,cursor:first.value.cursor})).toMatchObject({code:"expired"});
+    const duplicate=new DeliveryDirectory({host:"host",isMaintenance:()=>false,installations:()=>[row,{...row,slot:"second"}],evidence:()=>proof,now:()=>100});
+    expect(await duplicate.listTargets(read,deadline,query)).toMatchObject({code:"ambiguous_target"});
+    proof.capabilities={};
+    expect(await api.listTargets(read,deadline,query)).toMatchObject({value:{items:[]}});
+    proof.capabilities.send="yes";
+    changeTime(700_000);
+    expect(await api.listTargets(read,deadline,query)).toMatchObject({value:{items:[]}});
+    changeTime(800_000);
+    expect(await api.listTargets(read,deadline,query)).toMatchObject({code:"source_unavailable"});
+    changeTime(100);
+    await f.previous.disconnect();
+    expect(await api.listTargets(read,deadline,query)).toMatchObject({code:"unavailable"});
+    await f.previous.connect();
+    expect(await api.listTargets(read,deadline,query)).toMatchObject({code:"stale_revision"});
+  });
+  it("separates Feishu domains and keeps the primary Telegram address stable while disconnected", async()=>{
+    const f=fixture();
+    const transport=Object.assign(adapter(),{verifiedBotId:"12345"});
+    const service=new ChannelConnections({store:f.store,initial:{telegram:transport}});
+    const [first,online]=service.deliverySources();
+    expect(online.status).toBe("active");
+    await transport.disconnect();
+    f.store.update(c=>({...c,feishu:{...c.feishu,domain:"https://open.larksuite.com"}}));
+    const [next,offline]=service.deliverySources();
+    expect(next.installation).not.toBe(first.installation);
+    expect(offline.status).toBe("unavailable");
+    expect(offline.accountRef).toBe(online.accountRef);
+    expect(offline.generation).not.toBe(online.generation);
+    expect(JSON.stringify(offline)).not.toContain("12345:");
+  });
+  it("isolates a malformed group contact and never resolves a partial directory",async()=>{
+    const {api,read,send,deadline,proof,query,row}=example();
+    proof.contacts[0].visibility="owner";
+    const page=await api.listTargets(read,deadline,query);
+    if(!page.ok)throw Error(page.code);
+    expect(page.value.partial).toBe(true);
+    expect(page.value.items).toHaveLength(1);
+    const ref=page.value.items[0].targetRef;
+    expect(await api.resolve(send,deadline,ref,row.generation,1)).toMatchObject({code:"source_unavailable"});
+  });
 });

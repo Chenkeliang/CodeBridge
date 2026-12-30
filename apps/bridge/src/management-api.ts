@@ -146,6 +146,7 @@ export function createManagementApp(options: ManagementOptions): Hono {
     const items=(options.groups?.management()??[]).filter(op=>op.visibility==="group").map(op=>({
       id:op.id,name:op.name,summary:op.summary,visibility:op.visibility,version:op.version,status:op.status,
       adapter:op.adapter,risk:op.risk,expectedCount:op.expectedCount,
+      messageRequest:op.messageRequest,groupConfirmation:op.groupConfirmation,confirmation:op.confirmation,
       enabledGroups:groups.filter(group=>group.defaults.includes(op.id) ||
         group.users.some(user=>user.effective.includes(op.id))).length,
     }));

@@ -11,7 +11,7 @@ import { withRetrievedContext } from "./context-retrieval.js";
 import { PrivateQuestions } from "./private-questions.js";
 import { isRetiredReview, PersonalAssistant } from "./personal-assistant.js";
 import { PersonalChecks } from "./personal-checks.js";
-import { assignedCase } from "./personal-followup.js";
+import { personalAssignments } from "./work-links.js";
 import { TaskAttentionService } from "./task-attention.js";
 import { runTaskCommand, TASK_COMMAND_HELP } from "@codebridge/core/task-cli";
 import { ChannelConnections, type ManagedChannelAdapter } from "./channel-connections.js";
@@ -161,10 +161,20 @@ program
       },
       temporaryAgent: m => groups.temporaryAgent(m),
       groupCommand: m => groups.groupCommand(m),
-      routeOwner: (m,topic)=>groups.routeOwner(m,topic),
+      routeOwner: (m,topic,source,reply)=>groups.routeOwner(m,topic,source,reply),
       proposalButtons: (m,reply)=>groups.buttons(m,reply),
       handleCard: event=>{
-        if ((event.value as {kind?:string} | null)?.kind==="personal_review") {
+        const input = event.value as {kind?:unknown; token?:unknown} | undefined;
+        if (input?.kind === "work_action_v1" && typeof input.token === "string" && input.token.startsWith("ar_")) {
+          if (!alertMonitor || current.feishu.appId!==store.get().feishu.appId) return Promise.resolve(undefined);
+          return alertMonitor.handleSourceReview(event).then(()=>undefined);
+        }
+        if (input?.kind==="work_view_v1" || input?.kind==="work_action_v1") {
+          if(!personal || current.feishu.appId!==store.get().feishu.appId || typeof input.token!=="string" ||
+              !input.token.startsWith("pc_")) return Promise.resolve(undefined);
+          return personal.handleWorkCard(event).then(()=>undefined);
+        }
+        if (input?.kind==="personal_review") {
           if(!personal || current.feishu.appId!==store.get().feishu.appId) return Promise.resolve(undefined);
           return personal.handleCard(event).then(()=>undefined);
         }
@@ -185,6 +195,7 @@ program
       onDeploymentMessage: (message) => deployment.handleFeishuMessage(message),
       isSealed: () => deployment.isSealed(),
       prepareAlertReply: (message, topicId) => alertMonitor?.prepareReply(message, topicId),
+      listAlertPermissions: () => runnerClient.listPendingPermissions(),
       onAlertReaction: async (reaction) => { await alertMonitor?.prepareReaction(reaction); },
       isAlertMessage: (chatId, messageId) => alertMonitor?.isAlertMessage(chatId, messageId) ?? false,
       isAlertSourceMessage: (chatId, messageId) => alertMonitor?.isAlertSourceMessage(chatId, messageId) ?? false,
@@ -714,6 +725,10 @@ program
       alertMonitor = bridge ? new FeishuAlertMonitor({
         statePath: path.join(dataDir, "feishu-alert-monitor.json"),
         config: () => store.get().feishu.alertMonitor, transport: bridge,
+        reviewIdentity: () => {
+          const live = connections?.deliverySources().find(a=>a.provider==="feishu" && a.status==="active");
+          return live && live.accountRef + "/" + live.generation;
+        },
         hasActiveFollowup: (chatId, rootId) => tasks?.hasActiveFollowup(chatId, rootId) ?? false,
         isMaintenance: () => deployment.isMaintenance() || Boolean(connections?.isApplying("feishu")),
         log: (message) => console.log(message),
@@ -840,18 +855,11 @@ program
       store, dataDir, isOwner: isHostOwner, catalog: sessionCatalog, workItems: workItemStore,
       channel:personalChannel,
       checks:new PersonalChecks({directory,policy:policyEngine,config:()=>store.get(),channel:personalChannel,isOwner:isHostOwner}),
-      assignment:(source,owner,cache)=>{
-        const t=source.target;
-        if(t.kind!=="im" || !t.group)return;
-        const linked=groups.caseAssignment(t.chat,[t.message,t.root,t.parent,t.thread].filter((id):id is string=>!!id));
-        if(linked)return linked;
+      ...personalAssignments(groups,chat=>{
         const alerts=store.get().feishu.alertMonitor;
-        const managed=alerts && alerts.enabled!==false && alerts.groups.some(g=>g.chatId===t.chat && g.enabled!==false);
-        const incidents=cache?.get(t.chat)??(managed?alertMonitor?.listIncidents(t.chat):[]);
-        if(!incidents)return "other";
-        cache?.set(t.chat,incidents);
-        return assignedCase(source,owner,incidents,(chat,id)=>tasks.hasActiveFollowup(chat,id));
-      },
+        const managed=alerts && alerts.enabled!==false && alerts.groups.some(g=>g.chatId===chat && g.enabled!==false);
+        return managed?alertMonitor?.listIncidents(chat):[];
+      },()=>tasks.activeFollowupIndex()),
       maintenance: () => deployment.isMaintenance() || Boolean(connections?.isApplying("feishu")),
       infer: (model, prompt) => deployment.track(async () => {
         let text = "", done = false;

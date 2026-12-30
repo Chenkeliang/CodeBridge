@@ -12,6 +12,7 @@ import { PersonalSources, assistantOwner, contactPin, hash, unsafe, type Inspect
 import { verifiedDraft, matchReply, type PersonalInfer } from "./personal-draft.js";
 import { needsDecision, assignmentText, classifyResponse, digest, due, progressText, relationKeys, replyProgress, responseState, type Assignment, type Progress } from "./personal-followup.js";
 import { PersonalNotices, quiet, type AssistantChannel, type AssistantClick } from "./personal-notices.js";
+import { workCenter } from "./personal-center.js";
 import { CheckPaused, type PersonalChecks, type Finding } from "./personal-checks.js";
 import type { PersonalPlan } from "./personal-operations.js";
 import type { FeishuMessage } from "@codebridge/channel-feishu";
@@ -27,7 +28,8 @@ type Dependencies = {
   workItems: Pick<SqliteEventStore,"listContextTurns">;
   transport?: (config: AppConfig) => PersonalTransport;
   checks?: Pick<PersonalChecks,"offers"|"investigate"|"recheck"|"current"> & Partial<Pick<PersonalChecks,"operation">>;
-  assignment?:(source:Source,owner:string,cache?:Map<string,import("@codebridge/core").AlertIncidentView[]>)=>Assignment|undefined;
+  assignment?:(source:Source,owner:string)=>Assignment|undefined;
+  scanAssignments?:(sources:readonly Source[],owner:string)=>(Assignment|undefined)[];
   channel?: ()=>AssistantChannel|undefined;
 };
 type RecordState = {
@@ -236,9 +238,21 @@ export class PersonalAssistant {
         const operation = row.operation;
         const uncertain = !!operation && (operation.state==="unknown" ||
           operation.state==="executing" && !this.activeOperations.has(operation.key));
+        const sending = this.activeSends.has(row.source.id);
+        const unresolved = uncertain || row.status==="unknown" || !!row.delivery && !row.delivery.receipt && !sending;
         return {
           id:row.source.id,
           source:target.kind==="im" && target.group ? {chat:target.chat,message:target.message} : undefined,
+          facts:{
+            owner: row.assignment && !needsDecision(row.assignment) ? undefined : owner,
+            ownership: row.manual ? "manual" : "held", revision: row.revision,
+            execution: operation?.state==="executing" || row.status==="sending" || sending ? "running" :
+              ["handled","dismissed","sent"].includes(row.status) ? "ended" : "waiting",
+            factState: unresolved ? "unknown" : operation?.state==="verified" ? "verified" :
+              operation?.state==="verify_pending" ? "verifying" :
+              operation?.state==="pending" || row.preview ? "approval" : "unverified",
+            stale: !!row.lateObservation,
+          } satisfies FollowupRecord["facts"],
           event:{
             kind:"personal" as const,at:row.updatedAt??row.source.time,
             title:({direct:"私聊事项",mention:"群内提及",related:"群内相关消息",document:"文档评论",task:"本人任务"})[row.source.kind],
@@ -423,12 +437,13 @@ export class PersonalAssistant {
     }
     await identify();
     const db=this.database();
-    const assignments=new Map<string,Assignment>(),cache=new Map<string,import("@codebridge/core").AlertIncidentView[]>();
+    const assignments=new Map<string,Assignment>();
     // Read the canonical group state before opening the write transaction.
-    if(this.deps.assignment)for(const {source} of [...activeItems,...entries]){
-      if(source.target.kind!=="im"||!source.target.group)continue;
-      const assignment=this.deps.assignment(source,owner,cache);
-      if(assignment)assignments.set(source.id,assignment);
+    if(this.deps.assignment){
+      const groupSources=[...activeItems,...entries].map(r=>r.source).filter(s=>s.target.kind==="im" && s.target.group);
+      const states=this.deps.scanAssignments?.(groupSources,owner) ?? groupSources.map(s=>this.deps.assignment!(s,owner));
+      if(states.length!==groupSources.length)throw new PersonalProblem("群处理状态未读全，请稍后同步。");
+      states.forEach((state,i)=>{ if(state)assignments.set(groupSources[i].id,state); });
     }
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -520,6 +535,11 @@ export class PersonalAssistant {
   }
 
   decide(id:string, revision:number, action:"handled"|"dismissed"|"remind"|"reopen"|"following"|"waiting", minutes?:number) {
+    this.applyDecision(id,revision,action,minutes);
+    return this.snapshot();
+  }
+
+  private applyDecision(id:string,revision:number,action:"handled"|"dismissed"|"remind"|"reopen"|"following"|"waiting",minutes?:number) {
     const {scope}=this.enabled();
     const row=this.read(scope,id,revision);
     if (row.delivery || busyAction(row) || row.assignment && action!=="dismissed" && action!=="handled" ||
@@ -533,7 +553,6 @@ export class PersonalAssistant {
       findings:action==="reopen"?undefined:row.findings,botCandidate:false,
       reason:{handled:"你已处理",dismissed:"已忽略",remind:"到时在工作台提醒",reopen:"已重新打开",following:progressText("following"),waiting:progressText("waiting")}[action],
       preview:undefined, draft:undefined, evidence:undefined, factQuotes:undefined, possibleReply:undefined, remindAt });
-    return this.snapshot();
   }
 
   private delegated(row:RecordState,assignment:Assignment):RecordState {
@@ -702,12 +721,67 @@ export class PersonalAssistant {
     } finally {this.checking=false;}
   }
 
+  async handleWorkCard(event:AssistantClick) {
+    const state=this.current();
+    if(!state.owner || state.owner!==event.actor || !state.settings.enabled || !state.settings.work?.reviewCards ||
+        this.deps.maintenance() || this.stopped || state.config.personalAssistant?.binding!==state.scope)return;
+    await this.center(event);
+  }
+
+  private async center(event?:AssistantClick) {
+    const {settings,scope,revision,owner,config}=this.enabled();
+    const work=settings.work, channel=this.deps.channel?.();
+    if(!work?.reviewCards || !channel?.workCard)return;
+    await workCenter({
+      db:this.database(),scope,settings:revision,owner,event,
+      verify:async()=>{
+        const grant=await this.access();
+        return ()=>{
+          grant.active();
+          if(grant.revision!==revision || channel!==this.deps.channel?.() ||
+             (!event && quiet(settings,new Date())))throw stale();
+        };
+      },
+      list:(selected)=>{
+        const rows=this.rows(scope),now=Date.now();
+        const items=rows.flatMap(row=>{
+          const deadline=row.findings?.[0]?.deadline;
+          const urgent=!!deadline && row.findings?.[0]?.businessComplete!==true &&
+            deadline>now && deadline<=now+30*60_000;
+          const overdue=row.status==="sending" && !!row.delivery && !this.activeSends.has(row.source.id) &&
+            now-row.delivery.at>300_000;
+          if(!due(row,now) && !overdue && !(urgent && (row.tracking || row.operation?.state==="pending")))return [];
+          const live=selected===row.source.id ? this.deps.assignment?.(row.source,owner) : undefined;
+          const approval=row.status==="review" && row.preview?.settings===revision && row.preview.deadline>now;
+          const mutable=!live && !approval && !row.delivery && !row.assignment && !row.tracking && !busyAction(row) &&
+            !row.preparingAt && row.operation?.state!=="pending" && row.status!=="unknown";
+          const item=visible(row);
+          if(live){item.delegated=true;item.reason=assignmentText[live];}
+          if(!approval || live)delete item.draft;
+          return [{...item,urgent,mutable}];
+        });
+        items.sort((a,b)=>Number(b.urgent)-Number(a.urgent) || b.time-a.time || a.id.localeCompare(b.id));
+        const summary=work.digestHour!==null && new Date(now).getHours()>=work.digestHour
+          ? digest(rows,now).split("\n").slice(1,-1).join("\n") : undefined;
+        return {items,summary};
+      },
+      decide:(id,version,action,minutes)=>this.applyDecision(id,version,action,minutes),
+      send:(view,target)=>channel.workCard!(owner,view,target,{appId:config.feishu.appId,domain:config.feishu.domain}),
+    });
+  }
+
   private notifying=false;
   private async reminders() {
     if(this.notifying || this.stopped)return;
     const state=this.enabled(),settings=state.settings,work=settings.work,channel=this.deps.channel?.();
     const now=new Date();
     if(!work || !channel || quiet(settings,now))return;
+    if(work.reviewCards && channel.workCard) {
+      this.notifying=true;
+      try { await this.center(); }
+      finally { this.notifying=false; }
+      return;
+    }
     const notices=new PersonalNotices(this.database(),state.scope);
     const dateKey=`daily.${now.getFullYear()}-${now.getMonth()+1}-${now.getDate()}`;
     const daily=work.digestHour!==null && now.getHours()>=work.digestHour && !notices.hasNote(dateKey);

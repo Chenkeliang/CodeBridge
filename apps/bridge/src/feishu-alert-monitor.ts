@@ -1,9 +1,12 @@
 import type { AlertClosureRequest, AlertClosureResult, AlertIncidentView, ChannelDeliveryRow } from "@codebridge/core";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { alertRecovery, CallbackSchema, limits } from "@codebridge/core/coordination";
+import { checkOriginal, digest, explanations, originalDigest, type ExpectedInput } from "./alert-source-review.js";
+import type { FeishuBridge } from "@codebridge/channel-feishu";
 import fs from "node:fs";
 import { matchAlertNotificationRule } from "./alert-notification-rules.js";
 import { matchAlertClosureRule } from "./alert-closure-rules.js";
-import { FEISHU_ALERT_STATUSES, type FeishuAlertStatus } from "@codebridge/channel-feishu";
+import { FEISHU_ALERT_STATUSES, isAlertDismissal, type FeishuAlertStatus } from "@codebridge/channel-feishu";
 import { JsonMapStore, normalizeNotificationNames, type AppConfig } from "@codebridge/core";
 import type { FeishuAlertMessage, FeishuAlertPage, FeishuAlertReply, FeishuMessage, FeishuAlertReaction } from "@codebridge/channel-feishu";
 
@@ -15,10 +18,24 @@ function userMessageVersion(message: FeishuMessage): string {
   return createHash("sha256").update(JSON.stringify([message.content, version ?? null])).digest("hex");
 }
 interface InputSource {
+  proof?: {body:string; binding:string; nativeRoot?:string};
+  reviewOnly?: boolean;
   ref: string; actorId: string; messageId: string; topicId: string; receivedAt: number;
   verifiedHuman?: true; hash?: string; createdAt?: number; runId?: string; visibleProposalId?: string;
 }
+interface SourceReview extends ExpectedInput {
+  action: {kind:"closure"; targets:string[]; scope:string; runId?:string; delivery?:string}
+    | {kind:"permission"; runId:string; requestId:string};
+  operationDigest:string;
+  revision: string; expires: number; binding: string;
+  card?: { chatId: string; messageId: string; accept: string; cancel: string };
+  state: "checking" | "sent" | "claimed" | "pending" | "invalid";
+}
+function reviewToken(r:SourceReview,token:string) {
+  return digest([token,r.chatId,r.topicId,r.messageId,r.actorId,r.body,r.nativeRoot,r.binding,r.revision,r.action,r.operationDigest,r.expires]);
+}
 interface Incident {
+  sourceReview?: SourceReview;
   alert: FeishuAlertMessage;
   /** Primary approver, kept for older state files; approverOpenIds is authoritative when present. */
   ownerOpenId: string;
@@ -50,6 +67,8 @@ interface Incident {
   ruleClosure?: { runId: string; sourceMessageId: string; topicId: string; ruleId: string; revision: string; reason: string; error?: string };
   inputSource?: InputSource;
   closureProposal?: {
+    nativeReceipt?:true;
+    bodyDigest?:string;
     id: string; displayedAt?: number; displayedThrough?: number; displayMessageId?: string;
     confirmation?: { source: InputSource; runId: string; reason: string };
     actorId: string; sourceMessageId: string; sourceHash: string; runId: string; topicId: string; deliverySourceMessageId: string;
@@ -81,7 +100,11 @@ export interface FeishuAlertTransport {
   isAlertActive(chatId: string, rootId: string): Promise<boolean>;
   cancelAlertInvestigation?(chatId: string, rootId: string, excludeRunId?: string): Promise<void>;
   /** Read the actual human message, not a model-supplied quote or summary. */
-  readAlertUserMessage?(messageId: string): Promise<FeishuMessage | undefined>;
+  readAlertUserMessage?(messageId: string, strict?:boolean): Promise<FeishuMessage | undefined>;
+  sendCaseChoices?: FeishuBridge["sendCaseChoices"];
+  updateProposalCards?: FeishuBridge["updateProposalCards"];
+  alertInputState?(chatId:string, topic:string, source:string):Promise<string>;
+  pendingAlertPermission?: FeishuBridge["pendingAlertPermission"];
   readAlertDelivery?(chatId: string, topicId: string, sourceMessageId: string, runId: string): Promise<ChannelDeliveryRow | undefined>;
   setAlertMessageReaction?(messageId: string, emojiType: string, managed: string[]): Promise<string>;
   notifyAlertOwner?(chatId: string, rootId: string, recipientOpenIds: string[], text: string, sourceMessageId?: string, isCurrent?: () => boolean, version?: string, feedbackKey?: string): Promise<void | "queued">;
@@ -137,11 +160,14 @@ export class FeishuAlertMonitor {
   private running?: Promise<void>;
   private stopped = false;
   private readonly statusWrites = new Map<string, Promise<void>>();
+  private readonly reading = new Set<string>();
 
   constructor(private readonly options: {
     statePath: string;
     config: () => MonitorConfig | undefined;
     transport: FeishuAlertTransport;
+    reviewIdentity?: () => string | undefined;
+    wait?: (ms:number) => Promise<void>;
     hasActiveFollowup?: (chatId: string, rootId: string) => boolean;
     isMaintenance?: () => boolean;
     now?: () => number;
@@ -309,6 +335,7 @@ export class FeishuAlertMonitor {
           active++;
           if (current.awaitingReplyDispatch) this.updateIncident(incident.alert, (item) => { delete item.awaitingReplyDispatch; });
         }
+        else if (current.sourceReview?.state==="sent" && this.sourceCurrent(current,current.sourceReview)) continue;
         else if (!current.waitingBeforeReply
           && (incident.sourceMessageIds ?? [incident.alert.messageId]).some(rootId => this.options.hasActiveFollowup?.(incident.alert.chatId, rootId))) {
           continue; // Waiting followups retain their case state without consuming an investigation slot.
@@ -481,6 +508,176 @@ export class FeishuAlertMonitor {
     });
   }
 
+  private sourceRevision(row: Incident) {
+    return digest([row.alert.messageId,row.status,row.statusAt,row.lastSeen,row.reopenedAt,row.dismissal,
+      row.sourceMessageIds,row.closureProposal,row.inputSource?.ref,row.notificationSourceMessageId]);
+  }
+
+  private sourceCurrent(row: Incident, source: SourceReview) {
+    const {chatId, actorId} = source;
+    const group = this.options.config()?.groups.find(g=>g.chatId===chatId);
+    const live = this.options.reviewIdentity?.();
+    return !!group && group.enabled!==false && this.options.config()?.enabled!==false &&
+      !!live && !this.stopped && !this.options.isMaintenance?.() &&
+      approversOf(group).includes(actorId) && source.binding===digest([live,group]) &&
+      source.expires > (this.options.now??Date.now)() && source.revision===this.sourceRevision(row) &&
+      !row.dismissal && !["dismissed","resolved","no_action"].includes(row.status??"") &&
+      !this.options.hasActiveFollowup?.(chatId,row.alert.messageId);
+  }
+
+  private closureScope(chatId:string,actorId:string,ids:string[]) {
+    const group=this.store.read()[chatId]?.incidents;
+    if(!ids.length || ids.length>50 || new Set(ids).size!==ids.length)return;
+    const rows=ids.map(id=>group?.[id]);
+    if(rows.some(r=>!r || r.dismissal || TERMINAL_STATUSES.has(r.status!) ||
+        !this.currentApprovers(r).includes(actorId) || this.options.hasActiveFollowup?.(chatId,r.alert.messageId)))return;
+    return digest(rows.map(r=>[r!.alert.messageId,r!.fingerprint,r!.sourceMessageIds,r!.lastSeen,r!.reopenedAt]));
+  }
+
+  private async unstarted(source: SourceReview) {
+    const {chatId,actorId,topicId,messageId} = source;
+    const t = this.options.transport;
+    const people = await t.listManagedChatMembers?.(chatId);
+    if(!people?.some(p=>p.id===actorId) || !source.action)return false;
+    const op=source.action;
+    if(op.kind==="permission"){
+      const pending=await t.pendingAlertPermission?.(chatId,topicId);
+      return pending?.runId===op.runId && pending.requestId===op.requestId;
+    }
+    if(op.scope!==this.closureScope(chatId,actorId,op.targets))return false;
+    if(op.runId && op.delivery) {
+      // The investigating run is expected. A delivery is not a closure receipt.
+      const row=await t.readAlertDelivery?.(chatId,topicId,op.delivery,op.runId);
+      return row?.runId===op.runId && row.replyToMessageId===op.delivery && !!row.runSnapshot &&
+        ["running","waiting","succeeded"].includes(row.runSnapshot.status) &&
+        (!row.runSnapshot.sessionActiveRunId || row.runSnapshot.sessionActiveRunId===op.runId);
+    }
+    return await t.alertInputState?.(chatId,topicId,messageId)==="not_started";
+  }
+
+  private async offerSourceReview(incident: Incident, review: SourceReview, reason: string, content:string) {
+    const t = this.options.transport;
+    if (!review.body || !t.sendCaseChoices || !this.sourceCurrent(incident,review)) return;
+    const current = () => this.store.read()[review.chatId]?.incidents[incident.alert.messageId];
+    let reserved=false;
+    try {
+      if (!await this.unstarted(review)) return;
+      const row = current();
+      if (!row || !this.sourceCurrent(row,review)) return;
+      this.updateIncident(incident.alert,item=>{
+        const prior=item.sourceReview;
+        if (prior && ["checking","sent","claimed"].includes(prior.state) && this.sourceCurrent(item,prior)) return;
+        if (!this.sourceCurrent(item,review)) return;
+        item.sourceReview=review;
+        if (!item.replies.includes(review.messageId)) item.replies.push(review.messageId);
+        reserved=true;
+      });
+      if (!reserved) return;
+      const commands = ["核对原话","取消"].map(label=>({ label,
+        value:{kind:"work_action_v1" as const, token:"ar_"+randomBytes(24).toString("base64url")} }));
+      const sent = await t.sendCaseChoices(review.actorId, "告警原话复核", commands, {
+        kind:"choice", fields:[["事项","告警 " + digest([review.chatId,review.topicId]).slice(0,8)],
+          ["范围",review.action.kind==="permission"?"1 项运行权限":"人工结案 · "+review.action.targets.length+" 个案件"]],
+        sections:[["待核对的请求",content.slice(0,240)+(content.length>240?"…":"")],
+          ["确认后",reason+" 将重新核实原话和当前状态。只恢复待审请求，不会批准、执行或结案。"]],
+        deadline:review.expires,
+      });
+      if (sent.chatId===review.chatId || !/^oc_\w+$/.test(sent.chatId) || !/^om_\w+$/.test(sent.messageId)) return;
+      let active = false;
+      this.updateIncident(incident.alert, item=>{
+        const r=item.sourceReview;
+        if (r?.messageId!==review.messageId || r.state!=="checking" || !this.sourceCurrent(item,review)) return;
+        r.card = {...sent,accept:reviewToken(r,commands[0]!.value.token),cancel:reviewToken(r,commands[1]!.value.token)};
+        r.state="sent";
+        active=true;
+      });
+      if (!active) await t.updateProposalCards?.([sent.messageId],"事项已变化，复核卡失效。");
+      return active;
+    } catch {
+      this.options.log("告警复核卡的执行状态或投递结果未核实，未重发。");
+      return false;
+    } finally {
+      if (reserved && current()?.sourceReview?.state==="checking") this.updateIncident(incident.alert,item=>{
+        if(item.sourceReview?.messageId===review.messageId) item.sourceReview.state="invalid";
+      });
+    }
+  }
+
+  async handleSourceReview(event:{actor:string; chatId:string; messageId:string; value:unknown}) {
+    const parsed=CallbackSchema.safeParse(event.value);
+    if (!parsed.success || parsed.data.kind!=="work_action_v1" || !parsed.data.token.startsWith("ar_")) return;
+    const nonce=parsed.data.token;
+    let claimed: { alert:FeishuAlertMessage; source:SourceReview; approved:boolean } | undefined;
+    // Consume both buttons in one synchronous transition, before any channel I/O.
+    this.store.update(all=>{
+      for (const group of Object.values(all)) for (const row of Object.values(group.incidents)) {
+        const r=row.sourceReview, card=r?.card;
+        if (!r || r.state!=="sent" || !card || r.actorId!==event.actor || card.chatId!==event.chatId ||
+            card.messageId!==event.messageId) continue;
+        const token=reviewToken(r,nonce);
+        if(token!==card.accept && token!==card.cancel)continue;
+        const approved=card.accept===token;
+        r.state=approved?"claimed":"invalid";
+        claimed={alert:row.alert,source:r,approved};
+        return all;
+      }
+      return all;
+    });
+    if (!claimed) return;
+    const {alert,source,approved}=claimed;
+    const t=this.options.transport;
+    const eligible = (row:Incident|undefined) => row?.sourceReview?.messageId===source.messageId &&
+      row.sourceReview.state==="claimed" && this.sourceCurrent(row,source);
+    let result=approved ? "事项、权限或执行状态已变化，请核对原话题和执行记录。未再次提交。" : "已取消复核，未执行操作。";
+    let pending=false;
+    try {
+      if (!approved || !eligible(this.store.read()[source.chatId]?.incidents[alert.messageId]) || !await this.unstarted(source)) return;
+      const original=await checkOriginal(source,()=>t.readAlertUserMessage!(source.messageId,true),this.options.wait);
+      if (!original.native) { result=explanations[original.reason]+" 未登记授权或执行。"; return; }
+      if (!await this.unstarted(source)) return;
+      const action=source.action;
+      const native=original.native;
+      const version=userMessageVersion(native);
+      this.updateIncident(alert, row=>{
+        if (!eligible(row)) return;
+        if(action.kind==="closure" && action.scope!==this.closureScope(source.chatId,source.actorId,action.targets))return;
+        row.sourceReview!.state="pending";
+        row.inputSource={verifiedHuman:true,reviewOnly:true,ref:randomUUID(),actorId:source.actorId,
+          topicId:source.topicId,messageId:source.messageId,hash:version,receivedAt:(this.options.now??Date.now)()};
+        if(action.kind==="closure") {
+          const group=this.store.read()[source.chatId]!.incidents;
+          row.closureProposal={id:randomUUID(),actorId:source.actorId,sourceMessageId:source.messageId,
+            bodyDigest:source.body,...(!action.runId?{nativeReceipt:true}:{}),
+            sourceHash:version,runId:action.runId??"",topicId:source.topicId,deliverySourceMessageId:action.delivery??source.messageId,
+            targets:action.targets.map(id=>({id,sourceMessageId:id,reopenedAt:group[id]!.reopenedAt}))};
+        }
+        delete row.notificationName;
+        delete row.notificationOpenId;
+        delete row.notificationFeedback;
+        delete row.waitingBeforeReply;
+        delete row.awaitingReplyDispatch;
+        delete row.followupNoticeSource;
+        row.status="waiting"; row.statusAt=(this.options.now??Date.now)();
+        row.summary=action.kind==="permission"?"原话已核实。请核对待批步骤后在原话题用 /approve 或 /deny 决定。":
+          "原话已核实，请核对本话题的结案清单后另行确认。未执行操作或结案。";
+        row.notificationSourceMessageId=source.messageId;
+        pending=true;
+      });
+      if (!pending) return;
+      result=action.kind==="permission"?"已找回待批请求，请在原告警确认或拒绝。未自动批准。":
+        "原话已核实，已生成待确认结案清单。请在原告警核对，尚未结案。";
+      if(action.kind==="closure" && t.displayAlertClosure) await this.displayClosureProposal(source.chatId,alert.messageId);
+      await this.syncStatus(source.chatId,alert.messageId);
+    } catch {
+      result=pending?"已登记待审，群提醒送达未确认。":"无法确认原文或执行状态，请先核对记录。未再次提交。";
+      this.options.log(result);
+    } finally {
+      if (approved && !pending && this.store.read()[source.chatId]?.incidents[alert.messageId]?.sourceReview?.state==="claimed")
+        this.updateIncident(alert,row=>{ if(row.sourceReview?.messageId===source.messageId)row.sourceReview.state="invalid"; });
+      await t.updateProposalCards?.([event.messageId],result);
+    }
+  }
+
   private updateIncident(alert: FeishuAlertMessage, change: (incident: Incident) => void): void {
     this.store.update((all) => { change(all[alert.chatId]!.incidents[alert.messageId]!); return all; });
   }
@@ -490,6 +687,14 @@ export class FeishuAlertMonitor {
    * only approvers can authorize write actions, which the Agent learns from the tagged speaker identity.
    */
   async prepareReply(message: FeishuMessage, topicId: string | undefined): Promise<FeishuAlertReply | undefined> {
+    const key=JSON.stringify([message.chatId,message.messageId]);
+    if (this.reading.has(key)) return {allowed:false,topicId:topicId??message.messageId,instructions:""};
+    this.reading.add(key);
+    try { return await this.checkReply(message,topicId); }
+    finally { this.reading.delete(key); }
+  }
+
+  private async checkReply(message:FeishuMessage,topicId:string|undefined):Promise<FeishuAlertReply|undefined>{
     const incidents = this.store.read()[message.chatId]?.incidents ?? {};
     const incident = [message.rootId, topicId, message.replyToMessageId]
       .map((id) => id ? incidents[id] ?? Object.values(incidents).find((item) => item.sourceMessageIds?.includes(id) || item.replies.includes(id)) : undefined).find(Boolean);
@@ -511,19 +716,124 @@ export class FeishuAlertMonitor {
       return { allowed: false, topicId: replyTopicId, instructions: "",
         notice: "本告警的操作审批只认审批人的回复；你的意见已在话题里，需要执行时请审批人确认。" };
     }
-    if (["无需处理", "不用处理", "不需要处理", "不用再处理", "不用处理了", "这条无需处理", "这个无需处理", "这条不用处理", "这几条无需处理"].includes(decision)) {
+    const dismiss=isAlertDismissal(message.content);
+    const isInput=!message.content.trim().startsWith("/") || /^\/steer(?:\s|$)/iu.test(message.content.trim());
+    const now=(this.options.now??Date.now)();
+    const strict=!!this.options.reviewIdentity && (isApprover || dismiss);
+    const command=/^\/(?:approve|a|deny|d)(?:\s|$)/iu.test(message.content.trim());
+    let verified:FeishuMessage|undefined;
+    const visibleProposalId=incident.closureProposal?.displayedThrough!==undefined ? incident.closureProposal.id : undefined;
+    const {chatId,messageId,senderId}=message;
+    const expected={chatId,messageId,actorId:senderId,topicId:replyTopicId,nativeRoot:message.rootId,body:originalDigest(message)};
+    const group=this.options.config()?.groups.find(g=>g.chatId===chatId);
+    const installation=this.options.reviewIdentity?.();
+    const binding=digest([installation,group]);
+    const stopped=(notice?:string)=>({allowed:false,topicId:replyTopicId,instructions:"",notice});
+    if (incident.sourceReview?.messageId===messageId || (strict && incident.replies.includes(messageId)))return stopped();
+    const stop=(notice?:string)=>{
+      // A refused command must never become actionable if Feishu redelivers it later.
+      if(command && strict) this.updateIncident(incident.alert,item=>{
+        if(!item.replies.includes(messageId))item.replies.push(messageId);
+      });
+      return stopped(notice);
+    };
+    if (strict && message.rootId && !sourceRoots.includes(message.rootId) && !incident.replies.includes(message.rootId))
+      return stop(explanations.mismatch);
+    const bound=strict && !!group && group.enabled!==false && this.options.config()?.enabled!==false &&
+      !!installation && message.chatType==="group" && /^ou_\w+$/.test(senderId) && !!expected.body;
+    const existing=incident.sourceReview;
+    const awaiting=!!existing && ["checking","sent","claimed"].includes(existing.state) && existing.expires>now;
+    // Only actual commands can act at ingress. A normal turn gets a locator
+    // for this exact input; the closure handler must verify it before use.
+    const immediate=dismiss || command;
+    const active=this.options.transport;
+    let permission:Awaited<ReturnType<FeishuBridge["pendingAlertPermission"]>>;
+    if(command && bound) {
+      try { permission=await active.pendingAlertPermission?.(chatId,replyTopicId); }
+      catch { return stop("无法核实待批步骤，未执行审批。请核对当前运行记录。"); }
+    }
+    if(command && strict && !permission)return stop("未找到唯一待批的运行步骤，未执行审批。");
+    if(immediate && strict && (!bound || !active.readAlertUserMessage))return stop("无法核实这条操作的原始来源，未执行。");
+    const superseding=awaiting && isApprover && isInput && bound;
+    if (active.readAlertUserMessage && (immediate || superseding || (!this.options.reviewIdentity && isInput))) {
+      const result=await checkOriginal({...expected,content:message.content},
+        ()=>active.readAlertUserMessage!(messageId,strict),this.options.wait);
+      verified=result.native;
+      if(this.options.reviewIdentity){
+        const fresh=this.store.read()[chatId]?.incidents[incident.alert.messageId];
+        if (!fresh || this.sourceRevision(incident)!==this.sourceRevision(fresh) ||
+            binding!==digest([this.options.reviewIdentity(),this.options.config()?.groups.find(g=>g.chatId===chatId)]) ||
+            this.options.config()?.enabled===false || this.options.isMaintenance?.() || this.stopped)
+          return stop("话题或权限已更新，未继续处理这条旧回复。");
+      }
+      if(!verified && strict && immediate) {
+        const reason=result.reason!,notice=explanations[reason];
+        const targets=[incident.alert.messageId];
+        const scope=this.closureScope(chatId,senderId,targets);
+        const action:SourceReview["action"]|undefined=permission
+          ? {kind:"permission",runId:permission.runId,requestId:permission.requestId}
+          : scope && dismiss ? {kind:"closure",scope,targets} : undefined;
+        if(isApprover && action && reason!=="unknown" && !result.deferred && alertRecovery[reason].canConfirmScope &&
+          await this.offerSourceReview(incident,{...expected,revision:this.sourceRevision(incident),binding,state:"checking",
+            expires:now+limits.actionMs,action,operationDigest:digest([action,expected.body])},notice,
+            permission?"待决定的运行步骤："+permission.title.slice(0,160)+"。核对原话后仍需单独审批。":"仅停止本告警的跟进，不代表故障已修复。"))
+          return stop("原话暂未核实，已私聊发言人复核。未执行操作。");
+        return stop(notice+" 未执行操作，请先核对本话题的处理记录。");
+      }
+    }
+    if(command && permission && verified){
+      const {runId,requestId}=permission;
+      let allowed=false, changed=false;
+      // Commit the native ID and consume the matching review before handing
+      // this exact request to the runner. A failed/unknown handoff stays consumed.
+      this.updateIncident(incident.alert,item=>{
+        if(item.replies.includes(messageId))return;
+        item.replies.push(messageId);
+        const review=item.sourceReview;
+        if(review?.messageId!==existing?.messageId || review?.state!==existing?.state) {
+          changed=true;
+          return;
+        }
+        if(review?.action?.kind==="permission" && review.actorId===senderId &&
+            review.state==="pending" && review.expires>now) {
+          if(review.action.runId!==runId || review.action.requestId!==requestId) {
+            review.state="invalid";
+            changed=true;
+            return;
+          }
+          delete item.sourceReview;
+        } else if(awaiting) delete item.sourceReview;
+        allowed=true;
+      });
+      if(!allowed)return stopped(changed?"原待批步骤已变化，未批准新的请求。请先核对当前操作。":undefined);
+      if(awaiting && existing.card) void active.updateProposalCards?.([existing.card.messageId],"已收到更新的回复，旧复核卡已失效。")
+        .catch(()=>this.options.log("旧复核卡已失效，卡面未确认更新。"));
+      return {allowed:true,topicId:replyTopicId,instructions:"",permission:{runId,requestId}};
+    }
+    if (awaiting) {
+      if (!verified || !strict) return {allowed:true,topicId:replyTopicId,
+        instructions:"本告警正在复核审批人的原话。本条仅供答疑，不新增授权、不改变案件状态。"};
+      this.updateIncident(incident.alert,item=>{ if(item.sourceReview?.messageId===existing.messageId)delete item.sourceReview; });
+      if (existing.card) void active.updateProposalCards?.([existing.card.messageId],"已收到更新的回复，旧复核卡已失效。")
+        .catch(()=>this.options.log("旧复核卡已失效，卡面未确认更新。"));
+    }
+    if (dismiss) {
       return this.dismissIncident(incident, { ...message, rootId: replyTopicId }).then(() => ({ allowed: true, handled: true, topicId: replyTopicId, instructions: "" }));
     }
     const explicitRecheck = ["重新排查", "重新处理", "继续排查"].includes(decision);
     if (incident.dismissal && !explicitRecheck) {
       return { allowed: true, topicId: replyTopicId, instructions: `本告警已由${speaker}确认无需处理并结案。仅答复当前问题，不重新排查或改变状态；需要重新开启时请明确回复“重新排查”。` };
     }
-    const now = (this.options.now ?? Date.now)();
-    const isInput = !message.content.trim().startsWith("/") || /^\/steer(?:\s|$)/iu.test(message.content.trim());
     const source: InputSource | undefined = isInput ? { verifiedHuman: true, ref: randomUUID(), actorId: message.senderId,
       messageId: message.messageId, topicId: replyTopicId, receivedAt: now,
+      ...(bound && isApprover ? {proof:{body:expected.body!,binding,nativeRoot:expected.nativeRoot}} : {}),
       // Snapshot visibility before native reads/forwarding; a later receipt cannot upgrade this input.
-      ...(incident.closureProposal?.displayedThrough !== undefined ? { visibleProposalId: incident.closureProposal.id } : {}) } : undefined;
+      ...(visibleProposalId ? {visibleProposalId} : {}) } : undefined;
+    if (source && verified) {
+      source.hash=userMessageVersion(verified);
+      const created=Number((verified.raw as {create_time?:unknown}|undefined)?.create_time);
+      if (Number.isFinite(created)) source.createdAt=created;
+    }
     this.updateIncident(incident.alert, (item) => {
       if (!item.replies.includes(message.messageId)) item.replies.push(message.messageId);
       if (source) item.inputSource = source;
@@ -544,27 +854,22 @@ export class FeishuAlertMonitor {
         item.statusAt = now; item.active = true; item.awaitingReplyDispatch = true; delete item.ownerNotice;
       }
     });
-    if (source) {
-      const native = await this.options.transport.readAlertUserMessage?.(message.messageId).catch(() => undefined);
-      if (native?.messageId === message.messageId && native.chatId === message.chatId && native.senderId === message.senderId) {
-        source.hash = userMessageVersion(native);
-        source.createdAt = Number((native.raw as { create_time?: unknown } | undefined)?.create_time);
-        this.updateIncident(incident.alert, item => { if (item.inputSource?.ref === source.ref) item.inputSource = source; });
-      }
-    }
     const authority = isApprover
-      ? "【本次回复者：审批人（已核实身份）】本次回复可授予具体动作权限；已记录的流程级授权仍按其核实条件执行，超出两者范围时再 @ 审批人。"
+      ? "【本次回复者：审批人（已核实身份）】仅在核实原文后，本次回复可授予具体动作权限；已记录的流程级授权仍按其核实条件执行，超出两者范围时再 @ 审批人。"
       : "【本次回复者：群成员（非审批人）】正常回答其问题并采纳其提供的信息，但这条回复不构成新的写操作授权，也不能扩大既有授权；已记录流程级授权内的安全动作仍可执行，超出范围时用 fcb alert status waiting 原生 @ 审批人。";
     const proposal = this.store.read()[message.chatId]?.incidents[incident.alert.messageId]?.closureProposal;
     const confirmation = proposal
       ? `\n【后端待确认清单】${JSON.stringify({ proposalId: proposal.id, incidentIds: proposal.targets.map(item => item.id), displayed: proposal.displayedThrough !== undefined })}。结合本条真实发言判断同意、否定或改变范围；确认用confirm和proposalId，否定/改范围先cancel，普通补充不视为撤销。`
       : "";
-    const sourceInstruction = source?.hash
+    const sourceInstruction = source?.proof
+      ? "\n【本轮原生消息定位】"+JSON.stringify({sourceRef:source.ref,actorId:source.actorId,messageId:source.messageId})+
+        "。此引用仅定位原话，未授权任何修改。直接答疑或只读核查，无需对方重说。仅当确实要求人工结案，才把引用传给结案工具核验。原文未核实不得据此写入或审批。工具返回待核对时停止，不重试。"
+      : source?.hash
       ? `\n【本条原生输入来源】${JSON.stringify({ sourceRef: source.ref, actorId: source.actorId, messageId: source.messageId })}。人工结案工具必须显式携带这个sourceRef，只依据本条真实发言；旧请求不能换绑成后来消息。`
       : "\n本条消息尚未核实原始内容，只能回答或排查，不得人工结案。";
     return {
       allowed: true,
-      sourceRef: source?.hash ? source.ref : undefined,
+      sourceRef: source?.hash || source?.proof ? source.ref : undefined,
       topicId: replyTopicId,
       instructions: ALERT_INVESTIGATION_INSTRUCTIONS + this.runbookInstructions(incident.runbookPath) + this.reactionInstructions(incident) + "\n" + authority + confirmation + sourceInstruction,
     };
@@ -575,7 +880,8 @@ export class FeishuAlertMonitor {
     const incident = group[rootId] ?? Object.values(group).find(item => item.sourceMessageIds?.includes(rootId));
     if (!incident) return;
     this.updateIncident(incident.alert, item => {
-      if (sourceRef && item.inputSource?.ref === sourceRef && item.inputSource.hash && item.inputSource.topicId === rootId) {
+      if (sourceRef && item.inputSource?.ref === sourceRef && !item.inputSource.reviewOnly &&
+          (item.inputSource.hash || item.inputSource.proof) && item.inputSource.topicId === rootId) {
         item.inputSource.runId = runId;
       } else {
         item.inputSource = { ref: randomUUID(), actorId: "unknown", messageId: "", topicId: rootId,
@@ -781,15 +1087,68 @@ export class FeishuAlertMonitor {
     const invalidate = () => this.updateIncident(incident!.alert, item => { delete item.closureProposal; });
     if (incident && source && !this.currentApprovers(incident).includes(source.actorId)
       && current()?.closureProposal?.actorId === source.actorId) invalidate();
-    if (!incident || !source?.hash || !intent || intent.sourceRef !== source.ref || source.topicId !== rootId
-      || !this.currentApprovers(incident).includes(source.actorId)) throw new Error("人工结案需要本条已核实审批人输入的sourceRef，不能借旧Turn或他人的身份");
+    if (!incident || !source || !intent || source.reviewOnly || !source.verifiedHuman ||
+        intent.sourceRef !== source.ref || source.topicId !== rootId ||
+        !this.currentApprovers(incident).includes(source.actorId))
+      throw new Error("人工结案需要本条已核实审批人输入的sourceRef，不能借旧Turn或他人的身份");
     if (source.runId !== context.runId) {
+      if (source.proof && (source.messageId!==context.sourceMessageId || source.actorId!==context.actorId))
+        throw new Error("结案请求与本轮输入不匹配");
       const delivery = await this.options.transport.readAlertDelivery?.(chatId, rootId, source.messageId, context.runId);
       if (!delivery || delivery.runId !== context.runId) throw new Error("当前输入尚未绑定此任务，不能借其他任务的来源");
     }
+    let checked:FeishuMessage|undefined;
+    if (source.proof) {
+      const proof=source.proof;
+      const active=()=>{
+        const row=current();
+        const group=this.options.config()?.groups.find(g=>g.chatId===chatId);
+        const live=this.options.reviewIdentity?.();
+        return !!row && !row.dismissal && row.inputSource?.ref===source.ref && !row.inputSource.reviewOnly &&
+          row.sourceReview?.messageId!==source.messageId && !!group && group.enabled!==false &&
+          this.options.config()?.enabled!==false && approversOf(group).includes(source.actorId) &&
+          !this.options.isMaintenance?.() && !this.stopped && context.isCurrent?.()!==false &&
+          !!live && proof.binding===digest([live,group]);
+      };
+      if(!active())throw new Error("该消息已进入复核或来源已变化，未重复提请结案。");
+      const expected={chatId,topicId:rootId,actorId:source.actorId,messageId:source.messageId,body:proof.body,nativeRoot:proof.nativeRoot};
+      const result=await checkOriginal(expected,()=>this.options.transport.readAlertUserMessage!(source.messageId,true),this.options.wait);
+      if(!active())throw new Error("核对期间发生了新决定，未结案。");
+      if(!result.native) {
+        const code=result.reason!, reasonText=explanations[code];
+        const latest=current()!,existing=latest.closureProposal;
+        const targets=intent.mode==="propose"?intent.incidentIds??[incident.alert.messageId]:
+          intent.mode==="confirm" && existing && existing.id===intent.proposalId && existing.actorId===source.actorId &&
+            source.visibleProposalId===existing.id && existing.topicId===rootId && !intent.incidentIds
+            ? existing.targets.map(t=>t.id) :
+          intent.mode==="direct" && !intent.incidentIds && !intent.proposalId ? [incident.alert.messageId]:[];
+        const scope=targets.includes(incident.alert.messageId) && this.closureScope(chatId,source.actorId,targets);
+        if(!scope || code==="unknown" || result.deferred || !alertRecovery[code].canConfirmScope)
+          throw new Error(reasonText+" 未结案。");
+        const action={kind:"closure" as const,targets,scope,runId:context.runId,delivery:context.sourceMessageId};
+        const review:SourceReview={...expected,action,operationDigest:digest([action,reason,source.ref]),
+          binding:proof.binding,revision:this.sourceRevision(latest),expires:(this.options.now??Date.now)()+limits.actionMs,state:"checking"};
+        if(await this.offerSourceReview(latest,review,reasonText,"仅停止跟进，不代表业务已恢复。拟结案原因："+reason)){
+          return {status:"waiting",pending:true,incidentCount:targets.length};
+        }
+        throw new Error(reasonText+" 未能核实待审状态，未结案。");
+      }
+      checked=result.native;
+      const version=userMessageVersion(checked);
+      if(source.hash && source.hash!==version) throw new Error("原话版本已变化，未结案");
+      source.hash=version;
+      const created=Number((checked.raw as {create_time?:unknown}|undefined)?.create_time);
+      if(Number.isFinite(created))source.createdAt=created;
+      this.updateIncident(incident.alert,item=>{
+        if(item.inputSource?.ref!==source.ref || item.sourceReview?.messageId===source.messageId)throw new Error("复核状态已变化");
+        item.inputSource=source;
+      });
+    }
+    if(!source.hash)throw new Error("原消息没有有效内容凭据，未结案。");
     const validSource = async (input: InputSource) => {
-      const native = await this.options.transport.readAlertUserMessage?.(input.messageId);
+      const native = await this.options.transport.readAlertUserMessage?.(input.messageId,!!input.proof);
       if (!native || native.messageId !== input.messageId || native.chatId !== chatId || native.senderId !== input.actorId
+        || input.proof && originalDigest(native)!==input.proof.body
         || userMessageVersion(native) !== input.hash) {
         const pending = current()?.closureProposal;
         if (pending && (pending.sourceMessageId === input.messageId || pending.confirmation?.source.ref === input.ref)) invalidate();
@@ -797,7 +1156,7 @@ export class FeishuAlertMonitor {
       }
       return native;
     };
-    const native = await validSource(source);
+    const native = checked ?? await validSource(source);
     const assertCurrent = () => {
       if (context.isCurrent?.() === false || current()?.inputSource?.ref !== source.ref
         || !this.options.config()?.groups.some(group => group.chatId === chatId && group.enabled !== false)
@@ -820,8 +1179,9 @@ export class FeishuAlertMonitor {
         || !source.createdAt || source.createdAt <= proposal.displayedThrough) {
         return { status: "waiting", pending: true, incidentCount: proposal.targets.length };
       }
-      const original = await this.options.transport.readAlertUserMessage?.(proposal.sourceMessageId);
+      const original = await this.options.transport.readAlertUserMessage?.(proposal.sourceMessageId,!!proposal.bodyDigest);
       if (!original || original.chatId !== chatId || original.senderId !== source.actorId
+        || original.messageId!==proposal.sourceMessageId || proposal.bodyDigest && originalDigest(original)!==proposal.bodyDigest
         || userMessageVersion(original) !== proposal.sourceHash) {
         this.updateIncident(incident.alert, item => { if (item.closureProposal?.id === proposal!.id) delete item.closureProposal; });
         throw new Error("原提案指令已变化，不能沿用旧确认");
@@ -844,7 +1204,7 @@ export class FeishuAlertMonitor {
     const counts = { incidentCount: targets.length, cardCount: targets.reduce((sum, item) => sum + (item.sourceMessageIds ?? [item.alert.messageId]).length, 0) };
     assertCurrent();
     if (mode === "propose") {
-      proposal = { id: randomUUID(), actorId: source.actorId, sourceMessageId: source.messageId, sourceHash: source.hash,
+      proposal = { id: randomUUID(), actorId: source.actorId, sourceMessageId: source.messageId, sourceHash: source.hash,bodyDigest:source.proof?.body,
         runId: context.runId, topicId: rootId, deliverySourceMessageId: context.sourceMessageId, subject: intent.subject, targets: targets.map(snapshotOf) };
       this.updateIncident(incident.alert, item => { item.closureProposal = proposal; });
       void this.setStatus(chatId, rootId, "waiting", reason, undefined, context.sourceMessageId)
@@ -856,8 +1216,11 @@ export class FeishuAlertMonitor {
       // Persist valid confirmation before checking overall answer delivery; a lagging ACK is technical pending.
       assertCurrent();
       this.updateIncident(incident.alert, item => { if (item.closureProposal?.id === proposal!.id) item.closureProposal.confirmation = { source, runId: context.runId, reason }; });
-      const delivery = await this.options.transport.readAlertDelivery?.(chatId, rootId, proposal!.deliverySourceMessageId, proposal!.runId);
-      if (delivery?.status !== "completed" || delivery.runSnapshot?.status !== "succeeded") return { status: "waiting", pending: true, ...counts };
+      // For a native shortcut the full post and server timestamp above are its delivery.
+      if(!(proposal!.nativeReceipt && !proposal!.runId && proposal!.bodyDigest && proposal!.displayMessageId)) {
+        const delivery = await this.options.transport.readAlertDelivery?.(chatId, rootId, proposal!.deliverySourceMessageId, proposal!.runId);
+        if (delivery?.status !== "completed" || delivery.runSnapshot?.status !== "succeeded") return { status: "waiting", pending: true, ...counts };
+      }
     }
     const before = targets.map(snapshotOf);
     await validSource(source);

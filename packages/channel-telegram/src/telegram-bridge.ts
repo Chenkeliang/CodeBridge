@@ -97,6 +97,7 @@ export class TelegramBridge {
   private offset = 0;
   private connectionHealthy = false;
   private botName?: string;
+  private authenticatedId?: string;
   private sessionIngress?: ChannelSessionIngress;
 
   constructor(private readonly options: TelegramBridgeOptions) {
@@ -115,6 +116,7 @@ export class TelegramBridge {
 
   get isConnected(): boolean { return this.connectionHealthy && Boolean(this.pollAbort && !this.pollAbort.signal.aborted); }
   get displayName(): string | undefined { return this.botName; }
+  get verifiedBotId(): string | undefined { return this.isConnected ? this.authenticatedId : undefined; }
   get hasPendingWork(): boolean { return this.activeReplies.size > 0; }
 
   updateConfig(config: AppConfig): void {
@@ -128,6 +130,9 @@ export class TelegramBridge {
 
   async connect(): Promise<void> {
     const me = await this.api.getMe();
+    this.authenticatedId = "is_bot" in me && me.is_bot === true && "id" in me &&
+      typeof me.id === "number" && Number.isSafeInteger(me.id) && me.id > 0 &&
+      this.config.telegram?.botToken.startsWith(me.id + ":") ? String(me.id) : undefined;
     this.botName = me.username ? `@${me.username}` : me.first_name;
     this.connectionHealthy = true;
     try {

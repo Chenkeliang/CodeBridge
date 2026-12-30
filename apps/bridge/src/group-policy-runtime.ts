@@ -1,4 +1,5 @@
 import { invocationInput, matchesRoles, clarifyRoles } from "./group-invocation.js";
+import { groupAssignmentBatch, type CaseQuery } from "./work-links.js";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -505,7 +506,7 @@ export class GroupPolicyRuntime {
   private readonly linked = new WeakMap<FeishuMessage, string>();
   private readonly candidates = new WeakMap<FeishuMessage, string[]>();
   private readonly conversations = new Map<string, { at: number; lines: GroupLine[] }>();
-  async routeOwner(m: FeishuMessage, topic: string) {
+  async routeOwner(m: FeishuMessage, topic: string, priorSource?: string, priorReply?: string) {
     if (!this.dir || m.senderKind !== "user" || !this.ctx.owner(m.senderId) || m.content.trim().startsWith("/"))
       return false;
     const dm = m.chatType === "p2p";
@@ -536,8 +537,17 @@ export class GroupPolicyRuntime {
       summary: rows[id]!.topic === topic ? rows[id]!.escalation?.summary : undefined,
     }));
     const recent = !dm && this.conversations.get(hash([m.chatId, topic]));
-    const { intent, ref } = await classifyOwner(this.ctx.infer, m, candidates, completed, quoted,
+    const { intent, ref, invalid } = await classifyOwner(this.ctx.infer, m, candidates, completed, quoted,
       recent && Date.now() - recent.at < 1800000 ? recent.lines : []);
+    // A direct owner question about an ordinary group reply belongs to the current conversation.
+    // Never use a quoted member as the actor, a guessed ticket, or a failed classification as permission.
+    if (!dm && !active && !quoted && !invalid && priorSource && m.replyToMessageId &&
+        (priorSource === m.replyToMessageId || priorReply === m.replyToMessageId) && m.mentionedBot &&
+        (intent === "investigate" || intent === "clarify" || intent === "chat") && this.ctx.owner(m.senderId)) {
+      if (!this.caseAssignment(m.chatId, [priorSource, topic])) return false;
+      this.routed.set(m, "clarify");
+      return true;
+    }
     if (!dm && intent === "takeover") {
       const preferred = ids[candidates.findIndex((x) => x.ref === ref)];
       this.candidates.set(m, preferred ? [preferred, ...ids.filter((id) => id !== preferred)] : ids);
@@ -662,48 +672,16 @@ export class GroupPolicyRuntime {
     if (!this.entries(p.chatId)) return this.access().groupCapabilities ?? {};
     return Object.fromEntries([...this.packages(p)].map(([k, v]) => [k, v.tool]));
   }
-  caseAssignment(chat:string, messageIds:string[]): import("./personal-followup.js").Assignment | undefined {
-    if (!this.dir || this.dir.grants.appId !== this.ctx.config().feishu.appId ||
-        !this.permittedChat(chat) || !this.entries(chat)) return;
-    const primary=messageIds[0];
-    if (!primary) return;
-    const anchors = new Set(messageIds.filter(Boolean));
-    const now=Date.now();
-    const states = new Set<import("./personal-followup.js").Assignment>();
-    for (const row of this.inspecting.values()) {
-      if (row.chat===chat && (anchors.has(row.source) || anchors.has(row.topic))) states.add("inspecting");
-    }
-    for (const row of Object.values(this.proposals.read())) {
-      if (row.chat!==chat || !(row.escalation || row.binding || row.accessReview)) continue;
-      const direct=anchors.has(row.source) || anchors.has(row.processing?.question??"") ||
-        anchors.has(row.escalation?.prior?.source??"") || row.escalation?.links?.some(id=>anchors.has(id));
-      const exact=primary===row.source || primary===row.processing?.question ||
-        primary===row.escalation?.prior?.source || row.escalation?.links?.includes(primary);
-      const card=anchors.has(row.postedId??"") || anchors.has(row.accessReview?.card?.messageId??"") ||
-        Object.keys(row.cards??{}).some(id=>anchors.has(id));
-      if (!direct && !anchors.has(row.topic) && !card) continue;
-      // A historical uncertainty still blocks its own source, not unrelated future turns.
-      if (!exact && !card && row.expires<=now && row.state!=="executing") continue;
-      if (row.state==="pending" && row.expires>now) {
-        if (row.escalation) states.add("active");
-        else if (row.accessReview) states.add(row.accessReview.dm?"accessPrivate":"access");
-        else if (row.binding?.confirm==="owner" ||
-          (row.binding?.confirm==="designated_approver" && row.binding.approvers?.some(id=>this.ctx.owner(id))))
-          states.add("approval");
-        else if (row.binding?.confirm==="requester") states.add("requester");
-        else states.add("other");
-      } else if (row.state==="executing") states.add(row.accessReview?"inspecting":"executing");
-      else if (row.state==="unknown" || row.processing?.countConflict) states.add("unknown");
-      else if (row.state==="verify_pending") states.add("verifying");
-      // A permission decision or another question in this thread cannot close this item.
-      else if (exact && row.state==="verified" && !row.accessReview && !row.caseId &&
-          ((row.escalation && !row.experience) || (row.binding && row.receipt)))
-        states.add(row.feedback && !row.feedbackDelivered?"delivery":"closed");
-    }
-    return (["unknown","approval","access","accessPrivate","delivery","verifying","executing","requester","other","active","inspecting","closed"] as const)
-      .find(state=>states.has(state));
+  caseAssignment(chat: string, messageIds: string[]) {
+    return this.caseAssignments([{ chat, messageIds }])[0];
   }
 
+  caseAssignments(queries: readonly CaseQuery[]) {
+    return groupAssignmentBatch(queries,
+      chat => !!this.dir && this.dir.grants.appId === this.ctx.config().feishu.appId &&
+        this.permittedChat(chat) && !!this.entries(chat),
+      () => this.proposals.read(), this.inspecting.values(), id => this.ctx.owner(id));
+  }
   followups(): FollowupRecord[] {
     if (!this.dir || this.dir.grants.appId !== this.ctx.config().feishu.appId) return [];
     const rows = this.proposals.read(), now = Date.now();
@@ -723,6 +701,16 @@ export class GroupPolicyRuntime {
       const manualClosure = closed && !row.experience;
       result.push({
         id, source: { chat: row.chat, message: nativeSource },
+        facts: {
+          owner: info?.owner ?? row.reviewOwner ?? (row.binding?.confirm === "requester" ? row.actor : undefined),
+          ownership: manualClosure ? "manual" : info && !info.owner ? "unassigned" : "held",
+          execution: expired || row.state === "failed" ? "failed" : row.state === "pending" ? "waiting" :
+            row.state === "executing" || row.state === "verify_pending" ? "running" : "ended",
+          factState: row.processing?.countConflict || row.state === "unknown" ? "unknown" :
+            row.state === "verify_pending" ? "verifying" : row.state === "pending" && !expired && !info ? "approval" :
+              row.state === "verified" && row.receipt && !row.accessReview && !info ? "verified" : "unverified",
+          stale: expired || previewExpired,
+        },
         handoff: info?.owner && notice && this.ctx.owner(info.owner)
           ? { chat:notice.chatId, message:notice.messageId, actor:info.owner } : undefined,
         event: {
@@ -2705,9 +2693,23 @@ export class GroupPolicyRuntime {
     });
   }
 
+  private currentGroupStatus(m: FeishuMessage, topic: string) {
+    const source = this.priorQuestion.get(m) ?? m.replyToMessageId ?? topic;
+    const state = this.caseAssignment(m.chatId, [source, topic]);
+    switch (state) {
+      case "unknown": case "verifying": case "delivery":
+        return "原操作仍需核对回执，请勿重复提交。";
+      case "approval": case "access": case "accessPrivate": case "requester":
+        return "这笔请求已有确认卡，等待指定确认人处理。";
+      case "executing": case "inspecting": case "active":
+        return "原请求正在跟进中，无需重复提交。";
+      case "closed": return "这笔请求已有处理记录，请查看原消息下的反馈。";
+      default: return "这条消息没有待接管的技术排查单。未执行任何操作。";
+    }
+  }
+
   private async takeover(r: Pending, text: string, message?: FeishuMessage) {
-    if (!this.ctx.owner(r.actor) || (!this.ctx.notifyCase && !this.ctx.privatePreview))
-      return "只有所有者本人可接管。";
+    if (!this.ctx.owner(r.actor)) return "只有所有者本人可接管。";
     const cmd = /^\/takeover(?:\s+([a-f0-9]{24}))?$/i.exec(text);
     if (!cmd && !/^(这笔我来查|这单我来查|深入排查一下|允许按方案处理)[。！! ]*$/.test(text))
       return "请在原话题使用 /takeover 升级单编号。";
@@ -2732,8 +2734,9 @@ export class GroupPolicyRuntime {
         matches.map(([id]) => id),
         "takeover",
       );
-    if (matches.length !== 1)
-      return message ? "请引用标有“已登记技术排查”的原消息，避免接错事项。" : "请核对原话题和唯一的升级单编号。";
+    if (!matches.length) return message ? this.currentGroupStatus(message, r.topic) : "未找到对应的待接管排查单。";
+    if (matches.length !== 1) return "有多笔待接管的排查，请引用对应消息或指定排查单编号。";
+    if (!this.ctx.notifyCase && !this.ctx.privatePreview) return "接管通知渠道暂时不可用，未变更负责人。";
     const [id, row] = matches[0]!;
     if (row.escalation!.owner) return "该升级单已被接管。";
     const details: { requester?: string; summary?: string } = {};
@@ -2923,7 +2926,11 @@ export class GroupPolicyRuntime {
     if (temporary) return this.temporaryRequest(m, r, native.text, members);
     if (intent === "takeover") return this.takeover(r, "/takeover", m);
     if (intent === "escalate") return this.escalate(r, [], m);
-    if (intent && intent !== "group_run") return "请在原话题说明是否要接管排查，具体方案请在私聊确认。";
+    if (intent && intent !== "group_run") {
+      const cases = caseOptions(this.proposals.read(), m, topic);
+      if (cases.length) return "当前有待接管的技术排查。你要接手这次排查吗？";
+      return this.currentGroupStatus(m, topic);
+    }
     if (special && !intent) {
       if (!caseCommand.test(native.text)) return "请核对原始指令。";
       if (/^\/escalate(?:\s|$)/i.test(native.text)) {

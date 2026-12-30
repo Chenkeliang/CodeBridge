@@ -1782,6 +1782,40 @@ export class SqliteEventStore {
     return rows.map(toRun);
   }
 
+  /** Read model only. Do not decode private turn bodies just to order a session's runs. */
+  attentionRuns() {
+    // Rank before filtering failures: a later success, cancellation or queued run hides an earlier failure.
+    return this.database.prepare(`
+      WITH ranked AS (
+        SELECT r.rowid AS row_num, r.status,
+               ROW_NUMBER() OVER (PARTITION BY r.session_id ORDER BY
+                 COALESCE(t.queue_position, 0) DESC, r.created_at DESC, r.rowid ASC) AS ordinal
+          FROM runs r LEFT JOIN session_turns t ON t.turn_id = r.turn_id
+         WHERE r.session_id IS NOT NULL
+           AND r.status IN ('queued','running','waiting','failed','interrupted','succeeded','cancelled')
+      )
+      SELECT r.id, r.session_id AS sessionId, r.status, r.created_at AS createdAt, r.updated_at AS updatedAt,
+             r.terminal_reason AS terminalReason, r.replay_safety AS replaySafety, ranked.ordinal
+        FROM ranked JOIN runs r ON r.rowid = ranked.row_num
+       WHERE ranked.status IN ('running','waiting')
+          OR (ranked.ordinal = 1 AND ranked.status IN ('failed','interrupted'))
+    `).all() as Array<Pick<Run, "id" | "status" | "createdAt" | "updatedAt" | "terminalReason" | "replaySafety">
+      & { sessionId: string; ordinal: number }>;
+  }
+
+  attentionQueues() {
+    const rows = this.database.prepare(`
+      SELECT sr.session_id AS sessionId, sr.active_run_id AS activeRunId,
+             sr.queue_state AS queueState, sr.queue_pause_reason AS queuePauseReason,
+             CASE WHEN sr.queue_state='paused' THEN
+               (SELECT count(*) FROM session_turns t WHERE t.session_id=sr.session_id AND t.status='queued')
+               + EXISTS(SELECT 1 FROM runs r WHERE r.id=sr.active_run_id AND r.status='queued')
+             ELSE 0 END AS queued
+        FROM session_runtime sr WHERE sr.active_run_id IS NOT NULL OR sr.queue_state='paused'
+    `).all() as Array<Pick<SessionRuntime, "sessionId" | "activeRunId" | "queueState" | "queuePauseReason"> & { queued: number }>;
+    return new Map(rows.map(row => [row.sessionId, row]));
+  }
+
   listRunsByStatus(statuses: RunStatus[]): Run[] {
     if (!statuses.length) return [];
     const placeholders = statuses.map(() => "?").join(", ");

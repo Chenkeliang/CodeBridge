@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { defaultConfig, type AppConfig, type PersonalItem, type AlertIncidentView } from "@codebridge/core";
 import { assignedCase, type Assignment } from "./personal-followup.js";
+import { personalAssignments } from "./work-links.js";
 import { Hono } from "hono";
 import { registerPersonalAssistant } from "./personal-api.js";
 import { isRetiredReview, PersonalAssistant } from "./personal-assistant.js";
@@ -20,7 +21,8 @@ function message(id:string, text:string, who="ou_peer", extra: Record<string,unk
   return {message_id:"om_"+id,chat_id:"oc_demo",chat_name:"工作讨论",chat_type:"group",msg_type:"text",
     sender:{id:who,name:who===owner?"我":"同事"},content:text,create_time:Date.now()-30000,...extra};
 }
-function fixture(assignment?:(source:import("./personal-sources.js").Source,owner:string)=>Assignment|undefined) {
+function fixture(assignment?:(source:import("./personal-sources.js").Source,owner:string)=>Assignment|undefined,
+  scanAssignments?:ReturnType<typeof personalAssignments>["scanAssignments"]) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(),"cb-personal-"));
   let config:AppConfig=defaultConfig();
   config.feishu.appId="cli_demo";
@@ -63,7 +65,7 @@ function fixture(assignment?:(source:import("./personal-sources.js").Source,owne
     value:channel.sendCaseChoices.mock.calls[n]![2].find(x=>x.label===label)!.value});
   const work={prepare:true,reviewCards:true,quietStart:0,quietEnd:0,digestHour:null,followMinutes:60,checks:[{pin,botReply:false}]};
   const create=()=>{
-    const service=new PersonalAssistant({dataDir,store,assignment,isOwner:x=>x===owner,maintenance:()=>false,
+    const service=new PersonalAssistant({dataDir,store,assignment,scanAssignments,isOwner:x=>x===owner,maintenance:()=>false,
       channel:()=>channel,checks,
       catalog:{listSessions:()=>[]},workItems:{listContextTurns:context},infer,
       transport:()=>({personalCanReply,personalAccount,personalPage,personalReply})});
@@ -83,6 +85,24 @@ function fixture(assignment?:(source:import("./personal-sources.js").Source,owne
 }
 
 describe("Personal work inbox",()=>{
+  it("uses one fresh group snapshot per scan and never reuses it for a send", async()=>{
+    let claimed=false;
+    const cases=vi.fn<Parameters<typeof personalAssignments>[0]["caseAssignments"]>(
+      rows=>rows.map(()=>claimed?"executing":undefined));
+    const alerts=vi.fn(()=>[]), tasks=vi.fn(()=>()=>false);
+    const probe=personalAssignments({caseAssignments:cases},alerts,tasks);
+    const f=fixture(probe.assignment,probe.scanAssignments);
+    f.records.push(message("next",question,"ou_peer",{mentions:[{id:owner}]}));
+    const items=await f.enable();
+    expect(cases.mock.calls.some(([queries])=>queries.length===2)).toBe(true);
+    expect(alerts).toHaveBeenCalledTimes(1);
+    expect(tasks).toHaveBeenCalledTimes(1);
+    const {item,approval}=await f.draft(items[0]!);
+    claimed=true;
+    await expect(f.assistant.send(item.id,item.revision,approval!.token,item.draft!)).rejects.toThrow("已有人跟进");
+    expect(cases.mock.calls.at(-1)?.[0]).toHaveLength(1);
+    expect(f.personalReply).not.toHaveBeenCalled();
+  });
   it("reports active synchronization to the maintenance barrier even before a model starts",async()=>{
     const f=fixture();
     await f.enable();
@@ -709,10 +729,13 @@ describe("Personal work inbox",()=>{
     await vi.waitFor(()=>expect(f.personalReply).toHaveBeenCalledTimes(1));
     const next=f.create(), unresolved=next.snapshot().items[0]!;
     expect(unresolved.status).toBe("unknown");
+    expect(next.followups()[0]?.facts?.factState).toBe("unknown");
+    expect(f.assistant.followups()[0]?.facts?.execution).toBe("running");
     expect((await next.review(item.id,unresolved.revision)).item.status).toBe("unknown");
     await expect(next.send(item.id,item.revision,approval!.token,fact)).rejects.toThrow();
     complete({message_id:"om_result",chat_id:"oc_demo"});
     expect((await sending).status).toBe("sent");
+    expect(f.assistant.followups()[0]?.facts).toMatchObject({execution:"ended",factState:"unverified"});
     expect(f.personalReply).toHaveBeenCalledTimes(1);
   });
   it("continues a filtered Feishu search without trusting other notices or bad cursors",async()=>{
@@ -951,5 +974,291 @@ describe("Personal work inbox",()=>{
     }
     expect((await app.request(endpoint,{method:"POST",headers,body:'{"action":"send","id":"x"}'})).status).toBe(400);
     expect(f.personalPage).not.toHaveBeenCalled();
+  });
+});
+
+describe("private daily work card",()=>{
+  const start=(assignment?:Parameters<typeof fixture>[0])=>{
+    vi.useFakeTimers({toFake:["Date"]});
+    vi.setSystemTime(new Date(2026,3,7,10,0));
+    const f=fixture(assignment);
+    const workCard=vi.fn<NonNullable<AssistantChannel["workCard"]>>().mockResolvedValue({chatId:"oc_owner",messageId:"om_center"});
+    Object.assign(f.channel,{workCard});
+    const work={...f.work,prepare:false,draftOnly:true,digestHour:8};
+    const latest=()=>workCard.mock.calls.at(-1)![1];
+    const click=(label:string)=>({actor:owner,chatId:"oc_owner",messageId:"om_center",
+      value:latest().buttons.find(b=>b.label===label)!.value});
+    return {...f,work,workCard,latest,click};
+  };
+  it("merges 28/1/3/1/1 into one private card, refreshes in place and rolls over at midnight",async()=>{
+    const f=start();
+    let serial=0;
+    const add=(n:number)=>{for(let i=0;i<n;i++)f.tasks.push({guid:"task"+(++serial),summary:"任务 "+serial,completed:false});};
+    add(27);await f.enable({work:f.work});
+    expect(f.latest().count).toBe(28);
+    for(const n of [1,3,1,1]) {add(n);vi.setSystemTime(Date.now()+60_000);await f.assistant.refresh();}
+    expect(f.workCard).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now()+26*60_000);
+    await f.assistant.refresh();
+    expect(f.workCard).toHaveBeenCalledTimes(2);expect(f.latest().count).toBe(34);
+    expect(f.workCard.mock.calls[1]![2]).toMatchObject({messageId:"om_center",chatId:"oc_owner"});
+    await f.assistant.handleWorkCard(f.click("下一页"));
+    expect(f.latest().page).toBe(2);
+    const old=f.click("查看 1");
+    vi.setSystemTime(Date.now()+86400_000);
+    await f.assistant.handleWorkCard(old);
+    expect(f.workCard).toHaveBeenCalledTimes(3);
+    await f.assistant.refresh();
+    expect(f.workCard.mock.calls.filter(call=>!call[2])).toHaveLength(2);
+    expect(f.channel.sendCaseNotice).not.toHaveBeenCalled();
+  });
+  it.each(["已处理","忽略","稍后 30 分钟"])("applies %s only once across restarts, never sends",async label=>{
+    const f=start();
+    const [initial]=await f.enable({work:f.work});
+    const view=f.click("查看 1");
+    expect(view.value.kind).toBe("work_view_v1");
+    await f.assistant.handleWorkCard(view);
+    expect(f.latest().buttons.map(b=>b.label)).not.toContain("发送");
+    const event=f.click(label);
+    expect(event.value.kind).toBe("work_action_v1");
+    const before=f.workCard.mock.calls.length;
+    for(const change of [{actor:"ou_other"},{chatId:"oc_group"},{messageId:"om_wrong"},
+      {value:{...event.value,kind:"work_view_v1"}},{value:{...event.value,approve:true}}])
+      await f.assistant.handleWorkCard({...event,...change});
+    expect(f.workCard).toHaveBeenCalledTimes(before);
+    f.assistant.close();
+    const app=f.create();
+    await Promise.all([app.handleWorkCard(event),app.handleWorkCard(event)]);
+    const [row]=app.snapshot().items;
+    expect(row!.revision).toBe(initial!.revision+1);
+    expect(row!.status).toBe(label==="已处理"?"handled":label==="忽略"?"dismissed":"open");
+    if(label.startsWith("稍后")){
+      expect(row!.remindAt).toBe(Date.now()+1800_000);
+      vi.setSystemTime(Date.now()+1800_000);await app.refresh();
+      expect(f.latest().count).toBe(1);
+    }
+    expect(f.personalReply).not.toHaveBeenCalled();
+    expect(f.channel.replyAsPersonalAssistant).not.toHaveBeenCalled();
+  });
+  it("never applies an old card over a newer Web decision or a changed consent",async()=>{
+    const f=start();const [row]=await f.enable({work:f.work});
+    await f.assistant.handleWorkCard(f.click("查看 1"));
+    const action=f.click("忽略");
+    f.assistant.decide(row!.id,row!.revision,"handled");
+    await f.assistant.handleWorkCard(action);
+    expect(f.assistant.snapshot().items[0]!.status).toBe("handled");
+    const before=f.workCard.mock.calls.length;
+    f.store.update(c=>({...c,personalAssistant:{...c.personalAssistant!,enabled:false}}));
+    await f.assistant.handleWorkCard(action);
+    expect(f.workCard).toHaveBeenCalledTimes(before);
+  });
+  it("keeps the daily page anonymous, renders details only after a view and never treats a quote as an edit",async()=>{
+    const f=start();
+    await f.enable({work:{...f.work,digestHour:null}});
+    const first=f.latest();
+    expect(JSON.stringify(first)).not.toContain(question);
+    expect(first.buttons.every(b=>b.value.kind==="work_view_v1")).toBe(true);
+    const event=f.click("查看 1");
+    expect(event.value.token).toMatch(/^pc_[A-Za-z0-9_-]{32}$/);
+    await f.assistant.handleWorkCard(event);
+    expect(JSON.stringify(f.latest())).toContain(question);
+    expect(await f.assistant.editFromQuote({messageId:"om_edit_center",chatId:"oc_owner",chatType:"p2p",senderId:owner,
+      senderKind:"user",rawContentType:"text",replyToMessageId:"om_center",content:"同意"})).toBe(true);
+    expect(f.channel.sendCaseChoices).not.toHaveBeenCalled();
+    expect(f.personalReply).not.toHaveBeenCalled();
+  });
+  it("hides local actions when group work starts after the detail was shown",async()=>{
+    let assignment:Assignment|undefined;
+    const f=start(()=>assignment);
+    await f.enable({work:f.work});
+    await f.assistant.handleWorkCard(f.click("查看 1"));
+    const event=f.click("已处理");
+    assignment="approval";
+    await f.assistant.handleWorkCard(event);
+    expect(f.assistant.snapshot().items[0]!.status).toBe("open");
+    expect(f.latest().buttons.every(b=>b.value.kind==="work_view_v1")).toBe(true);
+    expect(JSON.stringify(f.latest())).toContain("原审批卡");
+    expect(f.channel.sendCaseChoices).not.toHaveBeenCalled();
+  });
+  it("leaves personal review cards independent of the daily list in draft-only mode",async()=>{
+    const f=start();const [row]=await f.enable({work:f.work});
+    const draft=await f.draft(row!);
+    await f.assistant.requestCard(row!.id,draft.item.revision);
+    expect(f.channel.sendCaseChoices).toHaveBeenCalledOnce();
+    const privateChoices=f.channel.sendCaseChoices.mock.calls[0]![2];
+    expect(privateChoices.every(b=>b.value.kind==="personal_review")).toBe(true);
+    expect(privateChoices.some(b=>b.label.includes("发送"))).toBe(false);
+    await f.assistant.handleWorkCard(f.click("查看 1"));
+    expect(f.latest().buttons.every(b=>b.value.kind==="work_view_v1")).toBe(true);
+    expect(f.channel.updateProposalCards).not.toHaveBeenCalled();
+    expect(f.personalReply).not.toHaveBeenCalled();
+  });
+  it("expires detail actions and invalidates the old settings generation",async()=>{
+    const f=start();const [row]=await f.enable({work:f.work});
+    await f.assistant.handleWorkCard(f.click("查看 1"));
+    const event=f.click("已处理");
+    vi.setSystemTime(Date.now()+300001);
+    await f.assistant.handleWorkCard(event);
+    expect(f.latest().note).toContain("过期");
+    const current=f.click("忽略");
+    f.store.update(c=>({...c,personalAssistant:{...c.personalAssistant!,model:"test/other"}}));
+    await f.assistant.handleWorkCard(current);
+    expect(f.assistant.snapshot().items[0]!.revision).toBe(row!.revision);
+  });
+  it("recovers a failed update by patching the known message and never repeats a local decision",async()=>{
+    const f=start();const [row]=await f.enable({work:f.work});
+    await f.assistant.handleWorkCard(f.click("查看 1"));
+    const event=f.click("已处理");
+    f.workCard.mockRejectedValueOnce(Error("timeout"));
+    await expect(f.assistant.handleWorkCard(event)).rejects.toThrow("timeout");
+    const next=f.create();
+    await next.handleWorkCard(event);
+    expect(next.snapshot().items[0]!.revision).toBe(row!.revision+1);
+    vi.setSystemTime(Date.now()+61000);
+    await next.refresh();
+    expect(f.workCard.mock.calls.filter(c=>!c[2])).toHaveLength(1);
+    expect(f.latest().count).toBe(0);
+    expect(f.workCard.mock.calls.at(-1)![2]?.messageId).toBe("om_center");
+  });
+  it("does not send details to a changed account while checking access",async()=>{
+    const f=start();await f.enable({work:f.work});
+    f.personalAccount.mockImplementationOnce(async()=>{
+      f.store.update(c=>({...c,feishu:{...c.feishu,appId:"cli_switched"}}));
+      return "本人";
+    });
+    await expect(f.assistant.handleWorkCard(f.click("查看 1"))).rejects.toThrow();
+    expect(f.workCard).toHaveBeenCalledOnce();
+  });
+
+  it("accepts a fast click on a patched detail before its acknowledgement and ignores the late receipt",async()=>{
+    const f=start();await f.enable({work:f.work});
+    let ack!:()=>void,ready!:()=>void;
+    const visible=new Promise<void>(ok=>{ready=ok;});
+    f.workCard.mockImplementationOnce(async()=>{
+      await new Promise<void>(ok=>{ack=ok;ready();});
+      return {messageId:"om_center",chatId:"oc_owner"};
+    });
+    const first=f.assistant.handleWorkCard(f.click("查看 1"));
+    await visible;
+    const fast=f.click("已处理");
+    const restarted=f.create();
+    await restarted.handleWorkCard(fast);
+    const beforeAck=restarted.snapshot().items[0]!.status;
+    ack();await first;
+    expect(beforeAck).toBe("handled");
+    await restarted.handleWorkCard(fast);
+    expect(restarted.snapshot().items[0]!.status).toBe("handled");
+    expect(f.workCard).toHaveBeenCalledTimes(3);
+    await restarted.handleWorkCard(f.click("刷新"));
+    expect(f.latest().count).toBe(0);
+  });
+  it("lets an old page recover immediately after a lost patch but never revives its old decisions",async()=>{
+    const f=start();await f.enable({work:f.work});
+    await f.assistant.handleWorkCard(f.click("查看 1"));
+    const old=f.click("忽略"),back=f.click("返回清单");
+    f.workCard.mockRejectedValueOnce(Error("uncertain"));
+    await expect(f.assistant.handleWorkCard(back)).rejects.toThrow("uncertain");
+    const restarted=f.create();
+    await restarted.handleWorkCard(old);
+    expect(restarted.snapshot().items[0]!.status).toBe("open");
+    await restarted.handleWorkCard(back);
+    expect(f.workCard).toHaveBeenCalledTimes(4);
+    expect(f.latest().buttons.some(b=>b.label==="查看 1")).toBe(true);
+    await restarted.handleWorkCard(old);
+    expect(restarted.snapshot().items[0]!.status).toBe("open");
+  });
+  it("patches the summary at its configured hour even when the daily card was just opened",async()=>{
+    const f=start();
+    vi.setSystemTime(new Date(2026,3,7,9,55));
+    await f.enable({work:{...f.work,digestHour:10}});
+    expect(f.latest().summary).toBeUndefined();
+    vi.setSystemTime(new Date(2026,3,7,10,0));
+    await f.assistant.refresh();
+    expect(f.latest().summary).toContain("今日已核查");
+    expect(f.workCard.mock.calls.filter(c=>!c[2])).toHaveLength(1);
+  });
+  it("binds a click that overlaps the previous PATCH acknowledgement during identity verification",async()=>{
+    const f=start();await f.enable({work:f.work});
+    let ack!:()=>void,visible!:()=>void,verify!:()=>void,reading!:()=>void;
+    const ready=new Promise<void>(ok=>{visible=ok;});
+    const checking=new Promise<void>(ok=>{reading=ok;});
+    f.workCard.mockImplementationOnce(async()=>{
+      await new Promise<void>(ok=>{ack=ok;visible();});
+      return {messageId:"om_center",chatId:"oc_owner"};
+    });
+    const first=f.assistant.handleWorkCard(f.click("查看 1"));
+    await ready;
+    f.personalAccount.mockImplementationOnce(async()=>{
+      await new Promise<void>(ok=>{verify=ok;reading();});
+      return "本人";
+    });
+    const action=f.assistant.handleWorkCard(f.click("忽略"));
+    await checking;
+    ack();await first;
+    verify();await action;
+    expect(f.assistant.snapshot().items[0]!.status).toBe("dismissed");
+    expect(f.latest().count).toBe(0);
+  });
+  it("discards a click when the item is handled on Web during verification",async()=>{
+    const f=start();const [item]=await f.enable({work:f.work});
+    await f.assistant.handleWorkCard(f.click("查看 1"));
+    f.personalAccount.mockImplementationOnce(async()=>{
+      f.assistant.decide(item!.id,item!.revision,"handled");
+      return "本人";
+    });
+    await f.assistant.handleWorkCard(f.click("忽略"));
+    expect(f.assistant.snapshot().items[0]!.status).toBe("handled");
+    expect(f.latest().count).toBe(0);
+    expect(f.latest().note).toContain("未操作");
+  });
+  it.each([["稍后 30 分钟",30],["2 小时后",120],["明天此时",1440]] as const)(
+    "keeps the original %s deadline through refresh, restart and duplicate clicks",async(label,minutes)=>{
+      const f=start();
+      await f.enable({work:f.work});
+      await f.assistant.handleWorkCard(f.click("查看 1"));
+      const event=f.click(label);
+      expect(Object.keys(event.value).sort()).toEqual(["kind","token"]);
+      const dueAt=Date.now()+minutes*60_000;
+      await f.assistant.handleWorkCard({...event,value:{...event.value,minutes:5}});
+      expect(f.assistant.snapshot().items[0]!.remindAt).toBeUndefined();
+      await f.assistant.handleWorkCard(event);
+      expect(f.assistant.snapshot().items[0]!.remindAt).toBe(dueAt);
+      expect(f.latest().count).toBe(0);
+      f.assistant.close();
+      const next=f.create();
+      vi.setSystemTime(dueAt-60_000);
+      if(minutes!==1440)await next.handleWorkCard(f.click("刷新"));
+      await next.handleWorkCard(event);
+      expect(next.snapshot().items[0]!.remindAt).toBe(dueAt);
+      vi.setSystemTime(dueAt);
+      await next.refresh();
+      expect(f.latest().count).toBe(1);
+      expect(f.latest().entries[0]!.body).toContain("提醒到期");
+      const calls=f.workCard.mock.calls.length;
+      await next.refresh();
+      expect(f.workCard).toHaveBeenCalledTimes(calls);
+    });
+  it("does not postpone a reminder behind a more recent ordinary update",async()=>{
+    const f=start();await f.enable({work:f.work});
+    vi.setSystemTime(Date.now()+21*60_000);
+    await f.assistant.handleWorkCard(f.click("查看 1"));
+    await f.assistant.handleWorkCard(f.click("稍后 30 分钟"));
+    f.tasks.push({guid:"another",summary:"其他工作",completed:false});
+    vi.setSystemTime(Date.now()+10*60_000);
+    await f.assistant.refresh();
+    expect(f.latest().count).toBe(1);
+    vi.setSystemTime(Date.now()+20*60_000);
+    await f.assistant.refresh();
+    expect(f.latest().count).toBe(2);
+  });
+  it("does not recreate a card on uncertain transport or bypass quiet hours",async()=>{
+    const f=start();const work={...f.work,quietStart:8,quietEnd:11};
+    await f.enable({work});expect(f.workCard).not.toHaveBeenCalled();
+    vi.setSystemTime(new Date(2026,3,7,11,1));
+    f.workCard.mockRejectedValueOnce(Error("unknown"));
+    await f.assistant.refresh().catch(()=>undefined);
+    await f.create().refresh();
+    expect(f.workCard).toHaveBeenCalledTimes(1);
+    expect(f.channel.sendCaseNotice).not.toHaveBeenCalled();
   });
 });

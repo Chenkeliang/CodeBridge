@@ -1,13 +1,18 @@
 import { createHash } from "node:crypto";
-import type { AlertIncidentView, AppConfig, FollowupEvent, FollowupView } from "@codebridge/core";
+import type { AlertIncidentView, AppConfig, CoordinationV1, FollowupEvent, FollowupView } from "@codebridge/core";
 import type { SessionCatalogStore } from "@codebridge/session-catalog";
 import type { SqliteEventStore } from "@codebridge/work-items";
 import type { AgentTaskStore } from "./agent-task-store.js";
 import { followupSource } from "./task-followup.js";
+import { directoryRef, type Installation } from "./delivery-facts.js";
+
+type WorkRef = CoordinationV1.WorkRef;
+type Readers = { workItems: SqliteEventStore; catalog: SessionCatalogStore; tasks: AgentTaskStore };
 
 /** Only visible to the projection. Never serialize a raw source, actor, excerpt, or private card. */
 export type FollowupRecord = {
   id:string;
+  facts?: Pick<WorkRef, "execution" | "factState" | "ownership"> & { owner?: string; revision?: number; stale?: boolean };
   source?:{chat:string;message:string};
   handoff?:{chat:string;message:string;actor:string};
   event:FollowupEvent;
@@ -26,16 +31,16 @@ function allowed(config: AppConfig, chat:string) {
     [config.access?.allowedChats,config.feishu.policy?.groupAllowlist].every(list=>!list?.length || list.includes(chat));
 }
 
-/** Each domain remains authoritative. Correlate exact native messages only, never text, titles or clock proximity. */
-export function projectFollowups(input:FollowupInput, deps:{
-  workItems:SqliteEventStore; catalog:SessionCatalogStore; tasks:AgentTaskStore;
-}):FollowupView {
-  const {config,offset}=input, {workItems,catalog,tasks}=deps;
-  const records = [...input.records], issues = new Set(input.issues);
+function collectFollowups(input: FollowupInput, {workItems,catalog,tasks}: Readers, surface: "local" | "feishu") {
+  const {config}=input;
+  const records = input.records.filter(r => surface === "local" || r.event.kind !== "task");
+  const issues = new Set(input.issues);
   const aliases = new Map<string,string|false>();
   for (const alert of input.incidents) {
+    if (surface === "feishu" && config.feishu.alertMonitor?.enabled === false) continue;
     if (!allowed(config,alert.chatId) || !config.feishu.alertMonitor?.groups.some(group=>
-      group.chatId===alert.chatId && group.senderAppIds.includes(alert.senderAppId))) continue;
+      group.chatId===alert.chatId && (surface === "local" || group.enabled !== false) &&
+      group.senderAppIds.includes(alert.senderAppId))) continue;
     for (const message of alert.sourceMessageIds) {
       const key=JSON.stringify([alert.chatId,message]);
       aliases.set(key, aliases.has(key) && aliases.get(key)!==alert.id ? false : alert.id);
@@ -44,6 +49,12 @@ export function projectFollowups(input:FollowupInput, deps:{
     const settled=closed || ["resolved","no_action"].includes(alert.status);
     records.push({
       id:alert.id, source:{chat:alert.chatId,message:alert.id},
+      facts: {
+        execution: settled ? "ended" : alert.status==="investigating" ? "running" : alert.status==="blocked" ? "failed" : "waiting",
+        factState: !closed && alert.status==="no_action" ? "no_action" : "unverified",
+        ownership: closed ? "manual" : alert.responsibleOpenIds.length ? "held" : "unassigned",
+        owner: alert.responsibleOpenIds.length===1 ? alert.responsibleOpenIds[0] : undefined,
+      },
       event:{
         kind:"alert",title:"告警 · "+alert.repeatCount+" 次触发",
         at:Date.parse(alert.dismissal?.at??alert.lastSeenAt),
@@ -60,6 +71,7 @@ export function projectFollowups(input:FollowupInput, deps:{
   for (const task of tasks.list()) {
     if (task.lifecycle || (!task.followup && !task.watch && task.pendingReviewAttemptId===undefined)) continue;
     const follow=task.followup, target=task.target;
+    if (surface === "feishu" && target.channel !== "feishu") continue;
     if (target.channel==="feishu" && (!target.chatId || !allowed(config,target.chatId))) continue;
     const attempt=tasks.latestAttempt(task.id);
     const sessions:NonNullable<FollowupEvent["sessions"]>=[];
@@ -88,6 +100,13 @@ export function projectFollowups(input:FollowupInput, deps:{
     const uncertain=attempt?.outcomeUncertain || task.pendingReviewAttemptId!==undefined;
     records.push({
       id:task.id, source,
+      facts: {
+        execution: !attempt ? "waiting" : attempt.status==="running" || attempt.status==="waiting" ? attempt.status :
+          attempt.status==="queued" || attempt.status==="claimed" ? "queued" :
+            attempt.status==="failed" || attempt.status==="interrupted" ? "failed" : "ended",
+        factState: uncertain ? "unknown" : "unverified", ownership: "held", owner: task.agentId,
+        stale: !!follow?.origin.isGroup && !source,
+      },
       event:{
         kind:"task",title:task.name,owner:task.agentId,at:Date.parse(task.updatedAt),
         taskId:task.id,attemptId:attempt?.id,sessions,
@@ -106,6 +125,46 @@ export function projectFollowups(input:FollowupInput, deps:{
     });
   }
 
+  return { records, aliases, issues };
+}
+
+/** Private source facts. A topic or a collision is not proof that two operations are the same. */
+export function projectWorkLinks(input: FollowupInput, deps: Readers, account: Installation) {
+  const { config } = input;
+  const items: WorkRef[] = [];
+  if (account.provider !== "feishu" || account.slot !== "feishu" || account.status !== "active" || !account.botRef ||
+      account.installation !== directoryRef("feishu", new URL(config.feishu.domain).origin, config.feishu.appId)) {
+    return { items, issues: ["当前连接与事项来源不一致，请重新核对。"] };
+  }
+  const {records, aliases, issues} = collectFollowups(input, deps, "feishu");
+  const partition = directoryRef(account.installation, account.accountRef, account.generation);
+  for (const {id, source, event, facts} of records) {
+    if (source && !allowed(config, source.chat)) continue;
+    const alias = source && aliases.get(JSON.stringify([source.chat, source.message]));
+    const native = source && /^om_\w+$/.test(source.message) && alias !== false;
+    const sourceScope = directoryRef(partition, event.kind, source?.chat ?? "");
+    const sourceId = directoryRef(sourceScope, id);
+    const originRef = native ? directoryRef(partition, source.chat, alias ?? source.message) : sourceId;
+    const updatedAt = Number.isSafeInteger(event.at) && event.at >= 0 ? event.at : 0;
+    items.push({
+      workRef: directoryRef("work", originRef), originRef, sourceScope, sourceId,
+      sourceKind: event.kind === "case" || event.kind === "operation" ? "group" : event.kind,
+      // A read fingerprint, never a credential or a substitute for the original operation's revision.
+      sourceRevision: facts?.revision ?? parseInt(directoryRef(sourceId, updatedAt, JSON.stringify(facts)).slice(0, 13), 16),
+      ownerRef: facts?.owner ? directoryRef(partition, event.kind === "task" ? "agent" : "actor", facts.owner) : null,
+      relationKind: native ? "native" : source ? "possible" : "none",
+      execution: facts?.execution ?? "waiting", ownership: facts?.ownership ?? "unassigned",
+      factState: facts?.factState ?? "unverified", updatedAt,
+      freshness: !facts || facts.stale || issues.size || !updatedAt ? "stale" : "current",
+    });
+  }
+  return { items, issues: [...issues] };
+}
+
+/** The original local view keeps its stable keys, sort and 30-row page size. */
+export function projectFollowups(input: FollowupInput, deps: Readers): FollowupView {
+  const {config,offset}=input, {workItems,catalog}=deps;
+  const {records, aliases, issues}=collectFollowups(input,deps,"local");
   const groups=new Map<string,FollowupEvent[]>();
   for(const {id,source,handoff,event} of records) {
     if(source && !allowed(config,source.chat)) continue;
