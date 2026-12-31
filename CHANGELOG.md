@@ -2,6 +2,8 @@
 
 ## Unreleased — source after npm 0.1.0
 
+- Remove the unused group case classifier and its conversation cache. Case notices now point to `/takeover`. Private follow-ups still use the original case. The collaboration Runner accepts group protocol 2 only.
+
 - Allow trusted Feishu members to request use of the host agent for an individual topic or ordinary chat. Existing temporary grants migrate to ordinary chat only. Back up the group grant database before upgrading Bridge and Runner together.
 
 - Send ordinary Feishu group messages from the host owner directly to the current agent or alert thread. Use `/group-policy` for grants and `/takeover` for case handoff.

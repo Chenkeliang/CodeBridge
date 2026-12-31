@@ -118,7 +118,7 @@ export interface FeishuBridgeOptions {
   trustedAccess?: (message:FeishuMessage) => Promise<TemporaryAgentGrant|string>;
   onDeparture?: (chat: string, users: string[]) => void;
   groupCommand?: (msg: FeishuMessage) => boolean;
-  routeOwner?: (msg:FeishuMessage,topic:string,priorSource?:string,priorReply?:string)=>Promise<boolean>;
+  routeOwner?: (msg: FeishuMessage) => Promise<boolean>;
   collaborate?: (msg: FeishuMessage, topicId: string | undefined, prior?:string) => Promise<string | null>;
   onCollaborationReply?: (msg: FeishuMessage, result: { messageId: string; displayedThrough?: number }, reply: string) => void;
   config: AppConfig;
@@ -753,7 +753,7 @@ export class FeishuBridge {
     const parent = prior && (prior.source === msg.replyToMessageId || prior.reply === msg.replyToMessageId) ? prior : undefined;
     const natural = isDm && !restricted && !direct && collaboration && this.options.routeOwner && hostOwner &&
       !this.options.isMaintenance?.() &&
-      await this.options.routeOwner(msg,boundTopic??msg.messageId,parent?.source,parent?.reply);
+      await this.options.routeOwner(msg);
     if (!isDm && hostOwner && parent && topicId === parent.reply) topicId = parent.topic;
     if (restricted || ((direct || natural) && collaboration)) {
       topicId=boundTopic;

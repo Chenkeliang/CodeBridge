@@ -177,7 +177,7 @@ program
         active.permissions.set(sent.messageId,{...sent,requestId,yes,no});
       },
       groupCommand: m => groups.groupCommand(m),
-      routeOwner: (m,topic,source,reply)=>groups.routeOwner(m,topic,source,reply),
+      routeOwner: (m) => groups.routeOwner(m),
       proposalButtons: (m,reply)=>groups.buttons(m,reply),
       handleCard: event=>{
         const input = event.value as {kind?:unknown; token?:unknown} | undefined;

@@ -180,6 +180,10 @@ export type ReviewKey = { chat: string; actor: string; source: string; capabilit
   ({ kind: "access" } | { kind: "operation"; objectHash: string });
 export type ReviewRecord = ReviewKey & { state: string; expires: number; declinedAt?: number };
 
+export function reviewCoolingDown(declinedAt: number | undefined, now: number) {
+  return declinedAt !== undefined && now < declinedAt + 600_000;
+}
+
 export function checkReviewConflict(rows: Iterable<ReviewRecord>, request: ReviewKey, now: number) {
   let open = 0, pending = false, cooling = false;
   for (const row of rows) {
@@ -191,7 +195,7 @@ export function checkReviewConflict(rows: Iterable<ReviewRecord>, request: Revie
     if (row.capabilityId !== request.capabilityId || row.kind !== request.kind) continue;
     if (row.kind === "operation" && request.kind === "operation" && row.objectHash !== request.objectHash) continue;
     if (active) pending = true;
-    if (row.declinedAt !== undefined && now < row.declinedAt + 600_000) cooling = true;
+    if (reviewCoolingDown(row.declinedAt, now)) cooling = true;
   }
   if (pending) return "pending";
   if (cooling) return "cooldown";

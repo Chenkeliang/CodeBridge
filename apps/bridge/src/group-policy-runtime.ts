@@ -31,7 +31,7 @@ import { accessDelivery, matchesPin } from "./group-policy-eval.js";
 import { directReview } from "./group-direct-review.js";
 import { GroupDirectory, grantEntry, catalogCapability, type GroupGrantRecord } from "./group-grants.js";
 import { agentProfiles, planAgent } from "./group-agent.js";
-import { caseOptions, classifyOwner, hasAnchor, parseIntent, type GroupLine, type Intent } from "./case-router.js";
+import { caseOptions, classifyOwner, hasAnchor, parseIntent, type Intent } from "./case-router.js";
 import { scaffoldCase, testPackage } from "./case-draft.js";
 import { caseCredential, casePreview } from "./owner-plan.js";
 import type { CatalogItem } from "./catalog.js";
@@ -242,8 +242,7 @@ export function nativeBody(content: unknown, rawMentions: unknown) {
   return { text: body.text, mentions: mentions.sort((a, b) => a.key.localeCompare(b.key)) };
 }
 
-const caseCommand =
-  /^(?:\/(?:escalate|takeover|case)(?=\s|$)|(?:这笔我来查|这单我来查|深入排查一下|允许按方案处理)[。！! ]*$)/iu;
+const caseCommand = /^\/(?:escalate|takeover|case)(?=\s|$)/iu;
 const groupRun = /^\/group-run(?=\s|$)/iu;
 const temporaryIntent = /(?:临时|限时).{0,50}(?:开|授权|权限|能力|使用|个人\s*Agent|收回|撤销)|(?:收回|撤销|取消|关闭|授权|开通).{0,50}(?:临时|限时)/iu;
 
@@ -524,57 +523,23 @@ export class GroupPolicyRuntime {
   }
   private readonly routed = new WeakMap<FeishuMessage, Intent>();
   private readonly linked = new WeakMap<FeishuMessage, string>();
-  private readonly candidates = new WeakMap<FeishuMessage, string[]>();
-  private readonly conversations = new Map<string, { at: number; lines: GroupLine[] }>();
-  async routeOwner(m: FeishuMessage, topic: string, priorSource?: string, priorReply?: string) {
-    if (!this.dir || m.senderKind !== "user" || !this.ctx.owner(m.senderId) || m.content.trim().startsWith("/"))
-      return false;
-    const dm = m.chatType === "p2p";
-    if (!dm && !this.entries(m.chatId)) return false;
+  async routeOwner(m: FeishuMessage) {
+    if (m.chatType !== "p2p" || !this.dir || m.senderKind !== "user" ||
+        !this.ctx.owner(m.senderId) || m.content.trim().startsWith("/")) return false;
     const rows = this.proposals.read();
     const anchor = m.replyToMessageId || m.rootId;
-    // A different active specialist case must not capture a reply to the personal Agent's notice.
-    if (dm && Object.values(rows).some(({ escalation: e, state, expires }) =>
+    if (Object.values(rows).some(({ escalation: e, state, expires }) =>
       e?.owner === m.senderId && e.handoff === "owner_agent" &&
       (anchor ? e.links?.includes(anchor) : e.notice?.chatId === m.chatId && state === "pending" && expires > Date.now())
     )) return false;
     const quoted = hasAnchor(rows, m);
-    const ids = caseOptions(rows, m, topic);
-    const active = ids.length;
-    const completed = dm ? caseOptions(rows, m, topic, true).length : 0;
-    if (
-      dm &&
-      !active &&
-      !quoted &&
-      !completed &&
-      !Object.values(rows).some((r) =>
-        r.escalation?.owner === m.senderId && r.escalation.handoff !== "owner_agent" && r.state === "pending"
-      )
-    )
-      return false;
-    const candidates = ids.map((id, i) => ({
-      ref: "c" + (i + 1),
-      summary: rows[id]!.topic === topic ? rows[id]!.escalation?.summary : undefined,
-    }));
-    const recent = !dm && this.conversations.get(hash([m.chatId, topic]));
-    const { intent, ref, invalid } = await classifyOwner(this.ctx.infer, m, candidates, completed, quoted,
-      recent && Date.now() - recent.at < 1800000 ? recent.lines : []);
-    // A direct owner question about an ordinary group reply belongs to the current conversation.
-    // Never use a quoted member as the actor, a guessed ticket, or a failed classification as permission.
-    if (!dm && !active && !quoted && !invalid && priorSource && m.replyToMessageId &&
-        (priorSource === m.replyToMessageId || priorReply === m.replyToMessageId) && m.mentionedBot &&
-        (intent === "investigate" || intent === "clarify" || intent === "chat") && this.ctx.owner(m.senderId)) {
-      if (!this.caseAssignment(m.chatId, [priorSource, topic])) return false;
-      this.routed.set(m, "clarify");
-      return true;
-    }
-    if (!dm && intent === "takeover") {
-      const preferred = ids[candidates.findIndex((x) => x.ref === ref)];
-      this.candidates.set(m, preferred ? [preferred, ...ids.filter((id) => id !== preferred)] : ids);
-    }
-    if (!dm && active === 1 && quoted && (intent === "clarify" || intent === "chat"))
-      this.linked.set(m, ids[0]!);
-    if (intent === "chat" && !quoted && (dm || !active)) return false;
+    const active = caseOptions(rows, m).length;
+    const completed = caseOptions(rows, m, true).length;
+    if (!active && !quoted && !completed && !Object.values(rows).some(r =>
+      r.escalation?.owner === m.senderId && r.escalation.handoff !== "owner_agent" && r.state === "pending"
+    )) return false;
+    const intent = await classifyOwner(this.ctx.infer, m, active, completed, quoted);
+    if (intent === "chat" && !quoted) return false;
     this.routed.set(m, intent);
     return true;
   }
@@ -599,7 +564,7 @@ export class GroupPolicyRuntime {
   groupCommand(m: FeishuMessage) {
     if (m.chatType === "group" && requestProcessing.test(m.content.trim()) && this.entries(m.chatId)) return true;
     if (temporaryIntent.test(m.content)) return true;
-    if (caseCommand.test(m.content.trim())) return m.chatType === "group" || m.content.trim().startsWith("/");
+    if (caseCommand.test(m.content.trim())) return true;
     return (
       groupRun.test(m.content.trim()) ||
       ((policyIntent(m.content) || catalogQuestion(m.content)) && this.handles(m))
@@ -688,9 +653,9 @@ export class GroupPolicyRuntime {
     }
     return result;
   }
-  private tools(p: GroupPolicy) {
+  private tools(p: GroupPolicy, items?: ReadonlyMap<string, CatalogItem>) {
     if (!this.entries(p.chatId)) return this.access().groupCapabilities ?? {};
-    return Object.fromEntries([...this.packages(p)].map(([k, v]) => [k, v.tool]));
+    return Object.fromEntries([...(items ?? this.packages(p))].map(([k, v]) => [k, v.tool]));
   }
   caseAssignment(chat: string, messageIds: string[]) {
     return this.caseAssignments([{ chat, messageIds }])[0];
@@ -912,16 +877,16 @@ export class GroupPolicyRuntime {
   }
 
   private visibility(p: GroupPolicy) {
-    if (this.entries(p.chatId)) return new Set(this.packages(p).keys());
     if (!p.skills.length) return new Set<string>();
     if (!p.reviewedDigest || p.reviewedDigest !== groupReviewDigest(this.ctx.config(), this.ctx.dataDir, p))
       return new Set<string>();
     return legacyVisible(this.ctx.dataDir, p);
   }
 
-  private available(p: GroupPolicy, actor: string, visible = this.visibility(p)) {
+  private available(p: GroupPolicy, actor: string, visible?: Set<string>) {
     const g = this.entries(p.chatId);
     if (g) return this.dir!.effective(g, actor);
+    visible ??= this.visibility(p);
     const allowed = groupBindings(this.access(), p, actor);
 
     for (const id of allowed.keys()) if (!visible.has(id)) allowed.delete(id);
@@ -1004,16 +969,6 @@ export class GroupPolicyRuntime {
         if (prior.expires <= Date.now() || prior.scope === offer.scope) this.inspections.delete(id);
       if (this.inspections.size >= 200) this.inspections.delete(this.inspections.keys().next().value!);
       this.inspections.set(messageId, offer);
-    }
-    if (m.chatType === "group" && m.senderKind === "user" && this.entries(m.chatId) &&
-        !m.content.trim().startsWith("/") && !policyIntent(m.content)) {
-      const key = hash([m.chatId, this.topics.get(m) ?? m.threadId ?? m.rootId ?? m.messageId]);
-      const previous = this.conversations.get(key);
-      const lines = previous && Date.now() - previous.at < 1800000 ? previous.lines : [];
-      lines.push({ role: this.ctx.owner(m.senderId) ? "owner" : "member", text: m.content.slice(0, 600) },
-        { role: "assistant", text: reply.slice(0, 600) });
-      if (this.conversations.size >= 200) this.conversations.delete(this.conversations.keys().next().value!);
-      this.conversations.set(key, { at: Date.now(), lines: lines.slice(-12) });
     }
     const link = this.linked.get(m);
     if (link && messageId) this.link(link, messageId);
@@ -1303,7 +1258,8 @@ export class GroupPolicyRuntime {
           : phase !== "inspect"))
     )
       throw Error("Invalid case phase");
-    const tools = scoped ? { [b.id]: scoped.tool } : this.tools(p);
+    const packages = scoped ? undefined : this.packages(p);
+    const tools = scoped ? { [b.id]: scoped.tool } : this.tools(p, packages);
     const original = tools[b.id]!;
     const id = (phase === "verify" && original.verifyCapabilityId) || b.id;
     const t = tools[id]!;
@@ -1316,7 +1272,7 @@ export class GroupPolicyRuntime {
       (phase === "verify" && (!receipt || !r.key || !["unknown", "verify_pending"].includes(receipt.state)))
     )
       throw Error("invalid state");
-    const item = scoped ?? (this.entries(r.chat) ? this.packages(p).get(id) : undefined);
+    const item = scoped ?? packages?.get(id);
     const expected = item && catalogCapability(item).source;
     const decision = this.ctx.policy.evaluate(id, {
       phase,
@@ -2384,9 +2340,9 @@ export class GroupPolicyRuntime {
         const sent = await this.direct.alertOwner(id,this.proposals.read()[id]!,"有一笔问题需要技术排查").catch(()=>false);
         dir.catalog.audit(sent?"escalation_notified":"escalation_notice_failed",r.chat,{id});
         if (sent) return "已登记技术排查并通知负责人，后续结果会回复到本话题。";
-        return "已登记技术排查，未能核实负责人通知送达。负责人可在本话题回复“我来处理”。";
+        return "已登记技术排查，未能核实负责人通知送达。负责人可在本话题回复 /takeover。";
       }
-      return "已登记技术排查，负责人可以引用这条消息回复“我来处理”。";
+      return "已登记技术排查，负责人可以引用这条消息回复 /takeover。";
     }
     return "升级单 " + id + " 已登记，未执行修改。所有者可在原话题回复 /takeover " + id + " 接管排查。";
   }
@@ -2800,7 +2756,7 @@ export class GroupPolicyRuntime {
     )
       return unavailable;
     if (intent) {
-      const ids = caseOptions(this.proposals.read(), m, m.messageId, intent === "scaffold_draft");
+      const ids = caseOptions(this.proposals.read(), m, intent === "scaffold_draft");
       if (!ids.length) return "没有找到可用的对应事项，请引用原私聊消息。";
       if (intent !== "investigate" && intent !== "propose_fix" && intent !== "scaffold_draft")
         return "请说明要继续核查的内容，或告诉我需要拟定什么方案。";
@@ -2844,48 +2800,28 @@ export class GroupPolicyRuntime {
     });
   }
 
-  private currentGroupStatus(m: FeishuMessage, topic: string) {
-    const source = this.priorQuestion.get(m) ?? m.replyToMessageId ?? topic;
-    const state = this.caseAssignment(m.chatId, [source, topic]);
-    switch (state) {
-      case "unknown": case "verifying": case "delivery":
-        return "原操作仍需核对回执，请勿重复提交。";
-      case "approval": case "access": case "accessPrivate": case "requester":
-        return "这笔请求已有确认卡，等待指定确认人处理。";
-      case "executing": case "inspecting": case "active":
-        return "原请求正在跟进中，无需重复提交。";
-      case "closed": return "这笔请求已有处理记录，请查看原消息下的反馈。";
-      default: return "这条消息没有待接管的技术排查单。未执行任何操作。";
-    }
-  }
-
-  private async takeover(r: Pending, text: string, message?: FeishuMessage) {
+  private async takeover(r: Pending, text: string, parent?: string) {
     if (!this.ctx.owner(r.actor)) return "只有所有者本人可接管。";
     const cmd = /^\/takeover(?:\s+([a-f0-9]{24}))?$/i.exec(text);
-    if (!cmd && !/^(这笔我来查|这单我来查|深入排查一下|允许按方案处理)[。！! ]*$/.test(text))
-      return "请在原话题使用 /takeover 升级单编号。";
+    if (!cmd) return "请在原话题使用 /takeover 升级单编号。";
     const rows = this.proposals.read();
-    const targets = message ? caseOptions(rows, message, r.topic) : undefined;
-    const frozen = message && this.candidates.get(message);
-    if (frozen && (frozen.length !== targets?.length || frozen.some((id) => !targets.includes(id))))
-      return "待接管事项已变化，请引用要处理的那条消息。";
     const matches = Object.entries(rows).filter(
       ([id, x]) =>
         x.escalation &&
-        (targets ? targets.includes(id) : x.topic === r.topic) &&
+        x.topic === r.topic &&
         x.chat === r.chat &&
         x.state === "pending" &&
         x.expires > Date.now() &&
-        (!cmd?.[1] || cmd[1] === id),
+        (cmd[1] ? cmd[1] === id : !x.escalation.owner &&
+          (!parent || x.source === parent || x.escalation.links?.includes(parent))),
     );
-    if (frozen) matches.sort(([a], [b]) => frozen.indexOf(a) - frozen.indexOf(b));
     if (matches.length > 1 && this.ctx.chooseCase)
       return this.promptChoice(
         r,
         matches.map(([id]) => id),
         "takeover",
       );
-    if (!matches.length) return message ? this.currentGroupStatus(message, r.topic) : "未找到对应的待接管排查单。";
+    if (!matches.length) return "未找到对应的待接管排查单。";
     if (matches.length !== 1) return "有多笔待接管的排查，请引用对应消息或指定排查单编号。";
     if (!this.ctx.notifyCase && !this.ctx.privatePreview) return "接管通知渠道暂时不可用，未变更负责人。";
     const [id, row] = matches[0]!;
@@ -2942,7 +2878,6 @@ export class GroupPolicyRuntime {
           : "尚未执行修改。可以直接回复排查要求，或说“给我出个修复方案”。"),
         "takeover",
       );
-      if (message) this.linked.set(message, id);
     } catch {
       this.proposals.update((all) => {
         const live = all[id]!;
@@ -2996,17 +2931,14 @@ export class GroupPolicyRuntime {
     return "负责人已接管此单，尚未执行修改。";
   }
 
-  private readonly topics = new WeakMap<FeishuMessage, string>();
   async answer(m: FeishuMessage, topic: string) {
-    if (m.chatType === "group") this.topics.set(m, topic);
     const temporary = temporaryIntent.test(m.content);
     if (temporary && (m.chatType !== "group" || m.senderKind !== "user" ||
         !this.ctx.owner(m.senderId) || !this.dir || !this.policy(m.chatId))) return "临时授权仅限所有者本人在已纳管群中操作。";
     const intent = this.routed.get(m);
-    if (intent && m.chatType === "p2p") return this.privateCase(m, intent);
-    if (intent && (!this.ctx.owner(m.senderId) || m.senderKind !== "user")) return "无法核实发起人。";
+    if (intent) return this.privateCase(m, intent);
     if (/^\/case(?:\s|$)/i.test(m.content.trim())) return this.privateCase(m);
-    const special = !!intent || caseCommand.test(m.content.trim());
+    const special = caseCommand.test(m.content.trim());
     const explicit = groupRun.test(m.content.trim());
     if (explicit && (m.chatType !== "group" || m.senderKind !== "user" || !this.ctx.owner(m.senderId)))
       return "/group-run 仅供所有者本人在群中使用。";
@@ -3075,20 +3007,14 @@ export class GroupPolicyRuntime {
       state: "pending",
     };
     if (temporary) return this.temporaryRequest(m, r, native.text, members);
-    if (intent === "takeover") return this.takeover(r, "/takeover", m);
-    if (intent === "escalate") return this.escalate(r, [], m);
-    if (intent && intent !== "group_run") {
-      const cases = caseOptions(this.proposals.read(), m, topic);
-      if (cases.length) return "当前有待接管的技术排查。你要接手这次排查吗？";
-      return this.currentGroupStatus(m, topic);
-    }
-    if (special && !intent) {
+    if (special) {
       if (!caseCommand.test(native.text)) return "请核对原始指令。";
       if (/^\/escalate(?:\s|$)/i.test(native.text)) {
         if (!/^\/escalate\s+\S/i.test(native.text)) return "请提供需要排查的问题。";
         return this.escalate(r);
       }
-      return this.takeover(r, native.text, m.replyToMessageId && !native.text.startsWith("/") ? m : undefined);
+      if (m.replyToMessageId && m.replyToMessageId !== native.parent) return "请核对原始引用。";
+      return this.takeover(r, native.text, native.parent);
     }
     if (
       !special &&
@@ -3159,11 +3085,11 @@ export class GroupPolicyRuntime {
           return tool?.read==="ask_owner" ? [tool.item] : [];
         }) : [];
     if (profile && !allowed.size && !forms.length) return "当前助手没有有效工具，请联系负责人核对授权和审核版本。";
-    if ((explicit || intent === "group_run") && !allowed.size)
+    if (explicit && !allowed.size)
       return "你在本群没有可用的受控能力，不会调用个人 Agent。";
-    if (!intent && !explicit && (text === "/my-access" || /查看.*权限|谁能|权限配置/.test(text))) {
+    if (!explicit && (text === "/my-access" || /查看.*权限|谁能|权限配置/.test(text))) {
       if (this.ctx.owner(r.actor) && text !== "/my-access") {
-        const visible = this.visibility(p);
+        const visible = grant ? undefined : this.visibility(p);
         return [
           "本群写入" + (p.writeEnabled ? "开启" : "关闭"),
           ...[...members].map(
@@ -3185,7 +3111,6 @@ export class GroupPolicyRuntime {
     )
       return "群能力配置尚未审核或已发生变化，请联系所有者重新核对。";
     if (
-      !intent &&
       !explicit &&
       policyIntent(text) &&
       (this.ctx.owner(r.actor) || text.startsWith("/") || !this.entries(r.chat))
@@ -3197,8 +3122,8 @@ export class GroupPolicyRuntime {
     this.busy.add(scope);
     this.inspecting.set(scope,{chat:r.chat,topic,source:r.source});
     try {
-      const defs = this.tools(p);
       const packages = this.packages(p);
+      const defs = this.tools(p, packages);
       let offer: InspectionOffer | undefined;
       if (requestProcessing.test(native.text) && this.entries(r.chat)) {
         const reply = m.replyToMessageId;
@@ -3264,7 +3189,8 @@ export class GroupPolicyRuntime {
           );
         if (typeof intent.answer === "string" && intent.answer.trim()) {
           // Don't store hidden model text as a previous reply. An inference is never an execution receipt.
-          const reply = results.length ? [...new Set(results.map(x => x.summary))].join("\n") : intent.answer;
+          const summaries = results.map(x => x.summary);
+          const reply = summaries.length ? (profile ? [...new Set(summaries)] : summaries).join("\n") : intent.answer;
           if (profile && !results.length && (enforceOutputGate(caseGate, reply).blocked ||
               [...packages].some(([id, item]) => allowed.has(id) && enforceOutputGate(item.manifest, reply).blocked)))
             return "回复含受限内容，请联系负责人核实。";
@@ -3273,7 +3199,7 @@ export class GroupPolicyRuntime {
             at: Date.now(),
             turns: [...history, text.slice(0, 2000), (profile ? reply : intent.answer).slice(0, 2000)].slice(-6),
           });
-          return profile ? reply : results.length ? results.map((x) => x.summary).join("\n") : intent.answer;
+          return reply;
         }
         const form = forms.find(x => x.manifest.id === intent.id);
         if (!offer && isRecord(intent.input) && typeof intent.id==="string" && (form || allowed.has(intent.id)) &&
@@ -3415,7 +3341,7 @@ export class GroupPolicyRuntime {
             const code = "/group-confirm " + this.id(m) + " " + randomBytes(16).toString("hex");
             const privateText = [
               p.environment,
-              this.packages(p).get(b.id)?.manifest.displayName ?? b.id,
+              manifest?.displayName ?? b.id,
               result.privatePreview,
               "请核对以上完整操作。确认后在原群话题发送以下指令，有效期 " +
                 Math.floor((request.expires - Date.now()) / 1000) +
@@ -3431,7 +3357,7 @@ export class GroupPolicyRuntime {
                   proposalId: this.id(m),
                   token,
                   view: { kind: "approval", deadline: request.expires, hint: "仅指定确认人可操作，请勿转发",
-                    fields: [["操作环境", p.environment], ["操作", this.packages(p).get(b.id)?.manifest.displayName ?? b.id]],
+                    fields: [["操作环境", p.environment], ["操作", manifest?.displayName ?? b.id]],
                     sections: [["完整操作", result.privatePreview]] },
                 });
                 (request.cards ??= {})[sent.messageId] = {
@@ -3460,7 +3386,7 @@ export class GroupPolicyRuntime {
             ? result.summary
             : [
                 p.environment,
-                this.packages(p).get(b.id)?.manifest.displayName ?? b.id,
+                manifest?.displayName ?? b.id,
                 result.summary,
                 "由" + approver + "确认",
               ].join("\n"),

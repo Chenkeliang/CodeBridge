@@ -4,7 +4,7 @@ import type { GroupPolicy } from "@codebridge/core";
 import type { CardClick, Context, GroupPolicyRuntime, Pending } from "./group-policy-runtime.js";
 import type { CatalogItem } from "./catalog.js";
 import { grantEntry, type GroupDirectory, type GroupGrantRecord } from "./group-grants.js";
-import { checkReviewConflict, proposalScopeHash, readDurationMs, resolveMemberPolicy, type ReviewKey, type ReviewRecord } from "./group-policy-eval.js";
+import { checkReviewConflict, reviewCoolingDown, proposalScopeHash, readDurationMs, resolveMemberPolicy, type ReviewKey, type ReviewRecord } from "./group-policy-eval.js";
 
 type Input = Record<string,unknown>;
 type Port = {
@@ -50,20 +50,21 @@ export function directReview(port: Port) {
       if (!row.binding || (!row.accessReview && !row.processing?.direct)) continue;
       rows.push({...key(row,row.binding.id,!!row.accessReview),state:row.state,expires:row.expires,declinedAt:row.declinedAt});
     }
-    const reason=checkReviewConflict(rows,key(r,capabilityId,access),Date.now());
+    const now = Date.now();
+    const reason=checkReviewConflict(rows,key(r,capabilityId,access),now);
     if (access && (reason==="pending" || reason==="cooldown")) {
       let notice="";
       proposals.update(all=>{
         for(const row of Object.values(all)) {
           if (row.chat!==r.chat || row.actor!==r.actor || row.binding?.id!==capabilityId || !row.accessReview) continue;
-          if(reason==="pending" && row.state==="pending" && row.expires>Date.now()) {
+          if(reason==="pending" && row.state==="pending" && row.expires>now) {
             if(row.accessReview.dm && !row.accessReview.pendingNotified) {
               row.accessReview.pendingNotified=true;
               notice="正在等待管理员确认，无需重发。";
             }
             break;
           }
-          if(reason==="cooldown" && row.declinedAt && Date.now()<row.declinedAt+600000) {
+          if(reason==="cooldown" && reviewCoolingDown(row.declinedAt,now)) {
             if(!row.accessReview.declineNotified) {
               row.accessReview.declineNotified=true;
               notice="负责人已拒绝该申请，请稍后再试。";
@@ -312,7 +313,7 @@ export function directReview(port: Port) {
     const text = [reason, "来源群 "+(room || row.chat), "发起人 "+(actor?.name || "已离群成员"),
       "原消息 "+row.source, row.escalation?.summary, ...(row.escalation?.facts.slice(0,3).map(x=>port.summary(x)) ?? []),
       row.binding ? dir.catalog.get(row.binding.id)?.manifest.displayName : undefined,
-      row.escalation ? "请在原群话题回复「这笔我来处理」。" : `proposalId: ${id} · ${row.state}\nreceiptId: ${row.receipt ? (/^[A-Za-z0-9_.:-]{1,160}$/.test(row.receipt) ? row.receipt : "格式异常，请在本机核对") : "尚未返回"}\n只读核查 /group-check ${id}，不会重复执行写入。`].filter(Boolean).join("\n");
+      row.escalation ? "请在原群话题回复 /takeover。" : `proposalId: ${id} · ${row.state}\nreceiptId: ${row.receipt ? (/^[A-Za-z0-9_.:-]{1,160}$/.test(row.receipt) ? row.receipt : "格式异常，请在本机核对") : "尚未返回"}\n只读核查 /group-check ${id}，不会重复执行写入。`].filter(Boolean).join("\n");
     if (proposals.read()[id]?.state!==row.state) return false;
     const sent=await ctx.notifyCase(owner,text,hash(["owner-alert",owner,id]));
     return !!sent.messageId;

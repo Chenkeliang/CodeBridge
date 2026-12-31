@@ -578,10 +578,11 @@ it("Pi bash receives isolated Run environment without changing the Runner proces
 
 it("combines assistant and approval instructions regardless of JSON key order",async()=>{
   const {groupSystemPrompt}=await import("./pi-session-runner.js");
-  for (const groupProtocol of [1,2]) {
-    const system=groupSystemPrompt(JSON.stringify({question:"示例",groupProtocol}));
-    for(const name of ["assistant","directProcess","twoStepRequest","request_access"])expect(system).toContain(name);
-    if(groupProtocol===2) expect(system).not.toContain("requestRequired");
+  const system=groupSystemPrompt(JSON.stringify({question:"示例",groupProtocol:2}));
+  for(const name of ["assistant","directProcess","twoStepRequest","request_access"])expect(system).toContain(name);
+  expect(system).not.toContain("requestRequired");
+  for (const groupProtocol of [1,3,"2"]) {
+    expect(()=>groupSystemPrompt(JSON.stringify({groupProtocol}))).toThrow("协议版本不匹配");
   }
   expect(groupSystemPrompt("ordinary")).toBeUndefined();
 });
