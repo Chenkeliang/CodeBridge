@@ -11,24 +11,11 @@ type Input = {
 };
 
 // A quote is evidence of what was said, not proof that a business operation succeeded.
-function checkable(reply: string, facts: string, quotes: string[]) {
+function checkable(reply: string, quotes: string[]) {
   if (!reply || reply.length > 240 || unsafe(reply) || /\b(?:ou|oc|om|cli)_\w+|https?:\/\/|<at\b|@(?:all|所有人)|\/Users\/|(?:SELECT|UPDATE|INSERT|DELETE)\s+/i.test(reply)) return false;
-  if (/(?:已经?|确认|操作|处理|修复|完成|发送|到账|转账|上线|安排|解决|退款|承诺|保证|批准|同意)/.test(reply) && !facts) return false;
   const numbers = (s:string)=>s.match(/\d+(?:[.:/-]\d+)*/g) ?? [];
   const evidence = new Set(numbers(quotes.join(" ")));
   return numbers(reply).every(n => evidence.has(n));
-}
-
-/** A positive match is a review hint only. It cannot close a task or authorize a send. */
-export async function matchReply(infer:PersonalInfer,model:string,question:string,replies:string[]) {
-  if (!model || unsafe(question) || replies.some(unsafe)) return false;
-  const answer=await infer(model,JSON.stringify({personalProtocol:1,stage:"match",question,
-    context:replies.map(text=>({mine:true,text}))}));
-  const result=JSON.parse(answer);
-  if (result?.answeredBy===null) return false;
-  if (!Number.isInteger(result?.answeredBy) || typeof result?.quote!=="string" ||
-      result.quote.trim().length<2 || !replies[result.answeredBy]?.includes(result.quote)) throw Error("invalid_match");
-  return true;
 }
 
 export async function verifiedDraft(infer: PersonalInfer, model: string, input: Input) {
@@ -60,12 +47,13 @@ export async function verifiedDraft(infer: PersonalInfer, model: string, input: 
   const check = await request("check", text);
   const quotes = check.quotes;
   const sources = [question, verifiedFacts, ...context.map(c=>c.text)];
-  if (check.complete !== true || check.supported !== true || check.safe !== true || check.alreadyHandled !== false ||
+  if (typeof check.progress!=="string" || !["handled","following","waiting"].includes(check.progress) ||
+      (!verifiedFacts && check.requiresFacts!==false) || check.complete !== true || check.supported !== true || check.safe !== true || check.alreadyHandled !== false ||
       !Array.isArray(quotes) || !quotes.length || quotes.length>4 ||
       quotes.some(q => typeof q!=="string" || !q.trim() || q.length>320 || !sources.some(s=>s.includes(q))) ||
-      (verifiedFacts && !quotes.some(q=>verifiedFacts.includes(q))) || !checkable(text, verifiedFacts, quotes)) {
+      (verifiedFacts && !quotes.some(q=>verifiedFacts.includes(q))) || !checkable(text, quotes)) {
     return { reason:"未通过完整性、依据或重复回复检查。请核对上下文并补充事实。" };
   }
-  const progress:"waiting"|"following"|undefined=check.progress==="waiting"||check.progress==="following"?check.progress:undefined;
-  return { text, quotes: quotes as string[], progress, reason:"已比对原文与引用，请核实关键事实和发送对象。" };
+  const progress=check.progress as "handled"|"following"|"waiting";
+  return { text, quotes: quotes as string[], progress, publicReply:check.publicReply===true, reason:"已比对原文与引用，请核实关键事实和发送对象。" };
 }

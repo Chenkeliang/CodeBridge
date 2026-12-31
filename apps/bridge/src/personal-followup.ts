@@ -1,6 +1,5 @@
 import type { AlertIncidentView, PersonalStatus } from "@codebridge/core";
-import { hash, unsafe, type Line, type Source } from "./personal-sources.js";
-import type { PersonalInfer } from "./personal-draft.js";
+import { hash, type Source } from "./personal-sources.js";
 
 export type Progress = "following" | "waiting" | "handled";
 export type Assignment = "active"|"mine"|"other"|"closed"|"inspecting"|"requester"|"accessPrivate"|"access"|"approval"|"executing"|"verifying"|"unknown"|"delivery";
@@ -32,37 +31,6 @@ export const assignmentText:Record<Assignment,string>={
   other:"原任务在等其他负责人处理，不重复提醒。",
   closed:"原任务已结束，助手不再跟进。",
 };
-export function replyProgress(text:string,complete?:boolean):Progress {
-  if(/(?:稍后|晚点|稍等|尽快|明天|下午|晚上|一会儿|再|等.{1,10}后).{0,16}(?:给你|发你|反馈|同步|回复|告诉你|跟进)|尚未完成|还没完成|等(?:仓库|平台|系统|第三方|业务侧)(?:回|处|出|确)/u.test(text))return "following";
-  if(/请.{0,12}(?:发|给|补充|提供)|(?:发我|给我|麻烦补|等你|等对方|需要你|能否提供|[?？]$)/u.test(text))return "waiting";
-  if(complete===false || /(?:我[再会来]?(?:去|帮你|继续)?(?:核|查|看|确认|跟|问|安排)|稍[等后]|回头|等下|一会|再同步|再回[复你]|再告诉|再通知|到时|有结果|有消息|后(?:给你|通知|同步)|尚未|还[在需没]|处理中|等待|待(?:核|查|确认|发货|处理)|已(?:提交|转交|安排|受理)|^(?:好[的哒]?|收到|了解|明白|ok)[。！!…~]*)/iu.test(text))return "following";
-  return "handled";
-}
-export function responseState(source:Source, answer:Line): Progress {
-  // A reference in the same topic can concern a different question. Never infer resolution from a greeting.
-  if (source.target.kind==="im" && answer.parent && answer.parent!==source.target.message) return "following";
-  const s=answer.text.trim();
-  const progress=replyProgress(s);
-  if(progress!=="handled")return progress;
-  if (/再查|稍后|等下|还没|尚未|未能|待确认|处理中|没解决|我看看|看一?下|跟进|我来|排查中|再确认|稍等|待核|是否|不确定|还在|暂时无法|未确认|不清楚|^(?:好[的哒]?|收到|了解|明白|ok|在看|正在处理)[。！!…~]*$/iu.test(s)) return "following";
-  return /已(?:经)?(?:回[复了]?|解决|处理|修复|发放|生效|发[送出]|确认|完成|到[账帐])|无需处理|不用再|均通过|验收通过|已查明|可以重试|已恢复|已结案|问题解决/u.test(s) ? "handled" : "following";
-}
-
-export async function classifyResponse(infer:PersonalInfer, model:string, source:Source, answer:Line) {
-  const fallback=responseState(source,answer);
-  if (!model || unsafe(answer.text) || !source.canReply || answer.text.includes("〔") || fallback==="handled" ||
-      (source.target.kind==="im" && answer.parent && answer.parent!==source.target.message)) return fallback;
-  const response=await infer(model,JSON.stringify({personalProtocol:1,stage:"progress",question:source.text,
-    context:[{mine:true,text:answer.text}]}));
-  const r=JSON.parse(response);
-  if (!["following","waiting","handled"].includes(r?.status) ||
-      typeof r.quote!=="string" || r.quote.trim().length<2 || !answer.text.includes(r.quote)) throw Error("unverified_progress");
-  // Do not let the model close a mere acknowledgement or a request for data.
-  if(r.status==="handled" && (fallback==="waiting" || answer.text.length<8 ||
-      /我查|我看|稍|再查|还没|待核|处理中|跟进|等我|收到|我来|稍后|核对中|尽快|是否|不确定|还在|未确认|不清楚/u.test(answer.text))) return fallback;
-  return r.status as Progress;
-}
-
 export function progressText(status:Progress) {
   return {
     following:"你已接手，助手已停下回复。还需要跟进结果。",

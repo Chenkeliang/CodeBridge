@@ -2,6 +2,8 @@
 
 ## Unreleased — source after npm 0.1.0
 
+- Reconcile Feishu personal inbox items against later replies, prepare drafts for unresolved messages and reuse verified query patterns within existing permissions.
+
 - Preview Feishu routing and scoped access in the local Workbench. Read a bounded message window with macOS authentication, simulate grant decisions and expiry, and export a redacted report without starting a model or posting replies.
 
 - Remove the unused group case classifier and its conversation cache. Case notices now point to `/takeover`. Private follow-ups still use the original case. The collaboration Runner accepts group protocol 2 only.

@@ -993,7 +993,7 @@ export class RunnerHost {
         }
         if (personal) {
           const input = JSON.parse(request.prompt);
-          if (input?.personalProtocol !== 1 || !["match","progress","inspect","draft","check"].includes(input.stage) ||
+          if (input?.personalProtocol !== 1 || !["match","progress","context","inspect","draft","check"].includes(input.stage) ||
               !request.runId.startsWith("personal_") || request.sessionKey.chatId !== "personal-assistant" ||
               request.sessionKey.cwd !== "" || !request.model || request.delegated || request.resumeSessionId ||
               !Array.isArray(input.context) || typeof input.question !== "string") {

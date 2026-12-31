@@ -491,7 +491,7 @@ function Preferences({snapshot,busy,change,onBack,save}:{
   function update(partial:Partial<PersonalAssistantSettings>){set({...form,...partial});change(true);}
   async function commit(enabled:boolean) {
     const behavior=[
-      form.checkReplies?"判断私聊的后续进展，每次最多带入 4 条你的后续发言。":"",
+      form.checkReplies?"核对本人回复。开启提前核查后，也会分析同一私聊或群聊中的相关上下文，收起已经答完的事项。":"",
       work.prepare?"同步时用专用模型提前分析新事项，按已选范围查证、拟稿。":"",
       work.reviewCards?"将原文、依据和草稿发给本人私聊审核。":"",
       work.checks.length?`已选 ${work.checks.length} 项只读能力。未指定联系人的私聊查询只能手动发起。`:"",
@@ -533,8 +533,8 @@ function Preferences({snapshot,busy,change,onBack,save}:{
     <TaskField label="群内称呼和关注词" hint="自动识别 @本人、私聊及回复。多个词用逗号分开，每个至少两个字。">
       <input aria-label="群内称呼和关注词" value={aliases} placeholder="例如，项目名、团队里的称呼" onChange={e=>{setAliases(e.target.value);change(true);}}/>
     </TaskField>
-    <label><input type="checkbox" disabled={!form.model.trim()} checked={form.checkReplies} onChange={e=>update({checkReplies:e.target.checked})}/>同步时用专用模型判断私聊里我是否已经回复</label>
-    {form.checkReplies && <p className="pa-explain">核对同一私聊的后续发言，区分还在跟进和等对方补资料。未引用原文的疑似答复交给你核实。</p>}
+    <label><input type="checkbox" disabled={!form.model.trim()} checked={form.checkReplies} onChange={e=>update({checkReplies:e.target.checked})}/>同步时用专用模型判断我是否已经回复</label>
+    {form.checkReplies && <p className="pa-explain">配合提前核查，结合原话题和后续消息判断是否已答完、仍在跟进或等对方补资料。存疑时留给你核实。</p>}
     <label><input type="checkbox" checked={form.includeTasks} onChange={e=>update({includeTasks:e.target.checked})}/>读取指派给我的未完成任务</label>
     <label><input type="checkbox" checked={form.includeDocuments} onChange={e=>update({includeDocuments:e.target.checked})}/>从飞书通知和关注文档中查找提及我的评论</label>
     {form.includeDocuments && <TaskField label="关注文档" hint="每行一个飞书文档链接，最多 12 个。仅检查可读取的文档，不能覆盖所有云文档。">
@@ -542,7 +542,7 @@ function Preferences({snapshot,busy,change,onBack,save}:{
     </TaskField>}
     <section className="pa-settings-group">
       <h3>查证与回复</h3>
-      <label><input type="checkbox" checked={work.prepare} disabled={!form.model&&!work.prepare} onChange={e=>applyWork({prepare:e.target.checked})}/>同步后为新问题提前核查、拟稿</label>
+      <label><input type="checkbox" checked={work.prepare} disabled={!form.model&&!work.prepare} onChange={e=>applyWork({prepare:e.target.checked})}/>同步后提前核查、拟稿，并分批复查已启用期间的待办</label>
       <label><input type="checkbox" checked={!!work.draftOnly} onChange={e=>applyWork({draftOnly:e.target.checked})}/>本人账号只拟稿，不代发</label>
       <label><input type="checkbox" checked={work.reviewCards} onChange={e=>applyWork({reviewCards:e.target.checked})}/>在飞书私聊给我发审核卡和跟进提醒</label>
       <p className="pa-explain">联系人不会得到你的工具权限。业务操作只发给本人逐单确认，发送回复另外审核。</p>
@@ -562,7 +562,7 @@ function Preferences({snapshot,busy,change,onBack,save}:{
             <small>{o.environment} · {o.version} · {o.summary}</small>
             {rule&&o.privateChat&&<details className="pa-contacts">
               <summary>自动查证的私聊联系人 · {contacts.length||"未选择"}</summary>
-              {!work.prepare?<p>先开启「同步后为新问题提前核查、拟稿」。</p>:
+              {!work.prepare?<p>先开启「同步后提前核查、拟稿，并分批复查已启用期间的待办」。</p>:
                 !snapshot.contacts?.length?<p>先同步一次飞书。这里只列出收到原生文字的个人会话。</p>:
                 <div>{snapshot.contacts.map(c=><label key={c.pin}>
                   <input type="checkbox" checked={contacts.includes(c.pin)} onChange={e=>{

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {defaultConfig,PersonalAssistantSchema} from "@codebridge/core";
 import {CapabilityRegistry,PolicyEngine} from "@codebridge/policy";
-import {grantEntry,GroupDirectory} from "./group-grants.js";
+import {catalogCapability,grantEntry,GroupDirectory} from "./group-grants.js";
 import {computePackageDigest} from "./catalog.js";
 import {PersonalChecks} from "./personal-checks.js";
 import type {Source} from "./personal-sources.js";
@@ -21,7 +21,15 @@ function setup(enableGroupOperation=false,mcp?:"check"|"modify",pair=false) {
   const directory=new GroupDirectory(root,cfg.feishu.appId);
   close.push(()=>{directory.close();registry.close();fs.rmSync(root,{recursive:true,force:true});});
   const bin=path.join(root,"probe");
-  fs.writeFileSync(bin,[
+  fs.writeFileSync(bin,mcp==="check"?[
+    "#!"+process.execPath,
+    "const fs=require('node:fs');require('node:readline').createInterface({input:process.stdin}).on('line',line=>{",
+    "const {method,id,params}=JSON.parse(line);if(!id)return;",
+    "if(method==='initialize')return console.log(JSON.stringify({jsonrpc:'2.0',id,result:{protocolVersion:'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}}}));",
+    "if(method!=='tools/call'||params.name!=='reviewed')process.exit(1);",
+    "const {envelope:e,input}=params.arguments;fs.appendFileSync('observed',JSON.stringify({tool:params.name,actor:e.actorId,phase:e.phase,input}));",
+    "console.log(JSON.stringify({jsonrpc:'2.0',id,result:{structuredContent:{ok:true,requestId:e.requestId,phase:e.phase,status:'ready',verified:true,publicSummary:'已确认可用。'}}}));});"
+  ].join("\n"):[
     "#!"+process.execPath,
     "const fs=require('node:fs'), {envelope:e,input}=JSON.parse(fs.readFileSync(0,'utf8'));",
     "fs.appendFileSync('observed',JSON.stringify({phase:e.phase,actor:e.actorId,chat:e.chatId,input})+'\\n')",
@@ -51,6 +59,7 @@ function setup(enableGroupOperation=false,mcp?:"check"|"modify",pair=false) {
   g.userAllows[actor]=[grantEntry(item,true),grantEntry(write,!enableGroupOperation)];
   directory.grants.save(g,owner);
   registry.bindGroupCapabilities((id,catalog)=>{
+    if(catalog && id===mcp)return catalogCapability(directory.catalog.get(id)!);
     const tool=catalog && directory.catalog.get(id)?.tool;
     if(!tool || !("command" in tool.endpoint))return;
     return {...tool,id,adapter:"group-cli",source:{kind:"cli",ref:tool.endpoint.command,revision:tool.revision}};
@@ -65,13 +74,13 @@ function setup(enableGroupOperation=false,mcp?:"check"|"modify",pair=false) {
   const checks=new PersonalChecks({directory,policy:new PolicyEngine(registry),config:()=>cfg,channel:()=>channel});
   const source:Source={id:"source",target:{kind:"im",chat,message:"om_message",group:true,mentionsOwner:true},
     time:Date.now(),title:"测试群",text:"请核查 R42",from:"同事",author:actor,version:"initial",kind:"mention",canReply:true};
-  const run=async (doc=source,input:unknown={ref:"R42"},bg=true,ref="c0")=>{
+  const run=async (doc=source,input:unknown={ref:"R42"},bg=true,ref="c0",publicReply=true)=>{
     const offers=await checks.offers();
     const settings=PersonalAssistantSchema.parse({model:"test/local",checkReplies:false,enabled:true,work:{
       prepare:true,reviewCards:false,quietStart:0,quietEnd:0,digestHour:null,followMinutes:120,
       checks:offers.map(({pin})=>({pin,botReply:false})),
     }});
-    const infer=vi.fn(async()=>JSON.stringify({queries:[{pin:ref,input}]}));
+    const infer=vi.fn(async()=>JSON.stringify({intent:"read",publicReply,queries:[{pin:ref,input}]}));
     const results=await checks.investigate(doc,owner,settings,infer,()=>{},bg);
     return {results,infer,settings};
   };
@@ -144,9 +153,18 @@ it("invokes a real pinned CLI once, in the native asker's scope, and returns onl
 it.each(["check","modify"] as const)("never offers a group MCP %s as a personal CLI",async mcp=>{
   const f=setup(true,mcp);
   const rooms=(await f.checks.offers()).filter(o=>!o.privateChat);
-  expect(rooms).toHaveLength(mcp==="check"?0:1);
+  expect(rooms).toHaveLength(1);
   expect(rooms.flatMap(o=>o.operations)).toEqual([]);
   expect(f.log()).toHaveLength(0);
+});
+it("calls only the selected pinned MCP read tool with the native sender and never offers a write",async()=>{
+  const f=setup(true,"check");
+  const {results}=await f.run();
+  expect(results[0]).toMatchObject({verified:true,publishable:false});
+  expect(results[0]?.intent).toBeUndefined();
+  expect(f.log()).toEqual([{tool:"reviewed",actor,phase:"inspect",input:{ref:"R42"}}]);
+  f.directory.grants.revoke(chat,actor);
+  expect(f.checks.current(f.source,results)).toBe(false);
 });
 it("offers an owner operation only under a writable matching group grant and revokes it on pause",async()=>{
   const f=setup(true);
@@ -211,7 +229,7 @@ it("withholds the public answer for a mixed request and never uses an altered na
   f.native.content="核查 R42，顺便退款";
   await expect(f.run()).rejects.toThrow();
   expect(f.log()).toHaveLength(0);
-  const result=await f.run({...f.source,text:f.native.content});
+  const result=await f.run({...f.source,text:f.native.content},undefined,true,"c0",false);
   expect(result.results[0]?.publishable).toBe(false);
   expect(f.log()[0]?.phase).toBe("inspect");
   f.cfg.feishu.policy!.requireMention=false;

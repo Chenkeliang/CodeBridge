@@ -41,11 +41,12 @@ it("keeps the personal model independent and rejects non-private or malformed se
     return result.value?.type;
   };
   expect(await start(run)).toBe("text_delta");
+  expect(await start({...run,prompt:JSON.stringify({personalProtocol:1,stage:"context",question:"Reply?",context:[]})})).toBe("text_delta");
   expect(api.answerCollaborationQuestion).toHaveBeenCalledWith(run.prompt,"fixture/independent",true);
   for (const patch of [
     {model:undefined},{delegated:true as const},{prompt:"not a request"},{runId:"group"},
     {sessionKey:{...run.sessionKey,cwd:"/example"}},{resumeSessionId:"previous"},
     {prompt:JSON.stringify({personalProtocol:1,stage:"send",question:"x",context:[]})},
   ]) expect(await start({...run,...patch})).toBe("error");
-  expect(api.answerCollaborationQuestion).toHaveBeenCalledTimes(1);
+  expect(api.answerCollaborationQuestion).toHaveBeenCalledTimes(2);
 });

@@ -43,7 +43,7 @@ function fixture(assignment?:(source:import("./personal-sources.js").Source,owne
   });
   const personalReply=vi.fn<PersonalTransport["personalReply"]>(async ()=>({message_id:"om_reply",chat_id:"oc_demo"}));
   const infer=vi.fn(async (_model:string,s:string)=>JSON.stringify(JSON.parse(s).stage==="draft" ? {reply:fact} :
-    {complete:true,supported:true,safe:true,alreadyHandled:false,quotes:[fact]}));
+    {complete:true,supported:true,safe:true,alreadyHandled:false,publicReply:true,progress:"handled",quotes:[fact]}));
   const context=vi.fn(()=>[]);
   const channel={
     sendCaseChoices:vi.fn<AssistantChannel["sendCaseChoices"]>(),
@@ -196,7 +196,7 @@ describe("Personal work inbox",()=>{
   });
   it("holds a model-identified promise even if the wording has no fixed trigger",async()=>{
     const f=fixture(),row=(await f.enable())[0]!;
-    f.infer.mockResolvedValue(JSON.stringify({complete:true,supported:true,safe:true,alreadyHandled:false,quotes:[fact],progress:"following"}));
+    f.infer.mockResolvedValue(JSON.stringify({complete:true,supported:true,safe:true,alreadyHandled:false,progress:"following",quotes:[fact]}));
     const text="等我这边的消息。";
     const next=await f.assistant.review(row.id,row.revision,{facts:fact,edit:text});
     const sent=await f.assistant.send(row.id,next.item.revision,next.approval!.token,text);
@@ -265,7 +265,8 @@ describe("Personal work inbox",()=>{
   it.each(["我先查一下，稍后同步。","已提交，等仓库回执。","我会核对这批记录。"])(
     "retains an open promise after confirmed delivery of %s",async text=>{
       const f=fixture();
-      const row=(await f.enable())[0]!;
+      const row=(await f.enable({checkReplies:true,work:f.work}))[0]!;
+      f.infer.mockResolvedValueOnce(JSON.stringify({complete:true,supported:true,safe:true,alreadyHandled:false,progress:"following",quotes:[fact]}));
       const {item,approval}=await f.assistant.review(row.id,row.revision,{facts:fact,edit:text});
       const ack=await f.assistant.send(item.id,item.revision,approval!.token,text);
       expect(ack).toMatchObject({status:"following",lastReply:{text,as:"user"},monitoring:false});
@@ -273,6 +274,7 @@ describe("Personal work inbox",()=>{
       f.records.push(message("reply",text,owner,{reply_to:"om_demo",create_time:Date.now()}));
       await f.assistant.refresh();
       expect(f.assistant.snapshot().items[0]?.status).toBe("following");
+      f.infer.mockResolvedValue(JSON.stringify({status:"handled",index:1,quote:"已处理完毕"}));
       f.records.push(message("final","已处理完毕",owner,{reply_to:"om_demo",create_time:Date.now()+2000}));
       await f.assistant.refresh();
       expect(f.assistant.snapshot().items[0]?.status).toBe("handled");
@@ -281,6 +283,7 @@ describe("Personal work inbox",()=>{
   it("links an answer to the exact waiting request sent through a card and never to another person",async()=>{
     const f=fixture();
     const text="请把申请编号发我。";
+    f.infer.mockResolvedValue(JSON.stringify({complete:true,supported:true,safe:true,alreadyHandled:false,progress:"waiting",quotes:[fact]}));
     const row=(await f.enable({work:f.work}))[0]!;
     const {item}=await f.assistant.review(row.id,row.revision,{facts:fact,edit:text});
     await f.assistant.requestCard(item.id,item.revision);
@@ -293,7 +296,7 @@ describe("Personal work inbox",()=>{
     expect(f.assistant.snapshot().items.find(i=>i.id===item.id)?.status).toBe("waiting");
     f.records.push(message("details","补充编号 T511","ou_peer",{reply_to:"om_reply",create_time:at+2000}));
     await f.assistant.refresh();
-    expect(f.assistant.snapshot().items.find(i=>i.id===item.id)).toMatchObject({status:"handled",reason:expect.stringContaining("补充资料")});
+    expect(f.assistant.snapshot().items.find(i=>i.id===item.id)).toMatchObject({status:"handled",reason:expect.stringContaining("关联消息")});
     expect(f.personalReply).toHaveBeenCalledTimes(1);
   });
   it("supports only the verified host binding on managed installations with no explicit superAdmin",async()=>{
@@ -343,10 +346,11 @@ describe("Personal work inbox",()=>{
 
   it("does not promote an untrusted citation to a verified fact when the owner edits a card",async()=>{
     const f=fixture();
-    f.infer.mockResolvedValue(JSON.stringify({complete:true,supported:true,safe:true,alreadyHandled:false,quotes:[question]}));
+    f.infer.mockResolvedValue(JSON.stringify({complete:true,supported:true,safe:true,alreadyHandled:false,progress:"waiting",requiresFacts:false,quotes:[question]}));
     const [row]=await f.enable({work:f.work});
     const ready=await f.assistant.review(row!.id,row!.revision,{facts:"",edit:"需要核对哪一批？"});
     await f.assistant.requestCard(ready.item.id,ready.item.revision);
+    f.infer.mockResolvedValue(JSON.stringify({complete:true,supported:true,safe:true,alreadyHandled:false,progress:"handled",requiresFacts:true,quotes:[question]}));
     const quote={messageId:"om_edit",chatId:"oc_owner",replyToMessageId:"om_card1",senderId:owner,
       senderKind:"user" as const,chatType:"p2p" as const,content:"已经处理完成。",rawContentType:"text"};
     f.records.push(message("edit",quote.content,owner,{chat_id:"oc_owner",chat_type:"p2p",reply_to:"om_card1"}));
@@ -380,7 +384,8 @@ describe("Personal work inbox",()=>{
     const f=fixture();
     const now=Date.now();
     f.records.push(message("ask","请把编号发我",owner,{reply_to:"om_demo",create_time:now-10000}));
-    const [initial]=await f.enable();
+    f.infer.mockResolvedValue(JSON.stringify({status:"waiting",index:1,quote:"请把编号"}));
+    const [initial]=await f.enable({checkReplies:true,work:f.work});
     expect(initial?.status).toBe("waiting");
     f.records.push(message("other","另一个群","ou_peer",{reply_to:"om_ask",chat_id:"oc_other",create_time:now-4000}));
     await f.assistant.refresh();
@@ -397,7 +402,9 @@ describe("Personal work inbox",()=>{
     vi.useFakeTimers({toFake:["Date"]});
     const f=fixture();
     f.records.push(message("request","能否提供编号？",owner,{reply_to:"om_demo",create_time:Date.now()-1000}));
-    const [old]=await f.enable({lookbackHours:1});
+    f.infer.mockResolvedValue(JSON.stringify({status:"waiting",index:1,quote:"提供编号"}));
+    const [old]=await f.enable({lookbackHours:1,checkReplies:true,work:f.work});
+    f.infer.mockClear();
     expect(old?.status).toBe("waiting");
     vi.setSystemTime(Date.now()+86400_000);
     f.records.splice(0);
@@ -425,7 +432,7 @@ describe("Personal work inbox",()=>{
     expect(f.assistant.snapshot().items[0]?.status).toBe("open");
     f.records.push(message("late","已解决",owner,{reply_to:"om_demo"}));
     await f.assistant.refresh();
-    expect(f.assistant.snapshot().items[0]).toMatchObject({id:old!.id,status:"handled"});
+    expect(f.assistant.snapshot().items[0]).toMatchObject({id:old!.id,status:"following",reason:expect.stringContaining("尚未核实")});
     expect(f.personalReply).not.toHaveBeenCalled();
   });
   it("holds duplicate approved results for the same object across message ids and never repeats an uncertain app post",async()=>{
@@ -506,7 +513,8 @@ describe("Personal work inbox",()=>{
   ])("distinguishes acknowledgement, waiting and completion for %s",async(text,expected)=>{
     const f=fixture();
     f.records.push(message("answer",text,owner,{reply_to:"om_demo",create_time:Date.now()}));
-    const [item]=await f.enable({work:f.work});
+    f.infer.mockResolvedValue(JSON.stringify({status:expected,index:1,quote:text}));
+    const [item]=await f.enable({work:f.work,checkReplies:true});
     expect(item!.status).toBe(expected);
     expect(!!item!.nextCheck).toBe(expected!=="handled");
     await f.assistant.refresh();
@@ -689,12 +697,12 @@ describe("Personal work inbox",()=>{
       message("my_reply","已经验收完成。",owner,{chat_type:"p2p",chat_id:"oc_private",create_time:Date.now()}));
     await f.enable();
     expect(f.infer).not.toHaveBeenCalled();
-    f.infer.mockResolvedValue(JSON.stringify({answeredBy:0,quote:"验收完成"}));
+    f.infer.mockResolvedValue(JSON.stringify({status:"handled",index:1,quote:"验收完成"}));
     const row=(await f.enable({checkReplies:true})).find(r=>r.kind==="direct")!;
     expect(row).toMatchObject({status:"review",possibleReply:true});
     const payload=JSON.parse(f.infer.mock.calls[0]![1]);
-    expect(payload).toMatchObject({stage:"match",context:[{mine:true,text:"已经验收完成。"}]});
-    expect(payload.context.length).toBe(1);
+    expect(payload).toMatchObject({stage:"context",context:[{mine:false,text:"验收结论如何？"},{mine:true,text:"已经验收完成。"}]});
+    expect(payload.context.length).toBe(2);
     await expect(f.draft(row)).rejects.toThrow();
     f.assistant.decide(row.id,row.revision,"reopen");
     await f.assistant.refresh();
@@ -832,7 +840,7 @@ describe("Personal work inbox",()=>{
     if(reason==="disabled")await f.assistant.configure({enabled:false},f.assistant.snapshot().revision);
     const response=f.assistant.send(item.id,item.revision,approval!.token,fact);
     if(["expired","identity","disabled"].includes(reason))await expect(response).rejects.toThrow();
-    else expect((await response).status).toBe(reason==="manual"?"handled":"open");
+    else expect((await response).status).toBe(reason==="manual"?"following":"open");
     expect(f.personalReply).not.toHaveBeenCalled();
   });
   it("does not silently complete a different request in the same group; respects confirmed, snoozed and ignored items",async()=>{
@@ -848,7 +856,8 @@ describe("Personal work inbox",()=>{
     f.assistant.decide(row!.id,f.assistant.snapshot().items[0]!.revision,"reopen");
     f.records.push(message("answer",fact,owner,{reply_to:"om_demo",create_time:Date.now()+1}));
     await f.assistant.refresh();
-    expect(f.assistant.snapshot().items[0]!.status).toBe("handled");
+    expect(f.assistant.snapshot().items[0]!.status).toBe("following");
+    expect(f.infer).not.toHaveBeenCalled();
   });
   it("only reconciles a lost IM receipt against one exact, later native reply", async () => {
     const f=fixture();
@@ -955,7 +964,7 @@ describe("Personal work inbox",()=>{
   });
   it("never authorizes fragmentary model replies, fabricated citations or secret content",async()=>{
     for(const output of [{complete:false}, {quotes:["not in evidence"]}, {safe:false},{alreadyHandled:true}]) {
-      const result=await verifiedDraft(async()=>JSON.stringify({complete:true,supported:true,safe:true,alreadyHandled:false,quotes:[fact],...output}),
+      const result=await verifiedDraft(async()=>JSON.stringify({complete:true,supported:true,safe:true,alreadyHandled:false,publicReply:true,progress:"handled",quotes:[fact],...output}),
         "test/assistant",{question,verifiedFacts:fact,edited:fact,context:[]});
       expect(result.text).toBeUndefined();
     }
@@ -1261,4 +1270,235 @@ describe("private daily work card",()=>{
     expect(f.workCard).toHaveBeenCalledTimes(1);
     expect(f.channel.sendCaseNotice).not.toHaveBeenCalled();
   });
+});
+
+describe("personal context reconciliation",()=>{
+  const setup=()=>{
+    vi.useFakeTimers({toFake:["Date"]});
+    const f=fixture();
+    vi.setSystemTime(Date.now()-60000);
+    // The item arrives after activation, during the next scan.
+    return f;
+  };
+  it.each(["handled","following","waiting"] as const)("links an unquoted owner response as %s without replying",async status=>{
+    const f=setup();
+    f.infer.mockImplementation(async(_,s)=>JSON.stringify(JSON.parse(s).stage==="context"
+      ? {status,index:1,quote:"抽样结果"} : {answeredBy:0,quote:"抽样结果"}));
+    await f.enable({work:f.work,checkReplies:true});
+    vi.setSystemTime(Date.now()+90000);
+    f.records.push(message("mine",status==="handled"?"抽样结果已全部核实，均通过。":status==="waiting"?"请提供抽样结果。":"抽样结果我再确认。",owner));
+    await f.assistant.refresh();
+    expect(f.assistant.snapshot().items[0]?.status).toBe(status);
+    expect(f.channel.replyAsPersonalAssistant).not.toHaveBeenCalled();
+  });
+  it("uses context to draft despite unrelated later conversation, without auto-send",async()=>{
+    const f=setup();
+    f.infer.mockImplementation(async(_,s)=>JSON.stringify(({context:{status:"draft"},draft:{reply:fact},
+      check:{complete:true,supported:true,safe:true,alreadyHandled:false,publicReply:true,progress:"handled",quotes:[fact]}} as Record<string,unknown>)[JSON.parse(s).stage]));
+    await f.enable({work:f.work,checkReplies:true});
+    vi.setSystemTime(Date.now()+90000);
+    f.records.push(message("later","会议改到下午",owner));
+    await f.assistant.refresh();
+    expect(f.assistant.snapshot().items[0]).toMatchObject({draft:fact,status:"review",botCandidate:false});
+    expect(f.personalReply).not.toHaveBeenCalled();
+  });
+});
+
+it("learns only a verified method from an exact owner reply and rechecks new input after consent",async()=>{
+  vi.useFakeTimers({toFake:["Date"]});
+  const f=fixture();
+  const rule={...f.work,draftOnly:true,checks:[{pin:f.pin,botReply:true}]};
+  await f.enable({work:rule,checkReplies:true});
+  const ask=(id:string,n:string,result:string)=>{
+    vi.setSystemTime(Date.now()+60_000);
+    f.records.push(message(id,"核查批次 "+n,"ou_peer",{mentions:[{id:owner}]}));
+    f.checks.investigate.mockResolvedValueOnce([{pin:f.pin,input:{batch:n},name:"核实",text:result,at:Date.now(),
+      verified:true,publishable:true,businessComplete:true}]);
+  };
+  ask("first","123456","抽样 12 条均通过。");
+  await f.assistant.refresh();
+  expect(f.channel.replyAsPersonalAssistant).not.toHaveBeenCalled();
+  expect(fs.existsSync(path.join(f.dataDir,"personal-replies"))).toBe(false);
+  f.infer.mockResolvedValue(JSON.stringify({status:"handled",index:1,quote:fact}));
+  f.records.push(message("native",fact,owner,{reply_to:"om_first",create_time:Date.now()+1000,sender:{id:owner,sender_type:"user"}}));
+  vi.setSystemTime(Date.now()+2000);
+  await f.assistant.refresh();
+  const root=path.join(f.dataDir,"personal-replies");
+  const skill=fs.readFileSync(path.join(root,fs.readdirSync(root)[0]!,"SKILL.md"),"utf8");
+  expect(skill).toContain("personal-verified-replies");
+  expect(skill).not.toMatch(/123456|抽样|oc_demo|ou_peer|核查批次/);
+  await f.assistant.requestAuthority(f.assistant.snapshot().revision);
+  await f.assistant.handleCard(f.card(f.channel.sendCaseChoices.mock.calls.length-1,"允许本群这项答复"));
+  const fresh="抽样 18 条均通过。";
+  ask("secondBatch","765432",fresh);
+  f.infer.mockImplementation(async(_,s)=>JSON.stringify(JSON.parse(s).stage==="check"
+    ? {complete:true,supported:true,safe:true,alreadyHandled:false,publicReply:true,progress:"handled",quotes:[fresh]} : {missing:true}));
+  await f.assistant.refresh();
+  expect(f.channel.replyAsPersonalAssistant).toHaveBeenCalledWith("cli_demo",owner,"om_secondBatch",false,fresh,expect.any(String),"oc_demo");
+  expect(f.personalReply).not.toHaveBeenCalled();
+});
+
+it("does not close an unrelated question in the same topic or accept fabricated evidence",async()=>{
+  vi.useFakeTimers({toFake:["Date"]});
+  const f=fixture();
+  const thread_id="omt_conversation";
+  await f.enable({work:f.work,checkReplies:true});
+  vi.setSystemTime(Date.now()+60000);
+  f.records.push(message("ask","这个批次查完了吗","ou_peer",{thread_id,mentions:[{id:owner}]}),
+    message("other","别的事已完成",owner,{thread_id,reply_to:"om_sibling",create_time:Date.now()}));
+  f.infer.mockResolvedValue(JSON.stringify({status:"handled",index:1,quote:"别的事已完成"}));
+  await f.assistant.refresh();
+  expect(f.assistant.snapshot().items.find(i=>i.text==="这个批次查完了吗")?.status).toBe("open");
+  expect(f.channel.replyAsPersonalAssistant).not.toHaveBeenCalled();
+});
+
+it("revisits a paused backlog item after a new answer, even outside search, without sending cards",async()=>{
+  vi.useFakeTimers({toFake:["Date"]});
+  const f=fixture();
+  await f.enable({work:f.work,checkReplies:true});
+  vi.setSystemTime(Date.now()+60_000);
+  const item=message("work","验收结果？","ou_peer",{mentions:[{id:owner}]});
+  f.records.push(item,message("note","说的是上周那次","ou_peer",{create_time:Date.now()}));
+  f.infer.mockResolvedValue(JSON.stringify({status:"uncertain"}));
+  await f.assistant.refresh();
+  expect(f.assistant.snapshot().items.find(i=>i.text===item.content)?.status).toBe("open");
+  const before=f.personalPage.getMockImplementation()!;
+  vi.setSystemTime(Date.now()+120_000);
+  const answered=message("conclusion","上周的验收已完成，全部通过。",owner);
+  f.records.push(answered);
+  f.personalPage.mockImplementation(async q=>q.kind==="search"?{messages:q.atMe?[]:[answered]}:before(q));
+  f.infer.mockResolvedValue(JSON.stringify({status:"handled",index:2,quote:"验收已完成"}));
+  await f.assistant.refresh();
+  expect(f.assistant.snapshot().items.find(i=>i.text===item.content)?.status).toBe("handled");
+  expect(f.channel.sendCaseChoices).not.toHaveBeenCalled();
+  expect(f.personalReply).not.toHaveBeenCalled();
+});
+
+it("keeps the newest duplicate as the only active question with a link to its predecessor",async()=>{
+  vi.useFakeTimers({toFake:["Date"]});
+  const f=fixture();
+  await f.enable({work:f.work,checkReplies:true});
+  vi.setSystemTime(Date.now()+60000);
+  const first=message("one","核实这批？","ou_peer",{mentions:[{id:owner}]});
+  const second=message("two","再问一次，核实这批？","ou_peer",{mentions:[{id:owner}],create_time:Date.now()});
+  f.records.push(first,second);
+  f.infer.mockImplementation(async(_,raw)=>JSON.stringify(JSON.parse(raw).stage==="context"?
+    {status:"superseded",index:1,quote:"再问一次"}:{missing:true}));
+  await f.assistant.refresh();
+  const items=f.assistant.snapshot().items;
+  const newest=items.find(i=>i.text===second.content)!;
+  expect(newest.status).toBe("open");
+  expect(items.find(i=>i.text===first.content)).toMatchObject({status:"handled",relatedIds:[newest.id]});
+});
+
+it("does not expand a manual review with adjacent unquoted group text when context matching is off",async()=>{
+  const f=fixture();
+  f.records.push(message("another","不要放进拟稿",owner,{create_time:Date.now()}));
+  const [row]=await f.enable({checkReplies:false});
+  expect((await f.assistant.review(row!.id,row!.revision)).context.map(l=>l.text)).toEqual([question]);
+});
+
+it("stops tracking a native acknowledgement when the owner later gives an unquoted conclusion",async()=>{
+  vi.useFakeTimers({toFake:["Date"]});
+  const f=fixture();
+  await f.enable({work:f.work,checkReplies:true});
+  vi.setSystemTime(Date.now()+60000);
+  f.records.push(message("start","有结论了吗","ou_peer",{mentions:[{id:owner}]}),
+    message("ack","我看一下",owner,{reply_to:"om_start",create_time:Date.now()}));
+  f.infer.mockResolvedValue(JSON.stringify({status:"following",index:1,quote:"我看一下"}));
+  await f.assistant.refresh();
+  expect(f.assistant.snapshot().items.find(i=>i.text==="有结论了吗")?.status).toBe("following");
+  vi.setSystemTime(Date.now()+60000);
+  f.records.push(message("done","样本验收已完成，均通过。",owner));
+  f.infer.mockResolvedValue(JSON.stringify({status:"handled",index:2,quote:"均通过"}));
+  await f.assistant.refresh();
+  await f.assistant.refresh();
+  expect(f.assistant.snapshot().items.find(i=>i.text==="有结论了吗")?.status).toBe("handled");
+  expect(f.checks.investigate).not.toHaveBeenCalled();
+});
+
+describe("context decisions are grounded in the whole conversation",()=>{
+  it("does not let a completion phrase close a reopened conversation, and only drafts the remaining question",async()=>{
+    vi.useFakeTimers({toFake:["Date"]});
+    const f=fixture();
+    await f.enable({work:f.work,checkReplies:true});
+    vi.setSystemTime(Date.now()+90_000);
+    f.records.push(message("incident","昨天的故障解决了吗？","ou_peer",{mentions:[{id:owner}]}),
+      message("fixed","已解决，可以重试。",owner,{reply_to:"om_incident",create_time:Date.now()-20000}),
+      message("again","今天又出现了，能再看下吗？","ou_peer",{create_time:Date.now()-10000}));
+    f.infer.mockImplementation(async(_,raw)=>{
+      const data=JSON.parse(raw);
+      if(data.stage==="context")return JSON.stringify({status:"draft"});
+      return JSON.stringify(data.stage==="draft"?{reply:fact}:
+        {complete:true,supported:true,safe:true,alreadyHandled:false,progress:"handled",requiresFacts:true,quotes:[fact]});
+    });
+    await f.assistant.refresh();
+    const calls=f.infer.mock.calls.map(c=>JSON.parse(c[1]));
+    expect(calls.find(c=>c.stage==="context").context.map((l:{text:string})=>l.text)).toEqual(f.records.slice(1).map(m=>m.content));
+    expect(calls.some(c=>["progress","match"].includes(c.stage))).toBe(false);
+    expect(f.assistant.snapshot().items.find(i=>i.text==="昨天的故障解决了吗？")).toMatchObject({status:"review",draft:fact,botCandidate:false});
+    expect(f.channel.replyAsPersonalAssistant).not.toHaveBeenCalled();
+    expect(f.personalReply).not.toHaveBeenCalled();
+  });
+  it.each(["handled","following","waiting"] as const)("uses a grounded %s decision even with identical words",async status=>{
+    const f=fixture();
+    f.records.push(message("answer","已完成",owner,{reply_to:"om_demo",create_time:Date.now()}));
+    f.infer.mockResolvedValue(JSON.stringify({status,index:1,quote:"已完成"}));
+    const [item]=await f.enable({work:f.work,checkReplies:true});
+    expect(item!.status).toBe(status);
+    expect(f.infer.mock.calls.map(c=>JSON.parse(c[1]).stage)).toContain("context");
+  });
+  it("does not infer completion from a native reply when the model is offline",async()=>{
+    const f=fixture();
+    f.records.push(message("answer","已解决。",owner,{reply_to:"om_demo",create_time:Date.now()}));
+    f.infer.mockRejectedValue(Error("offline"));
+    const [item]=await f.enable({work:f.work,checkReplies:true});
+    expect(item).toMatchObject({status:"following",reason:expect.stringContaining("尚未核实")});
+    expect(f.personalReply).not.toHaveBeenCalled();
+  });
+});
+
+it.each(["handled","following","waiting"])("reopens %s only for a grounded later follow-up across scans",async status=>{
+  vi.useFakeTimers({toFake:["Date"]});
+  const f=fixture();
+  await f.enable({work:f.work,checkReplies:true});
+  vi.setSystemTime(Date.now()+90000);
+  f.records.push(message("primary","昨天的报告呢？","ou_peer",{mentions:[{id:owner}]}),
+    message("initial","已处理。",owner,{reply_to:"om_primary",create_time:Date.now()}));
+  f.infer.mockResolvedValue(JSON.stringify({status,index:1,quote:"已处理"}));
+  await f.assistant.refresh();
+  const item=()=>f.assistant.snapshot().items.find(i=>i.text==="昨天的报告呢？");
+  expect(item()?.status).toBe(status);
+  vi.setSystemTime(Date.now()+90000);
+  f.records.push(message("later","报告还有个数字有误，能再核实吗？"));
+  f.infer.mockImplementation(async(_,raw)=>{
+    const data=JSON.parse(raw);
+    if(data.stage==="context")return JSON.stringify({status:"draft",index:2,quote:"数字有误"});
+    return JSON.stringify(data.stage==="draft"?{reply:fact}:
+      {complete:true,supported:true,safe:true,alreadyHandled:false,progress:"handled",requiresFacts:true,quotes:[fact]});
+  });
+  await f.assistant.refresh();
+  expect(item()).toMatchObject({status:"review",draft:fact,botCandidate:false});
+  expect(f.personalReply).not.toHaveBeenCalled();
+  expect(f.channel.replyAsPersonalAssistant).not.toHaveBeenCalled();
+});
+
+it.each([true,false])("requires evidence through the last message after an owner response (grounded %s)",async grounded=>{
+  const f=fixture();
+  f.records.push(message("answer","结论已经发你。",owner,{reply_to:"om_demo",create_time:Date.now()-1000}),
+    message("thanks","谢谢！","ou_peer",{create_time:Date.now()}));
+  f.infer.mockResolvedValue(JSON.stringify({status:"handled",index:1,quote:"结论已经发你",reviewedThrough:2,
+    tailQuote:grounded?"谢谢":"不存在"}));
+  const [row]=await f.enable({work:f.work,checkReplies:true});
+  expect(row?.status).toBe(grounded?"handled":"following");
+});
+
+it("does not classify a shortened conversation when the original reply is followed by too many messages",async()=>{
+  const f=fixture();
+  f.records.push(message("answer","已完成",owner,{reply_to:"om_demo",create_time:Date.now()-2000}));
+  for(let i=0;i<32;i++)f.records.push(message("more"+i,"新信息 "+i,"ou_peer",{create_time:Date.now()-1000+i}));
+  f.infer.mockResolvedValue(JSON.stringify({status:"handled",index:1,quote:"已完成"}));
+  const [row]=await f.enable({work:f.work,checkReplies:true});
+  expect(row?.status).toBe("following");
+  expect(f.infer).not.toHaveBeenCalled();
 });

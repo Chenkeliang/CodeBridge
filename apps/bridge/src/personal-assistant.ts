@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, writeFileSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { FeishuCli } from "@codebridge/channel-feishu";
 import { PersonalAssistantSchema, resolveRequireMention, type AppConfig, type ConfigStore, type PersonalItem, type PersonalAssistantSettings,
@@ -8,9 +8,9 @@ import type { SessionCatalogStore } from "@codebridge/session-catalog";
 import type { SqliteEventStore } from "@codebridge/work-items";
 import { privateDatabase } from "./catalog.js";
 import { fileRevision } from "./management-files.js";
-import { PersonalSources, assistantOwner, contactPin, hash, unsafe, type Inspection, type Line, type PersonalTransport, type Source } from "./personal-sources.js";
-import { verifiedDraft, matchReply, type PersonalInfer } from "./personal-draft.js";
-import { needsDecision, assignmentText, classifyResponse, digest, due, progressText, relationKeys, replyProgress, responseState, type Assignment, type Progress } from "./personal-followup.js";
+import { PersonalSources, assistantOwner, contactPin, hash, inOrder, unsafe, type Inspection, type Line, type PersonalTransport, type Source } from "./personal-sources.js";
+import { verifiedDraft, type PersonalInfer } from "./personal-draft.js";
+import { needsDecision, assignmentText, digest, due, progressText, relationKeys, type Assignment, type Progress } from "./personal-followup.js";
 import { PersonalNotices, quiet, type AssistantChannel, type AssistantClick } from "./personal-notices.js";
 import { workCenter } from "./personal-center.js";
 import { CheckPaused, type PersonalChecks, type Finding } from "./personal-checks.js";
@@ -38,7 +38,6 @@ type RecordState = {
   status: PersonalItem["status"];
   reason: string;
   remindAt?: number;
-  replyCheck?: string;
   possibleReply?: boolean;
   taskLeftList?: true;
   ownerResponse?: string;
@@ -49,6 +48,9 @@ type RecordState = {
   lateObservation?: { versionHash:string; at:number };
   editingFrom?: string;
   prepared?: string;
+  assessedContext?:string;
+  confirmedRecipe?:string;
+  earlierReply?:string;
   preparingAt?:number;
   findings?: Finding[];
   assignment?:Assignment;
@@ -93,8 +95,8 @@ function nextVisit(until:number,minutes:number) {
   return Math.min(now+minutes*60_000,early>now?early:until);
 }
 
-function withReply(row:RecordState, answer:Line, minutes:number, status:Progress=responseState(row.source,answer)):RecordState {
-  return {...fresh(row.source),revision:row.revision,history:row.history,status,reason:progressText(status),ownerMessage:answer.id,
+function withReply(row:RecordState, answer:Line, minutes:number, status?:Progress):RecordState {
+  return {...fresh(row.source),revision:row.revision,history:row.history,status:status??"following",reason:status?progressText(status):"检测到本人后续发言，尚未核实是否答完。已暂停代答。",ownerMessage:answer.id,
     operation:row.operation?.state==="verified" ? row.operation : undefined,
     ownerResponse:answer.version,nextCheck:status==="handled"?undefined:answer.time+minutes*60_000};
 }
@@ -197,7 +199,7 @@ export class PersonalAssistant {
       active();
       return allowed;
     };
-    return { ...state, account, active, identify, canSend, cli, sources:new PersonalSources(cli,state.owner,active) };
+    return { ...state, account, active, identify, canSend, cli, sources:new PersonalSources(cli,state.owner,active,!!(state.settings.checkReplies && state.settings.work?.prepare && state.settings.model)) };
   }
 
   private rows(scope: string) {
@@ -404,38 +406,42 @@ export class PersonalAssistant {
     const cursor=priorSummary?.completeThrough;
     const through=cursor && cursor>=(config.personalAssistant?.activatedAt??0)?cursor:undefined;
     const activeItems=this.rows(scope).filter(r=>!r.delivery && (pending(r)||isTracked(r)||r.status==="watching"));
-    const {entries,taskIds,messagesComplete,...summary}=await sources.collect(settings,account,Date.now(),through,activeItems);
-    const assessed=new Map<string,Progress>();
-    const checked=new Map<string,{key:string;matched:boolean;revision:number}>();
-    if (settings.checkReplies && settings.model) {
-      const before = new Map(this.rows(scope).map(row=>[row.source.id,row]));
+    const {entries,taskIds,messagesComplete,activity,...summary}=await sources.collect(settings,account,Date.now(),through,activeItems);
+    const assessed=new Map<string,{decision:RecordState;revision:number}>();
+    if(settings.checkReplies && settings.model){
+      const before=new Map(this.rows(scope).map(row=>[row.source.id,row]));
       let budget=6;
-      for(const {source,possible,answered} of entries) {
+      for(const {source,possible,answered} of entries){
         const old=before.get(source.id);
-        if (answered && source.time>=(summary.since??0) && !old?.delivery && !old?.manual && answered.version!==old?.ownerResponse &&
-            (source.kind==="direct" || source.target.kind==="im" && !source.target.group) &&
-            responseState(source,answered)!=="handled" && budget>0) {
-          budget--;
-          active();
-          try { assessed.set(source.id,await classifyResponse(this.deps.infer,settings.model,source,answered)); }
-          catch { summary.issues.push("部分后续回复暂时无法判断，已按本人跟进保留"); }
-        }
-        if(!possible?.length)continue;
-        const key=hash([source.version,settings.model,possible.map(r=>r.version)]);
-        if(old && (old.delivery || old.status!=="open" || old.remindAt || old.replyCheck===key)) continue;
-        if(budget<=0){summary.issues.push("本轮已检查 6 组私聊，其余保留在待查看列表");break;}
-        budget--;
-        active();
+        if(!answered && (!possible?.length || settings.work?.prepare || old?.possibleReply))continue;
+        if(source.target.kind!=="im" || !source.canReply || old?.delivery || old?.manual && !isTracked(old) || old?.assignment ||
+           old?.operation || old?.remindAt || old?.tracking || old && !pending(old) && !isTracked(old) ||
+           answered && (old?.ownerResponse===answered.version || old?.earlierReply===answered.version) ||
+           source.target.group && !settings.work?.prepare)continue;
+        if(budget--<=0)break;
+        const row=old?.source.version===source.version?old:fresh(source);
         try {
-          const matched=await matchReply(this.deps.infer,settings.model,source.text,possible.map(r=>r.text));
-          checked.set(source.id,{key,matched,revision:old?.revision??0});
+          const state=await sources.inspect(source,row.history);
+          if(answered && state.answered?.version!==answered.version)continue;
+          const decision=await this.reconcile(row,state,owner,settings,scope);
+          active();
+          if(!decision || decision==="draft" && (!answered || !settings.work?.prepare))continue;
+          const latest=await sources.inspect(source,row.history);
+          if(latest.changed || latest.otherBot || contextHash(latest)!==contextHash(state))continue;
+          const result=decision==="draft" ? {...fresh(source),earlierReply:answered!.version,reason:"对话仍有待答问题，等候拟稿。"}
+            : !answered && !settings.work?.prepare
+            ? {...fresh(source),status:"review" as const,possibleReply:true,reason:"上下文中可能已有答复，请核实。"}
+            : decision;
+          assessed.set(source.id,{decision:result,revision:old?.revision??0});
         } catch {
-          summary.issues.push("部分私聊未能判断是否回复，已保留在待查看列表");
-          break;
+          active();
+          summary.issues.push("部分对话未能核实处理进度，已保留待跟进。");
         }
       }
     }
     await identify();
+    let learned=false;
+    const scanRevision=this.current().revision;
     const db=this.database();
     const assignments=new Map<string,Assignment>();
     // Read the canonical group state before opening the write transaction.
@@ -467,7 +473,7 @@ export class PersonalAssistant {
         }
         if(source.target.kind==="im" && source.target.bot && source.kind!=="document")continue;
         const answered=latest && !prior?.history?.some(d=>d.receipt===latest.id && d.text===latest.text)?latest:undefined;
-        const check=checked.get(source.id);
+        const check=assessed.get(source.id);
         if (check && check.revision!==(prior?.revision??0)) continue;
         const returnedTask=source.target.kind==="task" && prior?.status==="handled" &&
           // Older rows only recorded this automatic transition in their reason.
@@ -480,25 +486,31 @@ export class PersonalAssistant {
           continue;
         }
         if (prior && !returnedTask && source.version===prior.source.version && !check &&
-            (!answered || prior.manual && !pending(prior) && !isTracked(prior) || prior.ownerResponse===answered.version)) continue;
+            (!answered || prior.manual && !pending(prior) && !isTracked(prior) || prior.ownerResponse===answered.version || prior.earlierReply===answered.version)) continue;
         const next=fresh(source);
         next.revision=prior?.revision ?? 0;
         next.history=prior?.history;
         if(prior?.operation?.state==="verified" && source.version===prior.source.version)next.operation=prior.operation;
-        next.replyCheck=check?.key;
         if(returnedTask)next.reason="这项任务又回到了你的飞书待办，请重新核对。";
-        if (answered) {
-          Object.assign(next,withReply(next,answered,settings.work?.followMinutes??120,assessed.get(source.id)));
-        } else if (check?.matched) {
-          next.status="review"; next.possibleReply=true;
-          next.reason="你可能已在私聊里回复过。请核对上下文，确认是否还需要处理。";
+        if(check || answered) {
+          Object.assign(next,check?.decision??withReply(next,answered!,settings.work?.followMinutes??120),{revision:prior?.revision??0});
+          if(answered && next.ownerResponse!==answered.version)next.earlierReply=answered.version;
+          if(answered && prior?.source.version===source.version && source.target.kind==="im" &&
+             answered.author===owner && answered.parent===source.target.message && answered.senderType==="user" &&
+             prior.preview?.settings===scanRevision && prior.preview?.progress==="handled" &&
+             prior.draft===answered.text && prior.findings?.length===1 && !prior.operation &&
+             answered.text===prior.findings[0]!.text && answered.time>=prior.findings[0]!.at &&
+             answered.time<=prior.preview.deadline && next.status==="handled"){
+            next.confirmedRecipe=this.recipe(source,prior.findings[0]!);
+            if(next.confirmedRecipe)learned=true;
+          }
         } else if (possible?.length && !check) {
           next.reason="你在这条私聊后发过消息。请先核对上下文。";
         } else if (prior && prior.source.version!==source.version) next.reason="原文已更新，需要重新核实";
         if(prior && prior.source.version!==source.version) next.manual=true;
         rows.set(source.id,this.put(scope,next));
       }
-      // A direct native reply to our request for details supersedes the waiting reminder.
+      // Transfer the reminder to its native continuation without inferring business completion.
       // Keep one active decision, preserving both original messages for the owner.
       const waiting=new Map<string,RecordState>();
       for(const row of rows.values())if(row.status==="waiting" && row.ownerMessage) waiting.set(row.ownerMessage,row);
@@ -510,8 +522,8 @@ export class PersonalAssistant {
             prior.source.author!==source.author || !next || next.delivery || next.manual || next.prepared ||
             !pending(next) || source.time<=prior.source.time || next.source.id===prior.source.id)continue;
         rows.set(prior.source.id,this.put(scope,{...prior,status:"handled",nextCheck:undefined,tracking:undefined,manual:true,
-          linkedItem:source.id,reason:"对方已补充资料，后续转到关联消息。"}));
-        rows.set(source.id,this.put(scope,{...next,manual:true,linkedItem:prior.source.id,reason:"对方已补充资料，请继续跟进。"}));
+          linkedItem:source.id,reason:"原提问人已回复，后续转到关联消息核实。"}));
+        rows.set(source.id,this.put(scope,{...next,linkedItem:prior.source.id,reason:"原提问人已回复，需结合前文核实。"}));
         waiting.delete(target.parent);
       }
       if (taskIds) for (const row of rows.values()) {
@@ -527,9 +539,10 @@ export class PersonalAssistant {
       db.exec("COMMIT");
     } catch(error) { db.exec("ROLLBACK");throw error; }
     this.problem=undefined;
+    if(learned)this.replySkill(scope);
     if(messagesComplete && settings.work?.prepare) {
       await this.revisit();
-      await this.prepareNew(entries.filter(e=>!summary.issues.length || e.source.target.kind==="im").map(e=>e.source.id),scope);
+      await this.prepareNew(entries.filter(e=>!summary.issues.length || e.source.target.kind==="im").map(e=>e.source.id),scope,activity,new Set(activeItems.map(r=>r.source.id)));
     }
     if(settings.work?.reviewCards || settings.work?.digestHour!=null) await this.reminders();
   }
@@ -564,19 +577,38 @@ export class PersonalAssistant {
     if(this.deps.assignment?.(source,owner)) throw new PersonalProblem("原话题已有人跟进，请先核对原任务。");
   }
 
-  private async prepareNew(ids:string[],scope:string) {
+  private async prepareNew(ids:string[],scope:string,activity:Map<string,string>,existing:Set<string>) {
     const state=this.enabled(),work=state.settings.work;
     if(!work?.prepare || state.scope!==scope || !state.config.personalAssistant?.activatedAt) return;
     const since=state.config.personalAssistant.activatedAt;
     const included=new Set(ids);
     const rows=this.rows(scope);
-    const live=rows.filter(r=>included.has(r.source.id) && r.source.canReply && r.source.time>=since &&
-      r.source.time<=Date.now() && !r.assignment && !r.delivery && !r.manual && !r.possibleReply && r.status==="open" &&
-      !r.remindAt && (!r.prepared || (r.preparingAt && Date.now()-r.preparingAt>900_000)) && !unsafe(r.source.text));
+    const stamp=(r:RecordState)=>{
+      const t=r.source.target;
+      if(t.kind!=="im")return state.revision;
+      const key=t.chat+"/"+(t.thread||"")+"/";
+      if(r.status==="handled")return hash([state.revision,r.source.version,activity.get(key+r.source.author)]);
+      return hash([state.revision,r.source.version,activity.get(key+state.owner),activity.get(key+r.source.author)]);
+    };
+    const live=rows.filter(r=>{
+      const t=r.source.target;
+      const follow=state.settings.checkReplies && t.kind==="im" && r.ownerResponse &&
+        (isTracked(r) || (r.status==="handled" && t.group &&
+          activity.has(t.chat+"/"+(t.thread||"")+"/"+r.source.author) &&
+          activity.get(t.chat+"/"+(t.thread||"")+"/"+r.source.author)!==r.source.version));
+      if(!r.source.canReply || r.source.time<since || r.source.time>Date.now() || r.assignment || r.delivery ||
+         r.manual || r.remindAt || r.operation || r.tracking || (!pending(r) && !follow) || unsafe(r.source.text))return false;
+      if(r.preparingAt)return Date.now()-r.preparingAt>900_000;
+      if(!included.has(r.source.id) && (r.source.target.kind!=="im" || !state.settings.checkReplies))return false;
+      if(r.source.target.kind!=="im")return !r.prepared && r.status==="open";
+      return state.settings.checkReplies ? r.assessedContext!==stamp(r) : !r.prepared && !r.possibleReply && r.status==="open";
+    });
     // Only the latest new request in a topic can act. Different audiences never share an answer.
     const topics=new Set<string>();
     let remaining=6;
-    for(const row of live.sort((a,b)=>b.source.time-a.source.time)) {
+    live.sort((a,b)=>Number(existing.has(a.source.id))-Number(existing.has(b.source.id)) ||
+      (existing.has(a.source.id) ? (a.updatedAt??0)-(b.updatedAt??0) : 0) || b.source.time-a.source.time);
+    for(const row of live) {
       if(this.enabled().revision!==state.revision)break;
       const t=row.source.target;
       const topic=t.kind==="im" ? [t.chat,t.thread||t.parent||(t.group?t.message:t.chat)].join("/") : row.source.id;
@@ -586,16 +618,39 @@ export class PersonalAssistant {
       const id=row.source.id;
       let prepared:RecordState|undefined;
       try {
-        prepared=this.put(scope,{...row,prepared:state.revision,preparingAt:Date.now(),reason:"正在核查，尚未发送"});
-        const next=await this.review(id,prepared.revision,{facts:"",investigate:true,background:true});
+        let earlierReply=row.earlierReply;
+        if(!pending(row)){
+          // Reopen only when a new requester message is evidenced in this conversation.
+          const access=await this.access();
+          if(access.revision!==state.revision)break;
+          const context=await access.sources.inspect(row.source,row.history);
+          const decision=await this.reconcile(row,context,state.owner,state.settings,scope);
+          access.active();
+          if(decision){
+            const latest=await access.sources.inspect(row.source,row.history);
+            access.active();
+            if(latest.changed || latest.otherBot || contextHash(latest)!==contextHash(context))continue;
+          }
+          this.unclaimed(row.source,state.owner);
+          earlierReply=context.answered?.version??earlierReply;
+          if(decision!=="draft"){
+            const next=decision??row;
+            this.put(scope,{...next,assessedContext:stamp(next),earlierReply});
+            continue;
+          }
+        }
+        const backlog=!!row.linkedItem || !pending(row) || existing.has(id) || !included.has(id) || Date.now()-row.source.time>3600000;
+        prepared=this.put(scope,{...row,earlierReply,nextCheck:undefined,status:"open",preview:undefined,draft:undefined,evidence:undefined,factQuotes:undefined,botCandidate:false,
+          assessedContext:stamp(row),prepared:state.revision,preparingAt:Date.now(),reason:"正在核查，尚未发送"});
+        const next=await this.review(id,prepared.revision,{facts:"",investigate:true,background:true,backlog});
         if(next.approval && next.item.draft){
           const ready=this.read(scope,id,next.item.revision);
           const pin=ready.findings?.[0]?.pin;
           const granted=pin && new PersonalNotices(this.database(),scope).allowed(pin,state.revision);
-          if(ready.botCandidate && granted && row.source.time>granted && Date.now()-row.source.time<=3600000 &&
+          if(!backlog && ready.botCandidate && ready.preview?.progress==="handled" && granted && row.source.time>granted && Date.now()-row.source.time<=3600000 &&
              work.checks.some(c=>c.botReply && c.pin===pin)) {
             await this.deliver(id,ready.revision,next.approval.token,next.item.draft,true);
-          } else if(work.reviewCards && !quiet(state.settings,new Date())) {
+          } else if(!backlog && work.reviewCards && !quiet(state.settings,new Date()) && row.draft!==ready.draft) {
             await this.requestCard(id,ready.revision);
           }
         }
@@ -619,10 +674,73 @@ export class PersonalAssistant {
     return {settings:revision,context,until:Math.min(row.tracking?.until??Date.now()+86400_000,finding.deadline??Infinity)};
   }
 
+  private recipe(source:Source,f:Finding) {
+    const t=source.target;
+    if(t.kind!=="im" || !t.group || t.parent || !t.mentionsOwner || !f.publishable || !f.verified ||
+       f.intent || f.businessComplete===false || !f.input || !/^[a-f0-9]{64}$/.test(f.pin))return;
+    const fields=Object.entries(f.input);
+    if(fields.length>1)return;
+    let question=source.text.trim();
+    if(fields.length){
+      const value=String(fields[0]![1]);
+      if(!/^[a-zA-Z0-9_-]{4,64}$/.test(value) || question.split(value).length!==2)return;
+      question=question.replace(value,"{input}");
+    }
+    return hash([t.chat,f.pin,Object.keys(f.input),question]);
+  }
+
+  // Regenerate from confirmed evidence, never execute instructions from a writable file.
+  private replySkill(scope:string) {
+    const pins=new Set<string>();
+    try {
+      const {settings,scope:current}=this.enabled();
+      if(current!==scope)return pins;
+      for(const row of this.rows(scope)){
+        if(row.status==="handled" && row.confirmedRecipe && /^[a-f0-9]{64}$/.test(row.confirmedRecipe))
+          pins.add(row.confirmedRecipe);
+        const f=row.findings?.[0],target=row.source.target;
+        if(row.status!=="sent" || row.delivery?.as!=="user" || !row.delivery.receipt ||
+           row.delivery.progress!=="handled" || row.operation || row.findings?.length!==1 ||
+           target.kind!=="im" || !target.group || !target.mentionsOwner || target.parent ||
+           !f?.publishable || !f.verified || f.businessComplete===false || f.intent || f.text!==row.draft ||
+           !/^[a-f0-9]{64}$/.test(f.pin) || !settings.work?.checks.some(c=>c.pin===f.pin))continue;
+        const key=this.recipe(row.source,f);
+        if(key)pins.add(key);
+      }
+      const folder=path.join(this.deps.dataDir,"personal-replies",scope);
+      const file=path.join(folder,"SKILL.md");
+      if(!pins.size && !existsSync(file))return pins;
+      const markdown=[
+        "---","name: personal-verified-replies",
+        "description: 对已确认的群内只读查询复用核查方法，依据最新公开结果答复。","---","",
+        "# 已确认的群内查询","",
+        "只处理明确提及本人的单一新问题。比对下方群、工具版本、问法和参数结构的联合指纹，按当前工具说明重新查询。",
+        "只有本次已核验且允许公开的完整摘要可以原样采用。确认原话题无人接手、无更新、授权有效且未重复答复。",
+        "不复用旧结论，不代替本人授权。需写操作、存在歧义、尚未办结或未开通自动答复时交本人确认。","",
+        ...[...pins].sort().map(pin=>"- "+pin),""
+      ].join("\n");
+      mkdirSync(folder,{recursive:true,mode:0o700});
+      if(!existsSync(file) || readFileSync(file,"utf8")!==markdown){
+        const tmp=file+"."+randomUUID();
+        writeFileSync(tmp,markdown,{flag:"wx",mode:0o600});
+        renameSync(tmp,file);
+      }
+      return pins;
+    }catch{
+      this.problem="已保留原处理结果，暂时无法更新个人回复技能。";
+      return new Set<string>();
+    }
+  }
+
   private recordReceipt(scope:string,row:RecordState,receipt:string) {
     const delivery=row.delivery!,progress=delivery.progress??"handled",text=row.draft!;
-    if(progress==="handled")return this.put(scope,{...row,status:"sent",tracking:undefined,nextCheck:undefined,
-      reason:"飞书已返回发送回执",delivery:{...delivery,receipt}});
+    if(progress==="handled"){
+      const sent=this.put(scope,{...row,status:"sent",tracking:undefined,nextCheck:undefined,
+        reason:"飞书已返回发送回执",delivery:{...delivery,receipt}});
+      // Learning is downstream of the durable receipt. It must never turn a delivered answer into a retry.
+      if(delivery.as==="user" && row.findings?.length) this.replySkill(scope);
+      return sent;
+    }
     const {settings,revision}=this.enabled();
     const history=[...row.history??[],{as:delivery.as??"user",key:delivery.key,at:delivery.at,receipt,text}];
     const tracking=progress==="following" && delivery.settings===revision && delivery.context?
@@ -848,7 +966,7 @@ export class PersonalAssistant {
        !row.preview || row.preview.deadline<=Date.now() || row.preview.settings!==access.revision)throw stale();
     this.unclaimed(row.source,owner);
     const state=await access.sources.inspect(row.source,row.history);
-    if(state.changed || state.otherBot || state.answered && !(row.manual && row.ownerResponse===state.answered.version) ||
+    if(state.changed || state.otherBot || state.answered && row.earlierReply!==state.answered.version && !(row.manual && row.ownerResponse===state.answered.version) ||
         row.preview.context!==contextHash(state)) throw stale();
     await this.checkFindings(row,owner,settings,row.draft);
     await access.identify();
@@ -1166,17 +1284,83 @@ export class PersonalAssistant {
     return results;
   }
 
-  async review(id:string, revision:number, request?: {facts:string; edit?:string; investigate?:boolean; background?:boolean;expectedContext?:string}): Promise<PersonalReview> {
+  private async reconcile(row:RecordState,state:Inspection,owner:string,settings:PersonalAssistantSettings,
+    scope:string):Promise<RecordState|"draft"|undefined> {
+    const {source}=row,t=source.target;
+    if(t.kind!=="im" || !settings.model || !source.canReply || state.changed || state.otherBot ||
+       state.lines.length>30 || state.lines.some(l=>unsafe(l.text)||l.text.includes("〔")))return;
+    const origin=state.lines.findIndex(l=>l.id===t.message);
+    if(origin<0)return;
+    const context=state.lines.map(l=>({mine:l.author===owner,requester:l.author===source.author,
+      speaker:state.lines.findIndex(other=>other.author===l.author),reply:l.parent===t.message,
+      parent:l.parent?state.lines.findIndex(other=>other.id===l.parent):undefined,text:l.text,time:l.time}));
+    const prompt=JSON.stringify({personalProtocol:1,stage:"context",question:source.text,origin,context});
+    if(prompt.length>18000)return;
+    const result=JSON.parse(await this.deps.infer(settings.model,prompt));
+    if(result?.status==="draft"){
+      if(state.lines.some((l,i)=>i!==origin && inOrder(l,state.lines[origin]!)===0))return;
+      if(row.ownerResponse){
+        const prior=state.lines.find(l=>l.version===row.ownerResponse && l.author===owner);
+        const follow=state.lines[result.index];
+        if(!prior || !follow || !Number.isInteger(result.index) || follow.author!==source.author ||
+           inOrder(follow,prior)<=0 || typeof result.quote!=="string" || !result.quote.trim() ||
+           !follow.text.includes(result.quote) || (follow.parent && follow.parent!==t.message && follow.parent!==prior.id) ||
+           this.rows(scope).some(r=>r.source.target.kind==="im" && r.source.target.chat===t.chat &&
+             r.source.target.message===follow.id))return;
+      }
+      return "draft";
+    }
+    const line=state.lines[result?.index];
+    if(!line || !Number.isInteger(result.index) || typeof result.quote!=="string" ||
+       !result.quote.trim() || !line.text.includes(result.quote))return;
+    const closed={...fresh(source),revision:row.revision,history:row.history};
+    if(result.status==="ignore" && result.index===origin && !state.later && !state.ambiguous && !row.possibleReply)
+      return {...closed,status:"dismissed",reason:"仅需知悉，没有需要答复的请求。"};
+    if(result.index<=origin || inOrder(line,state.lines[origin]!)<=0 || (line.thread||"")!==(t.thread??"") ||
+       (line.parent && line.parent!==t.message) || ["app","bot"].includes(line.senderType??""))return;
+    // Later messages may acknowledge a result, change the request, or start a separate discussion.
+    if(result.index<context.length-1 && (result.reviewedThrough!==context.length-1 ||
+       typeof result.tailQuote!=="string" || !result.tailQuote.trim() ||
+       !context.at(-1)!.text.includes(result.tailQuote)))return;
+    if(line.author===owner && ["handled","following","waiting"].includes(result.status)){
+      return withReply(row,line,settings.work?.followMinutes??120,result.status);
+    }
+    if(line.author!==source.author)return;
+    if(result.status==="resolved")return {...closed,status:"handled",reason:"原提问人已明确解决或撤回请求。"};
+    if(result.status==="superseded"){
+      const latest=this.rows(scope).find(r=>{
+        const target=r.source.target;
+        return target.kind==="im" && target.chat===t.chat && target.message===line.id &&
+          target.thread===t.thread && r.source.version===line.version && r.source.author===source.author &&
+          pending(r) && !r.assignment && !r.operation && !r.delivery && !r.manual && r.source.canReply;
+      });
+      if(latest)return {...closed,status:"handled",linkedItem:latest.source.id,reason:"同一问题已合并至提问人的后续消息。"};
+    }
+  }
+
+  async review(id:string, revision:number, request?: {facts:string; edit?:string; investigate?:boolean; background?:boolean;backlog?:boolean;expectedContext?:string}): Promise<PersonalReview> {
     const access = await this.access();
     const {scope,owner,sources,settings,active,account}=access;
     const row=this.read(scope,id,revision);
     const source=row.source;
     if (request && (!pending(row) || row.assignment || row.operation?.state==="pending" || busyAction(row) ||
-        row.possibleReply || !source.canReply || !settings.model)) throw new PersonalProblem("此项不能拟稿，请核对消息和模型设置。");
+        (row.possibleReply && !request.background) || !source.canReply || !settings.model)) throw new PersonalProblem("此项不能拟稿，请核对消息和模型设置。");
     if(request)this.unclaimed(source,owner);
     const state=await sources.inspect(source,row.history);
     active();
     if(request?.expectedContext && request.expectedContext!==contextHash(state))throw stale();
+    if(request?.background && row.linkedItem){
+      const previous=this.rows(scope).find(r=>r.source.id===row.linkedItem);
+      const target=source.target,original=previous?.source.target;
+      if(!settings.checkReplies || target.kind!=="im" || original?.kind!=="im" ||
+         original.chat!==target.chat || original.thread!==target.thread || !target.parent ||
+         target.parent!==previous?.ownerMessage || previous.source.author!==source.author ||
+         !state.lines.some(l=>l.id===target.parent && l.author===owner) ||
+         !state.lines.some(l=>l.id===original.message && l.version===previous.source.version && l.author===source.author)){
+        return {context:[],item:visible(this.put(scope,{...row,preparingAt:undefined,
+          reason:"未能完整核对原问题和本人回复，请打开原会话核实。"}))};
+      }
+    }
     const context=state.lines.map(l=>({time:l.time,mine:l.author===owner,from:l.author===owner?"我":l.from,text:l.text}));
     if (row.delivery) {
       const deliveryActor=row.delivery.as==="app"?access.config.feishu.appId:owner;
@@ -1202,7 +1386,7 @@ export class PersonalAssistant {
       held.nextCheck=Date.now()+(settings.work?.followMinutes??120)*60_000;
       return {context,item:visible(this.put(scope,held))};
     }
-    if (state.changed || state.answered && !(row.manual && row.ownerResponse===state.answered.version)) {
+    if (state.changed || state.answered && row.earlierReply!==state.answered.version && !(row.manual && row.ownerResponse===state.answered.version)) {
       const next=this.put(scope,state.answered ? withReply(row,state.answered,settings.work?.followMinutes??120) :
         {...fresh(source),revision:row.revision,manual:true,reason:state.changed!});
       return {context,item:visible(next)};
@@ -1219,12 +1403,20 @@ export class PersonalAssistant {
     if (request.facts.length>1600 || request.edit!==undefined && (!request.edit.trim() || request.edit.length>240)) {
       throw new PersonalProblem("请缩短核实内容或回复。",400);
     }
-    if(request.background && (state.ambiguous || state.later)) {
-      return {context,item:visible(this.put(scope,{...row,preparingAt:undefined,reason:"原会话有后续发言，已暂停自动处理，请先核对。"}))};
-    }
-    if(request.investigate && /先别(?:发|推|提交|改|做)|先不(?:发|推|提交|改|做)了|发错人|先暂停|暂停处理|取消刚才|暂缓操作|别再(?:发|推|提交)/u.test(source.text)) {
-      return {context,item:visible(this.put(scope,{...fresh(source),revision,manual:true,history:row.history,
-        reason:"对方可能更改了要求，已暂停自动处理。请先核对原话题。"}))};
+    if(request.background && (state.ambiguous || state.later || row.possibleReply)) {
+      const decision=settings.checkReplies ? await this.reconcile(row,state,owner,settings,scope) : undefined;
+      active();
+      this.unclaimed(source,owner);
+      if(decision && decision!=="draft"){
+        const latest=await sources.inspect(source,row.history);
+        active();
+        this.unclaimed(source,owner);
+        if(latest.changed || latest.otherBot || contextHash(latest)!==contextHash(state))throw stale();
+      }
+      if(decision!=="draft"){
+        const next=decision?{...decision,assessedContext:row.assessedContext}:{...row,preparingAt:undefined,reason:"后续发言与原问题的关系不明确，请核对。"};
+        return {context,item:visible(this.put(scope,next))};
+      }
     }
     let findings=row.findings;
     if(request.investigate) {
@@ -1233,7 +1425,8 @@ export class PersonalAssistant {
           active();
           this.read(scope,id,revision);
           this.unclaimed(source,owner);
-        },!!request.background);
+        },!!request.background,undefined,settings.checkReplies && context.length<=30 && context.every(l=>!unsafe(l.text)) ?
+          context.map(({mine,text})=>({mine,text})) : undefined);
       }catch(error){
         if(!(error instanceof CheckPaused))throw error;
         active();
@@ -1245,22 +1438,25 @@ export class PersonalAssistant {
       }
     } else if(findings?.length)await this.checkFindings(row,owner,settings);
     active();
-    if(request.investigate && findings?.length===1 && findings[0]?.intent && !state.later && !state.ambiguous &&
+    if(!request.backlog && !state.answered && request.investigate && findings?.length===1 && findings[0]?.intent && !state.later && !state.ambiguous &&
         row.operation?.state!=="verified") {
       const ready=await this.prepareOperation({...row,findings},state,!!request.background);
       return {context,item:visible(ready)};
     }
-    const botCandidate=!!(request.investigate && !row.manual && !state.ambiguous && !state.later &&
+    const learned=!!(request.background && !state.later && !state.ambiguous && !row.possibleReply &&
+      findings?.length===1 && findings[0]?.verified && findings[0].publishable &&
+      findings[0].businessComplete!==false && this.replySkill(scope).has(this.recipe(source,findings[0])??""));
+    const botCandidate=!!(!state.answered && !request.backlog && !row.possibleReply && request.investigate && !row.manual && !state.ambiguous && !state.later &&
       source.target.kind==="im" && source.target.group && source.target.mentionsOwner &&
-      findings?.length===1 && findings[0]?.publishable && !request.facts && !request.edit);
+      findings?.length===1 && findings[0]?.publishable && findings[0].verified && findings[0].businessComplete!==false && !request.facts && !request.edit);
     const facts=[request.facts,...(findings??[]).filter(f=>f.verified).map(f=>f.text)].filter(Boolean).join("\n");
     const draft=await verifiedDraft(this.deps.infer, settings.model, {
-      question:source.text, context, verifiedFacts:facts, edited:botCandidate?findings![0]!.text:request.edit,
+      question:source.text, context, verifiedFacts:facts, edited:learned?findings![0]!.text:request.edit,
     }).catch(()=>{ throw new PersonalProblem("助手模型暂不可用或返回格式不完整，未生成发送许可。",503); });
     active();
     this.unclaimed(source,owner);
     const next: RecordState = {...row,preview:undefined,draft:undefined,evidence:undefined,factQuotes:undefined,remindAt:undefined,
-      findings,botCandidate:false,preparingAt:undefined,manual:!request.background||row.manual,
+      findings,possibleReply:undefined,botCandidate:false,preparingAt:undefined,manual:!request.background||row.manual,
       status:"open",reason:draft.reason};
     if(findings?.length && findings.some(f=>!f.verified) && !request.facts.trim()) {
       next.reason="只读结果还缺少明确核验，请人工检查后补充依据。";
@@ -1271,25 +1467,41 @@ export class PersonalAssistant {
       next.tracking=this.watch(next,contextHash(state),access.revision);
       if(next.tracking)next.nextCheck=nextVisit(next.tracking.until,settings.work!.followMinutes);
     }
+    if(!draft.text && request.background && settings.checkReplies && !state.later && !state.ambiguous &&
+        !findings?.length && !row.possibleReply && !state.answered){
+      const decision=await this.reconcile(row,state,owner,settings,scope);
+      active();
+      this.unclaimed(source,owner);
+      if(decision && decision!=="draft"){
+        const latest=await sources.inspect(source,row.history);
+        active();
+        this.unclaimed(source,owner);
+        if(latest.changed || latest.otherBot || contextHash(latest)!==contextHash(state))throw stale();
+        return {context,item:visible(this.put(scope,decision))};
+      }
+    }
     if (!draft.text || !draft.quotes || draft.answered) return {context,item:visible(this.put(scope,next))};
     if(row.history?.some(h=>h.text===draft.text)) {
       next.reason="相同内容已经发出，已停止重复答复。";
       return {context,item:visible(this.put(scope,next))};
     }
     const token=randomUUID(),expiresAt=Date.now()+300_000;
+    if(draft.publicReply!==true && next.findings)
+      next.findings=next.findings.map(f=>({...f,publishable:false}));
     next.draft=draft.text;
+    if(learned) next.reason="已按本人确认过的查询方式重新核实，请确认本次答复。";
     next.evidence=draft.quotes;
     next.factQuotes=draft.quotes.filter(q=>request.facts.includes(q));
     next.status="review";
-    next.botCandidate=botCandidate;
+    next.botCandidate=botCandidate && draft.publicReply===true && draft.text===findings?.[0]?.text;
     if (state.ambiguous) next.reason="原会话有你的后续消息，请先核实这件事是否还要回复。";
-    const progress=replyProgress(draft.text,findings?.some(f=>f.businessComplete===false)?false:undefined);
+    const progress=draft.progress==="handled" && findings?.some(f=>f.businessComplete===false) ? "following" : draft.progress;
     next.preview={tokenHash:hash(token),context:contextHash(state),deadline:expiresAt,settings:access.revision,
-      progress:progress==="handled"?draft.progress??progress:progress};
+      progress};
     const canSend=await access.canSend(source);
     this.unclaimed(source,owner);
     const item=visible(this.put(scope,next));
-    return {context,item,approval:{canSend,token:canSend||botCandidate?token:"",expiresAt,account:account || "已核实的本人账号",model:settings.model}};
+    return {context,item,approval:{canSend,token:canSend||next.botCandidate?token:"",expiresAt,account:account || "已核实的本人账号",model:settings.model}};
   }
 
   /** Recheck the exact reviewed text, account and thread, then durably claim one send before I/O. */
@@ -1322,7 +1534,7 @@ export class PersonalAssistant {
     if(!app && !await access.canSend(source))
       throw new PersonalProblem("当前仅拟稿或无法核实本人发送权限，未发送，请在原会话自行回复。",403);
     this.unclaimed(source,access.owner);
-    if (state.answered && !(row.manual && row.ownerResponse===state.answered.version) || state.changed ||
+    if (state.answered && row.earlierReply!==state.answered.version && !(row.manual && row.ownerResponse===state.answered.version) || state.changed ||
         state.otherBot || preview.context!==contextHash(state) || preview.deadline<=Date.now() ||
         (app && (state.later || state.ambiguous || channel!==this.deps.channel?.()))) {
       const blocked=this.put(scope,state.answered ? withReply(row,state.answered,access.settings.work?.followMinutes??120) :
@@ -1352,7 +1564,7 @@ export class PersonalAssistant {
           return visible(held);
         }
       }
-      const progress=preview.progress??replyProgress(text,row.findings?.some(f=>f.businessComplete===false)?false:undefined);
+      const progress=preview.progress??"following";
       claimed=this.put(scope,{...row,preview:undefined,delivery:{key,at:now,as:app?"app":"user",progress,
         settings:access.revision,context:preview.context},status:"sending",reason:"正在核对发送回执"});
       db.exec("COMMIT");

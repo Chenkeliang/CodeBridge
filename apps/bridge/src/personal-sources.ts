@@ -16,6 +16,7 @@ export type Source = Pick<PersonalItem, "kind" | "title" | "from" | "text" | "ti
   & { id: string; target: Target; version: string; author: string };
 export type Inspection = { lines: Line[]; answered?: Line; changed?: string; ambiguous: boolean; tail?: string; later?:boolean;otherBot?:boolean };
 export type Sweep = NonNullable<PersonalSnapshot["lastSync"]> & {
+  activity:Map<string,string>;
   messagesComplete:boolean;
   entries: Array<{ source: Source; answered?: Line; possible?: Line[] }>;
   taskIds?: Set<string>;
@@ -83,7 +84,7 @@ const sourceKey = (target: Target) => hash(target.kind === "im" ? ["im", target.
 const canQuote = (s: string) => Boolean(s) && s.length <= 1600 && !s.includes("〔") && !unsafe(s);
 // The official CLI renders IM timestamps at minute precision, often in descending order.
 // Array order cannot break a tie. A zero result means both directions remain possible.
-function inOrder(a: Line,b: Line) {
+export function inOrder(a: Line,b: Line) {
   if (a.time!==b.time) return a.time-b.time;
   if (a.parent===b.id) return 1;
   if (b.parent===a.id) return -1;
@@ -95,7 +96,7 @@ function unique(lines: Line[]) { return [...new Map(lines.map(l=>[l.id,l])).valu
 
 /** A focused, bounded read of the owner's CLI. No group tool or incoming message can supply its flags. */
 export class PersonalSources {
-  constructor(private readonly cli: PersonalTransport, private readonly owner: string, private readonly active: () => void) {}
+  constructor(private readonly cli: PersonalTransport, private readonly owner: string, private readonly active: () => void, private readonly reconcile=false) {}
 
   private async pages(query: Query, limit = 40) {
     const values: Raw[] = [];
@@ -142,7 +143,7 @@ export class PersonalSources {
     activeItems: ReadonlyArray<{source:Source;ownerMessage?:string}>=[]): Promise<Sweep> {
     const normalStart = now - settings.lookbackHours * 3600_000;
     const since = Math.max(now-7*86400_000, Math.min(normalStart, through ? through-120_000 : normalStart));
-    const output: Sweep = { at: now, since, messages: 0, documents: 0, tasks: 0, issues: [], entries: [],messagesComplete:true };
+    const output: Sweep = { at: now, since, messages: 0, documents: 0, tasks: 0, issues: [], entries: [],activity:new Map(),messagesComplete:true };
     const missed = !!through && through<since;
     const results = new Map<string,Raw>(), atMe = new Set<string>();
     const docs = new Set(settings.watchDocuments.map(url => url.replace(/\/$/, "")));
@@ -195,6 +196,16 @@ export class PersonalSources {
         unquoted.set(chat,messages);
       }
     }
+    // A change of conversation wakes up paused drafts, including older inbox items.
+    const latest=new Map<string,Line>();
+    for(const row of results.values()){
+      const chat=str(row.chat_id),line=imLine(row);
+      if(!chat || row.deleted || !line.time)continue;
+      const key=chat+"/"+(line.thread||"")+"/"+line.author;
+      const last=latest.get(key);
+      if(!last || inOrder(line,last)>0)latest.set(key,line);
+    }
+    for(const [key,line] of latest)output.activity.set(key,line.version);
     output.messages = results.size;
     // Only a native reply in the same chat can update an older local item outside the search results.
     for(const {source} of activeItems) {
@@ -231,7 +242,7 @@ export class PersonalSources {
           (direct ? str(raw(row.sender).name) : str(row.chat_name)) && ["text","post"].includes(str(row.msg_type))),
       };
       const later = target.thread ? lastByThread.get(inChat(chat,target.thread)) : undefined;
-      const answered=answers.get(inChat(chat,line.id)) ?? (later && inOrder(later,line)>0 ? later : undefined);
+      const answered=answers.get(inChat(chat,line.id)) ?? (!this.reconcile && later && inOrder(later,line)>0 ? later : undefined);
       // A subsequent unquoted message is not by itself a reply. Never mix different chats or topics.
       const possible = !answered && direct && source.canReply && !target.thread
         ? unquoted.get(chat)?.filter(r => inOrder(r,line)>=0 && r.time-line.time<=2*3600_000).sort(inOrder).slice(0,4)
@@ -339,14 +350,18 @@ export class PersonalSources {
     const later = rows.filter(r=>r.id!==id && (!r.time || inOrder(r,origin)>=0));
     const own = later.filter(r=>r.author===this.owner);
     const answered = own.filter(r=>r.parent===id ||
-      ((target.kind==="comment" || (origin.thread && r.thread===origin.thread)) && inOrder(r,origin)>0)).at(-1);
+      ((target.kind==="comment" || (!this.reconcile && origin.thread && r.thread===origin.thread)) && inOrder(r,origin)>0)).at(-1);
     const groupRoot=target.kind==="im" && target.group && !target.thread;
     const ambiguous = own.some(l=>!groupRoot || !l.thread && !l.parent) && !answered;
     if (!answered && (later.length>24 || later.some(r=>!r.time || !r.author))) return unavailable("后续上下文无法完整核实，请在飞书查看");
+    const parent=groupRoot && this.reconcile ? rows.find(l=>l.id===target.parent) : undefined;
     const lines = groupRoot
-      ? rows.filter(r=>r.id===id || r.parent===id || r.id===target.parent)
+      ? rows.filter(r=>r.id===id || r.parent===id || r.id===target.parent || r.id===parent?.parent ||
+          (this.reconcile && !r.thread && !r.parent && (r.author===source.author || r.author===this.owner) &&
+           inOrder(r,origin)>=0))
       : rows.slice(Math.max(0,pos-4));
-    if (answered && lines.length>32) return {lines:[origin,answered], answered, ambiguous:false};
+    if (lines.length>30 || later.some(l=>!l.time || !l.author))
+      return unavailable("上下文不完整，暂停判断和代答，请回到原会话核实。");
     const relevant=later.some(l=>!groupRoot || l.parent===id || !l.thread && !l.parent);
     const otherBot=target.kind==="im" && !!target.group && later.some(l=>
       ["app","bot"].includes(l.senderType??"") && (l.parent===id || !!target.thread && l.thread===target.thread));

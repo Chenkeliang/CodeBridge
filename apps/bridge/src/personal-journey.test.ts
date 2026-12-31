@@ -74,9 +74,9 @@ console.log(JSON.stringify(answer));
   const checks=new PersonalChecks({config:()=>config,directory,policy:new PolicyEngine(registry),channel:()=>undefined});
   const infer=vi.fn(async(_m:string,q:string)=>{
     const data=JSON.parse(q);
-    if(data.stage==="inspect")return JSON.stringify({queries:[{pin:"c0",input:{ref:"T425"}}]});
+    if(data.stage==="inspect")return JSON.stringify({intent:"action",queries:[{pin:"c0",input:{ref:"T425"}}]});
     return JSON.stringify(data.stage==="draft"?{reply:data.verifiedFacts}:
-      {complete:true,safe:true,supported:true,alreadyHandled:false,quotes:[data.verifiedFacts]});
+      {complete:true,safe:true,supported:true,alreadyHandled:false,progress:"handled",quotes:[data.verifiedFacts]});
   });
   const msg=(id:string,content:string,actor=peer,chat="oc_pair")=>({message_id:id,content,chat_id:chat,chat_type:"p2p",msg_type:"text",
     sender:{id:actor,sender_type:"user",name:"同事"},create_time:Date.now()});
@@ -206,7 +206,7 @@ it("reconciles an approved operation across preference changes, never under revo
   f.advance(2);
   f.messages.push({...f.msg("om_native","已处理，已完成交付。",owner),reply_to:"om_case"});
   await f.service.refresh();
-  expect(f.get(row)).toMatchObject({status:"handled",operation:{state:"verified"}});
+  expect(f.get(row)).toMatchObject({status:"following",operation:{state:"verified"},reason:expect.stringContaining("尚未核实")});
   expect(f.phases()).toEqual(["inspect","preview","preview","execute","verify"]);
   expect(f.personalReply).not.toHaveBeenCalled();
   const {DatabaseSync}=createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
@@ -294,6 +294,7 @@ it("checks earlier near a deadline and stops at expiry without claiming completi
 },15000);
 it("keeps a query-only message read-only and does not propose even if the tool suggests an action",async()=>{
   const f=await journey();
+  f.infer.mockResolvedValueOnce(JSON.stringify({intent:"read",queries:[{pin:"c0",input:{ref:"T425"}}]}));
   const row=await f.ask("om_lookup",peer,"oc_pair","只查 T425，不用操作。");
   expect(row.operation).toBeUndefined();
   expect(f.phases()).toEqual(["inspect"]);
@@ -304,6 +305,7 @@ it("treats missing information and a request to pause as normal holds, never as 
   f.infer.mockResolvedValueOnce(JSON.stringify({missing:true}));
   const first=await f.ask("om_missing",peer,"oc_pair","帮我看看进度。");
   expect(first.reason).toContain("缺少");
+  f.infer.mockResolvedValueOnce(JSON.stringify({intent:"pause"}));
   const pause=await f.ask("om_pause",peer,"oc_pair","数量要改，先别发。");
   expect(pause.reason).toContain("暂停");
   expect(f.service.snapshot().warning).toBeUndefined();
