@@ -52,6 +52,8 @@ export interface RunRequest {
   personalBot?: { channel: BotChannel; actorId: string; agentRevision: string };
   /** Never supply the host control plane to a delegated Feishu run. */
   delegated?: true;
+  /** Single-run Feishu outbound credential, never a Runner management token. */
+  trustedRunToken?: string;
   scheduledTask?: true;
   /** Restrict the internal tools and ACP approvals for bounded observations. */
   backgroundReadOnly?: true;
@@ -212,7 +214,9 @@ export interface TemporaryAgentGrant {
   grantId: string;
   appId: string;
   grantedBy: string;
-  expiresAt: number;
+  expiresAt: number | null;
+  scope?: "chat" | "topic";
+  topicId?: string;
   senderName: string;
 }
 

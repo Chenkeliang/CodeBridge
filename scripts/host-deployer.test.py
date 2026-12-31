@@ -2028,6 +2028,7 @@ class Tests(unittest.TestCase):
             if args[0]=="show": return sources[args[1].split(":",1)[1]].encode()
             if args[0]=="rev-parse" and args[1]==commit+"^": return baseline.encode()
             raise AssertionError(args[0])
+        self.review_git = git
         def check():
             job=dict(self.job,commit=commit)
             with patch.object(self.d,"git",side_effect=git):
@@ -2084,6 +2085,201 @@ class Tests(unittest.TestCase):
         file.rename(alias)
         file.symlink_to(alias)
         with self.assertRaises(m.DeployError): check()
+
+    def scoped_review(self, extra=None):
+        module = "apps/bridge/src/group-grants.ts"
+        fixture = "apps/bridge/src/catalog.test.ts"
+        files = [module, fixture, "apps/bridge/src/group-policy-runtime.ts", "apps/bridge/src/cli.ts",
+                 "apps/bridge/src/session-api.ts", "apps/bridge/src/session-runtime-api.ts",
+                 "apps/bridge/src/management-api.ts", "apps/bridge/src/outbound-api.ts",
+                 "packages/channel-feishu/src/bridge.ts", "packages/channel-feishu/src/decision-card.ts",
+                 "packages/core/src/types.ts", "packages/runner-host/src/server.ts"]
+        sources = {name: (Path(__file__).resolve().parents[1] / name).read_text() for name in files}
+        old = ("CREATE TABLE temporary_agents(\n"
+               "      appId TEXT NOT NULL, chatId TEXT NOT NULL, userId TEXT NOT NULL, grantedBy TEXT NOT NULL,\n"
+               "      expiresAt INTEGER NOT NULL, revokedAt INTEGER, grantId TEXT NOT NULL, senderName TEXT NOT NULL,\n"
+               "      PRIMARY KEY(appId,chatId,userId))")
+        self.groups = self.data / "group-grants.sqlite"
+        with contextlib.closing(sqlite3.connect(self.groups)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute(old)
+            db.execute("CREATE TABLE proposal_journal(app TEXT PRIMARY KEY, body TEXT NOT NULL)")
+            db.execute("CREATE TABLE decisions(app, chat, proposal, actor, decision, at, PRIMARY KEY(app,chat,proposal))")
+            db.execute("CREATE TABLE grants(app TEXT, chat TEXT, version INTEGER, body TEXT, PRIMARY KEY(app,chat))")
+            db.execute("CREATE TABLE changes(seq INTEGER PRIMARY KEY, app TEXT,chat TEXT,actor TEXT,at INTEGER,version INTEGER,body TEXT)")
+            db.execute("INSERT INTO grants VALUES('app','chat',1,'{}')")
+            db.commit()
+            objects = db.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+        self.groups.chmod(0o600)
+        meta = {"scope": "empty-temporary-agents-v2", "database": self.groups.name,
+                "schemaHash": m.hashlib.sha256(json.dumps(objects).encode()).hexdigest()}
+        ddl = [(module, "-    this.db.exec(`CREATE TABLE IF NOT EXISTS temporary_agents(")]
+        for name in (module, fixture):
+            ddl.extend((name, "+" + line) for line in sources[name].splitlines()
+                       if any(change in line for change in ("CREATE TABLE ", "DROP TABLE ", "ALTER TABLE "))
+                       and "CREATE TABLE IF NOT EXISTS" not in line)
+        return self.reviewed_change(sources, meta, ddl + (extra or []))
+
+    def test_scoped_review_only_empty_and_verified(self):
+        check, file, receipt = self.scoped_review()
+        self.assertIn("scopedGrants", check())
+        for change in ({"schemaHash": "0"*64}, {"baseline": "0"*40}, {"database": "other.sqlite"},
+                       {"sourceHashes": dict(receipt["sourceHashes"], **{"apps/bridge/src/cli.ts": "0"*64})}):
+            m.atomic(file, {**receipt, **change})
+            with self.assertRaises(m.DeployError):
+                check()
+        m.atomic(file, receipt)
+        with contextlib.closing(sqlite3.connect(self.groups)) as db:
+            db.execute("INSERT INTO temporary_agents VALUES('a','c','u','o',1,1,'id','member')")
+            db.commit()
+            with self.assertRaises(m.DeployError):
+                check()
+            db.execute("DELETE FROM temporary_agents")
+            db.execute("INSERT INTO proposal_journal VALUES('app',?)",
+                       (json.dumps({"x":{"temporary":{},"state":"pending"}}),))
+            db.commit()
+            with self.assertRaises(m.DeployError):
+                check()
+        self.assertFalse(any("bootout" in args for args in self.fake.calls))
+
+    def test_scoped_review_rejects_other_ddl(self):
+        check, _, _ = self.scoped_review([(m.GRANT_MODULE, "+ DROP TABLE grants")])
+        with self.assertRaisesRegex(m.DeployError, "unexpected scoped grant migration"):
+            check()
+
+    def test_scoped_grants_snapshot_and_rollback(self):
+        check, _, _ = self.scoped_review()
+        job = check()
+        with contextlib.closing(sqlite3.connect(self.groups)) as db:
+            db.execute("UPDATE grants SET version=2")
+            db.commit()
+            self.d.backup_scoped_grants(job)
+            backup = self.d.grant_backup(job)
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+            with m.read_state(backup) as saved:
+                self.assertEqual(saved.execute("SELECT version FROM grants").fetchone(), (2,))
+                self.assertNotIn("scope", m.columns(saved, "temporary_agents"))
+            self.d.switch_scoped_grants(job)
+            self.assertIn("scope", m.columns(db, "temporary_agents"))
+            db.execute("UPDATE grants SET version=3")
+            db.commit()
+            self.d.switch_scoped_grants(job, rollback=True)
+            self.d.switch_scoped_grants(job, rollback=True)
+            self.assertNotIn("scope", m.columns(db, "temporary_agents"))
+            self.assertEqual(db.execute("SELECT version FROM grants").fetchone(), (3,))
+
+    def test_scoped_grants_late_write_and_corrupt_backup(self):
+        check, _, _ = self.scoped_review()
+        job = check()
+        self.d.backup_scoped_grants(job)
+        with contextlib.closing(sqlite3.connect(self.groups)) as db:
+            db.execute("INSERT INTO temporary_agents VALUES('a','c','u','o',1,1,'id','member')")
+            db.commit()
+            with self.assertRaises(m.DeployError):
+                self.d.switch_scoped_grants(job)
+            self.assertNotIn("scope", m.columns(db, "temporary_agents"))
+            self.assertEqual(db.execute("SELECT count(*) FROM temporary_agents").fetchone(), (1,))
+            db.execute("DELETE FROM temporary_agents")
+            db.commit()
+            sidecar = Path(str(self.d.grant_backup(job)) + "-shm")
+            sidecar.write_bytes(b"unexpected")
+            with self.assertRaisesRegex(m.DeployError, "backup changed"):
+                self.d.switch_scoped_grants(job)
+            sidecar.unlink()
+            self.d.grant_backup(job).write_bytes(b"bad snapshot")
+            with self.assertRaisesRegex(m.DeployError, "backup changed"):
+                self.d.switch_scoped_grants(job)
+            self.assertNotIn("scope", m.columns(db, "temporary_agents"))
+
+    def test_scoped_grants_refuse_replaced_database(self):
+        check, _, _ = self.scoped_review()
+        job = check()
+        self.d.backup_scoped_grants(job)
+        self.groups.rename(self.data / "original.sqlite")
+        shutil.copyfile(self.d.grant_backup(job), self.groups)
+        self.groups.chmod(0o600)
+        with self.assertRaisesRegex(m.DeployError, "replaced after backup"):
+            self.d.switch_scoped_grants(job)
+
+    def test_scoped_grants_failed_ddl_verification_is_atomic(self):
+        check, _, _ = self.scoped_review()
+        job = check()
+        self.d.backup_scoped_grants(job)
+        verify = self.d.grant_state
+        def fail_after_create(db, schema):
+            result = verify(db, schema)
+            if result[0] == m.GRANTS_V2:
+                raise m.DeployError("simulated post-DDL failure")
+            return result
+        with patch.object(self.d, "grant_state", side_effect=fail_after_create):
+            with self.assertRaisesRegex(m.DeployError, "post-DDL"):
+                self.d.switch_scoped_grants(job)
+        with m.read_state(self.groups) as db:
+            self.assertEqual(verify(db, job["scopedGrants"]["schema"])[0], m.GRANTS_V1)
+
+    def test_scoped_grants_block_rollback_after_use(self):
+        check, _, _ = self.scoped_review()
+        job = check()
+        job["previousPlist"] = str(self.plist)
+        self.d.backup_scoped_grants(job)
+        self.d.switch_scoped_grants(job)
+        with contextlib.closing(sqlite3.connect(self.groups)) as db:
+            db.execute("INSERT INTO temporary_agents VALUES('a','c','u','o',NULL,NULL,'id','member','topic','T')")
+            db.commit()
+            with self.assertRaises(m.DeployError):
+                self.d.require_rollback_readers(job)
+            db.execute("DELETE FROM temporary_agents")
+            db.execute("INSERT INTO decisions VALUES('a','c','id','o','trusted_closed',1)")
+            db.commit()
+            self.d.rollback(job)
+            self.assertEqual(job["state"], "recovery_failed")
+            self.assertTrue((self.d.root / "maintenance.json").exists())
+            self.assertIn("scope", m.columns(db, "temporary_agents"))
+            self.assertFalse(any("bootout" in args for args in self.fake.calls))
+
+    def scoped_publish(self, failure=None):
+        self.scoped_review()
+        old = plistlib.loads(self.plist.read_bytes())
+        old["EnvironmentVariables"] = {"CODEBRIDGE_RELEASE_COMMIT": "a"*40}
+        self.plist.write_bytes(plistlib.dumps(old))
+        app = self.d.root / "releases/release/app"
+        (app / "packages/runner-host/dist").mkdir(parents=True)
+        (app / "packages/runner-host/dist/cli.js").write_text("runner")
+        self.job.update(app=str(app), commit="b"*40, hashes=self.d.hashes(app))
+        def verify(release_id, *args, **kwargs):
+            if release_id == "release":
+                with m.read_state(self.groups) as db:
+                    self.assertIn("scope", m.columns(db, "temporary_agents"))
+                if failure:
+                    raise failure
+        with patch.object(self.d, "git", side_effect=self.review_git), patch.object(self.d, "verify", side_effect=verify):
+            self.d.publish(self.job)
+
+    def test_scoped_grants_publish_and_manual_rollback(self):
+        self.scoped_publish()
+        self.assertEqual(self.job["state"], "published", self.job.get("error"))
+        self.job["manualRollback"] = True
+        self.d.publish(self.job)
+        self.assertEqual(self.job["state"], "rolled_back", self.job.get("error"))
+        with m.read_state(self.groups) as db:
+            self.assertNotIn("scope", m.columns(db, "temporary_agents"))
+
+    def test_scoped_grants_failed_verification_reverts_schema(self):
+        self.scoped_publish(m.DeployError("bad candidate"))
+        self.assertEqual(self.job["state"], "rolled_back", self.job.get("error"))
+        self.assertIn("bad candidate", self.job["error"])
+        with m.read_state(self.groups) as db:
+            self.assertNotIn("scope", m.columns(db, "temporary_agents"))
+
+    def test_scoped_grants_crash_after_switch(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.scoped_publish(KeyboardInterrupt())
+        self.d.state = json.loads(self.d.state_path.read_text())
+        self.d.recover()
+        job = self.d.state["jobs"]["release"]
+        self.assertEqual(job["state"], "rolled_back", job.get("error"))
+        with m.read_state(self.groups) as db:
+            self.assertNotIn("scope", m.columns(db, "temporary_agents"))
 
     def historic_review(self,table):
         grant=table=="temporary_agents"

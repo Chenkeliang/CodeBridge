@@ -56,7 +56,7 @@ export interface ManagedChannel {
       grantedBy: string; grantedAt: number; expiresAt: number;
     }>>;
     bindings?:Record<string,Array<{id:string;version:string;epoch:number;reason?:string;expiresAt?:number}>>;
-    temporary?: Array<{id:string;grantedBy:string;expiresAt:number}>;
+    temporary?: Array<{id:string;grantedBy:string;expiresAt:number|null;scope?:"chat"|"topic";topicId?:string;grantId?:string}>;
     effectiveRules?:Record<string, Record<string,{readOnly:boolean;confirm:string}>>;
     denied?: Record<string,string[]>;
     direct?: Record<string,string[]>;

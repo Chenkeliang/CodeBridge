@@ -71,7 +71,10 @@ export function registerSessionRuntimeCommandRoutes(
         replyContext.alert || !replyContext.senderId || !/^oc_\w+\|[^|]+$/.test(delivery.conversationId) ||
         !/^[a-f0-9]{24}$/.test(temporary.grantId) || typeof temporary.appId !== "string" ||
         typeof temporary.senderName !== "string" || !/^ou_\w+$/.test(temporary.grantedBy) ||
-        !Number.isSafeInteger(temporary.expiresAt) || temporary.expiresAt <= Date.now()))
+        (temporary.scope===undefined ? temporary.topicId!==undefined || temporary.expiresAt===null :
+          temporary.scope==="chat" ? temporary.topicId!=="" || replyContext.threadId!==undefined :
+          temporary.scope!=="topic" || !temporary.topicId || temporary.topicId!==replyContext.threadId) ||
+        (temporary.expiresAt!==null && (!Number.isSafeInteger(temporary.expiresAt) || temporary.expiresAt <= Date.now()))))
       return c.json({ error: "invalid_temporary_grant" }, 403);
     if (replyContext !== undefined && (origin !== "channel" || !delivery
       || delivery.channel !== "feishu" || actorRef?.channel !== "feishu"

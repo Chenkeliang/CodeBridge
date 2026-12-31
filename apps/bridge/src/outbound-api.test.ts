@@ -392,6 +392,22 @@ undefined,
 });
 
 describe("Feishu CLI gateway caller boundary", () => {
+  it("limits a delegated credential to its active run and Feishu delivery",async()=>{
+    const {bridge}=makeApp({readFeishuCli:async()=>({ok:true})});
+    const store={getRun:()=>({id:"run_example",status:"running",turnId:"turn_example"}),
+      listDeliveries:(channel:string)=>channel==="feishu"?[{runId:"run_example",turnId:"turn_example",
+        conversationId:"oc_example|omt_a",replyToMessageId:"om_example"}]:[]} as unknown as SqliteEventStore;
+    let current=true;
+    const app=createOutboundApp(bridge,TOKEN,{workItemStore:store,
+      trustedRun:(id,key)=>current && id==="run_example" && key==="scoped"});
+    const request=(route:string,id="run_example")=>app.request(post(route,{runId:id,args:["im","+chat-messages-list"]},"scoped"));
+    expect((await request("/v1/feishu-cli/exec")).status).toBe(200);
+    expect((await request("/v1/feishu-cli/exec","run_other")).status).toBe(401);
+    expect((await request("/deploy/command")).status).toBe(401);
+    expect((await request("/outbound/alert-status")).status).toBe(401);
+    current=false;
+    expect((await request("/v1/feishu-cli/exec")).status).toBe(401);
+  });
   it("binds L1 to a running Feishu delivery and keeps L0 independent of a channel", async () => {
     let status = "running", channel = "feishu";
     const calls: unknown[] = [];

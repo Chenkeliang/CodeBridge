@@ -1050,7 +1050,13 @@ export class RunnerHost {
       yield { type: "done", exitCode: 1 };
       return;
     }
-    const reserved = request.scheduledTask ? this.options.config.automation?.reserveInteractive ?? 0 : 0;
+    const trusted = request.delegated && !!request.trustedRunToken && !request.backgroundReadOnly && !request.scheduledTask;
+    if (trusted && this.maxConcurrent < 2) {
+      yield {type:"error",message:"Runner 需要至少两个并发位置才能保留机主容量。",fatal:true};
+      yield {type:"done",exitCode:1};
+      return;
+    }
+    const reserved = trusted ? 1 : request.scheduledTask ? this.options.config.automation?.reserveInteractive ?? 0 : 0;
     while (this.active.size >= Math.max(1, this.maxConcurrent - reserved)) {
       if (lifecycle.cancelRequested) return;
       await new Promise((r) => setTimeout(r, 100));
@@ -1204,6 +1210,8 @@ export class RunnerHost {
           },
         )],
         extraEnv: restricted ? { HOME: os.homedir(), PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "en_US.UTF-8" }
+          : trusted ? { ...await this.buildAgentEnv(request), FCB_TOKEN:request.trustedRunToken!,
+              RUNNER_TOKEN:"", FEISHU_APP_SECRET:"", TELEGRAM_BOT_TOKEN:"" }
           : request.delegated
           ? { FCB_API: "", FCB_TOKEN: "", FCB_RUN_ID: "", FCB_CHAT_ID: "", FCB_TOPIC_ID: "",
               RUNNER_TOKEN: "", FEISHU_APP_SECRET: "", TELEGRAM_BOT_TOKEN: "" }
@@ -1218,7 +1226,7 @@ export class RunnerHost {
       if (profile.type === "pi-sdk") {
         yield* this.executePiRun(request.runId, ctx);
       } else {
-        yield* this.executeAcpRun(request.runId, ctx, sessionLease?.lost, request.delegated || request.backgroundReadOnly);
+        yield* this.executeAcpRun(request.runId, ctx, sessionLease?.lost, request.delegated || request.backgroundReadOnly, trusted);
       }
     } finally {
       if (localAttachments.length > 0) {
@@ -1233,6 +1241,7 @@ export class RunnerHost {
     ctx: RunContext,
     sessionLockLost?: Promise<Error>,
     delegated = false,
+    trusted = false,
   ): AsyncGenerator<AgentEvent> {
     const handleRef: Parameters<typeof runAcpSession>[2] = {};
     const instance = ctx.acpInstance;
@@ -1271,7 +1280,7 @@ export class RunnerHost {
       if (idx >= 0) queue.splice(idx, 1);
       if (queue.length === 0) this.pendingPermissions.delete(runId);
     };
-    const permissionPolicy = delegated || paired || (instance && this.acpPermissionPolicy === "auto_allow")
+    const permissionPolicy = (delegated && !trusted) || paired || (instance && this.acpPermissionPolicy === "auto_allow")
       ? "prompt_deny" : this.acpPermissionPolicy;
     const requestDecision =
       permissionPolicy === "prompt_feishu"

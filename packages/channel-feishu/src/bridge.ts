@@ -113,7 +113,9 @@ export interface FeishuBridgeOptions {
   personalEdit?: (message: FeishuMessage) => Promise<boolean>;
   /** The host supplies the trusted owner binding, independent of the chat administrator list. */
   isHostOwner?: (senderId: string) => boolean;
-  temporaryAgent?: (message: FeishuMessage) => TemporaryAgentGrant | undefined;
+  trustedPermission?: FeishuCardHost["trustedPermission"];
+  usesRestrictedAgent?: (message:FeishuMessage)=>boolean;
+  trustedAccess?: (message:FeishuMessage) => Promise<TemporaryAgentGrant|string>;
   onDeparture?: (chat: string, users: string[]) => void;
   groupCommand?: (msg: FeishuMessage) => boolean;
   routeOwner?: (msg:FeishuMessage,topic:string,priorSource?:string,priorReply?:string)=>Promise<boolean>;
@@ -743,7 +745,10 @@ export class FeishuBridge {
     // Owner speech belongs to the host or alert thread. Never classify the
     // arguments of unrelated slash commands as group-management requests.
     const explicitGroup = /^\/(?:group-policy|group-run|group-confirm|group-check|cap|capabilities|case|escalate|takeover)(?:\s|$)/iu.test(msg.content.trim());
-    const direct=action || ((isDm || !hostOwner || explicitGroup) && this.options.groupCommand?.(msg));
+    const trusted = !isDm && !hostOwner && msg.senderKind==="user" && !msg.content.trim().startsWith("/")
+      && !this.options.isAlertMessage?.(msg.chatId,msg.rootId??boundTopic??msg.messageId)
+      && !this.options.usesRestrictedAgent?.(msg) && this.options.trustedAccess;
+    const direct=action || (!trusted && (isDm || !hostOwner || explicitGroup) && this.options.groupCommand?.(msg));
     if (saved[scope]) return;
     const parent = prior && (prior.source === msg.replyToMessageId || prior.reply === msg.replyToMessageId) ? prior : undefined;
     const natural = isDm && !restricted && !direct && collaboration && this.options.routeOwner && hostOwner &&
@@ -760,24 +765,12 @@ export class FeishuBridge {
         topicActive: alert || Boolean(msg.threadId && (prior || this.botParticipatedTopics.has(msg.threadId))),
       })) return;
       if (this.options.isMaintenance?.()) return this.sendMarkdown(msg.chatId, "正在维护，请稍后重试。", msg.messageId);
-      // Keep delegated turns out of every owner, session-control and alert command path.
-      if (!isDm && !hostOwner && !direct && !alert && this.sessionIngress && msg.senderKind === "user" &&
-          !msg.content.trim().startsWith("/") && topicId) {
-        const grant = this.options.temporaryAgent?.(msg);
-        if (grant && grant.appId === this.config.feishu.appId && grant.expiresAt > Date.now() &&
-            this.options.isHostOwner?.(grant.grantedBy)) {
-          const senderName = grant.senderName;
-          const prompt = [
-            "本轮为所有者临时授权的群内使用人。使用人不代表所有者，不可转授权、审批、管理权限或部署发布。",
-            "本机登录态属于所有者。禁止读取无关私人文件或修改本机配置。生产写入或对外发送前须展示方案、影响和回退办法，等待有权人员确认。仅在原群回复必要的脱敏结果。",
-            JSON.stringify({ senderId: msg.senderId, senderName, grantedBy: grant.grantedBy }),
-            FEISHU_POST_OUTPUT_STYLE_GUIDANCE,
-            msg.content,
-          ].join("\n\n");
-          if (msg.threadId) this.botParticipatedTopics.add(msg.threadId);
-          await this.submitAndStream({ ...msg, senderName }, prompt, topicId, false, false, grant);
-          return;
-        }
+      if (trusted) {
+        if (!this.sessionIngress) return this.sendMarkdown(msg.chatId,"Agent 暂不可用。",msg.messageId);
+        const grant=await trusted(msg).catch(()=>"无法核实使用授权，未执行。");
+        if (typeof grant==="string") return this.sendMarkdown(msg.chatId,grant,msg.messageId);
+        await this.resumeTrusted(msg,grant);
+        return;
       }
       // Acknowledging a case is distinct from authorizing a business operation.
       if (alert && msg.senderKind === "user" && msg.rawContentType === "text"
@@ -864,37 +857,9 @@ export class FeishuBridge {
       return;
     }
 
-    let attachments = msg.attachments ?? [];
-    if ((msg.resources?.length ?? 0) > 0 && this.channel) {
-      try {
-        const result = await downloadInboundAttachments(
-          this.channel,
-          msg.messageId,
-          msg.resources ?? [],
-        );
-        attachments = result.attachments;
-        if (result.skipped.length > 0) {
-          await this.sendMarkdown(
-            msg.chatId,
-            `部分附件未处理：\n${result.skipped.map((item) => `- ${item}`).join("\n")}`,
-            msg.messageId,
-          );
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        await this.sendMarkdown(
-          msg.chatId,
-          `❌ 附件下载失败，将仅按文字处理：${message}\n\n` +
-            "用户发送的图片和文件需使用「消息资源」接口下载，请确认应用已开通：\n" +
-            "- `im:message` 或 `im:message:readonly`\n" +
-            "- `im:resource`（上传用；下载用户附件主要靠前者）",
-          msg.messageId,
-        );
-      }
-      // 附件全部失败且没有可用文字时，不要空跑 Agent。
-      if (!attachments.length && !resolveInboundPrompt(msg.content, 0)) return;
-      msg = { ...msg, attachments };
-    }
+    const inbound=await this.withAttachments(msg);
+    if (!inbound) return;
+    msg=inbound;
 
     // 记录话题/会话最近一条入站消息，供出站 API 回贴到正确的话题
     this.lastInboundMessageId.update((current) => ({
@@ -1115,11 +1080,60 @@ export class FeishuBridge {
   }
 
   /** 组装话题/引用上下文并启动 agent 流式回复 */
+  private async withAttachments(msg:FeishuMessage) {
+    let attachments = msg.attachments ?? [];
+    if ((msg.resources?.length ?? 0) > 0 && this.channel) {
+      try {
+        const result = await downloadInboundAttachments(
+          this.channel,
+          msg.messageId,
+          msg.resources ?? [],
+        );
+        attachments = result.attachments;
+        if (result.skipped.length > 0) {
+          await this.sendMarkdown(
+            msg.chatId,
+            `部分附件未处理：\n${result.skipped.map((item) => `- ${item}`).join("\n")}`,
+            msg.messageId,
+          );
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await this.sendMarkdown(
+          msg.chatId,
+          `❌ 附件下载失败，将仅按文字处理：${message}\n\n` +
+            "用户发送的图片和文件需使用「消息资源」接口下载，请确认应用已开通：\n" +
+            "- `im:message` 或 `im:message:readonly`\n" +
+            "- `im:resource`（上传用；下载用户附件主要靠前者）",
+          msg.messageId,
+        );
+      }
+      // 附件全部失败且没有可用文字时，不要空跑 Agent。
+      if (!attachments.length && !resolveInboundPrompt(msg.content, 0)) return;
+      msg = { ...msg, attachments };
+    }
+
+    return msg;
+  }
+
+  async resumeTrusted(msg:FeishuMessage, grant:TemporaryAgentGrant) {
+    if (!this.sessionIngress || this.disconnecting || this.options.isMaintenance?.() ||
+        grant.appId!==this.config.feishu.appId || !this.options.isHostOwner?.(grant.grantedBy) ||
+        (msg.threadId??"")!==grant.topicId || grant.expiresAt!==null && grant.expiresAt<=Date.now())
+      throw Error("使用授权不可用");
+    const inbound=await this.withAttachments({...msg,senderName:grant.senderName});
+    if (!inbound) return;
+    const prompt=resolveInboundPrompt(inbound.content,inbound.attachments?.length??0);
+    if (!prompt) return;
+    await this.dispatchToAgent(inbound,prompt,msg.threadId??msg.messageId,undefined,grant);
+  }
+
   private async dispatchToAgent(
     msg: FeishuMessage,
     agentPrompt: string,
     topicId: string | undefined,
     alertReply?: FeishuAlertReply,
+    temporary?: TemporaryAgentGrant,
   ): Promise<void> {
     // 话题根消息 + 引用回复注入 prompt；拉取失败降级，不阻断
     let contextPrefix: string | undefined;
@@ -1127,8 +1141,8 @@ export class FeishuBridge {
       try {
         contextPrefix = await buildInboundPromptPrefix(
           this.channel,
-          msg,
-          topicId === msg.messageId ? undefined : topicId,
+          temporary ? {...msg,threadId:msg.rootId??msg.threadId} : msg,
+          temporary ? undefined : topicId === msg.messageId ? undefined : topicId,
           this.config.feishu.appId,
           (text, messageId) => {
             const attachments = msg.attachments ?? [];
@@ -1223,7 +1237,7 @@ export class FeishuBridge {
 
     if (topicId) this.botParticipatedTopics.add(topicId);
 
-    const submission = alertReply
+    const submission = temporary ? this.submitAndStream(msg,finalPrompt,topicId,false,false,temporary) : alertReply
       ? this.submitAndStream(msg, finalPrompt, topicId, referenceOnly, true)
       : this.submitAndStream(msg, finalPrompt, topicId, referenceOnly);
     await submission
@@ -1244,6 +1258,7 @@ export class FeishuBridge {
 
   private cardHost(): FeishuCardHost {
     const host: FeishuCardHost = {
+      trustedPermission:this.options.trustedPermission,
       sendGroupResult: (delivery, text, hasResult) => this.sendGroupResult(delivery, text, hasResult),
       setGroupProcessing: async (turn, active) => {
         if (!this.channel) throw new Error("飞书通道未连接");
@@ -1448,7 +1463,7 @@ export class FeishuBridge {
     }
     const isGroupReply = msg.chatType === "group" && Boolean(msg.threadId || msg.rootId || msg.replyToMessageId);
     if (!temporary) await this.rotateStaleSession(msg.chatId, topicId, msg.messageId, isGroupReply);
-    const isAlert = alert || this.options.isAlertMessage?.(msg.chatId, msg.messageId);
+    const isAlert = !temporary && (alert || this.options.isAlertMessage?.(msg.chatId, msg.messageId));
     const threadId = msg.threadId ?? (isAlert ? topicId : undefined);
     const replyContext: ChannelReplyContext | undefined = msg.chatType === "group"
       ? { deliveryMode: "group_post", ...(threadId ? { threadId } : {}),
@@ -1926,7 +1941,7 @@ export class FeishuBridge {
   }
 
   /** Native identities from this app only; no organization-wide search or role inference. */
-  async sendCaseChoices(actor:string,heading:string,choices:{label:string;value:{kind:"case_choice" | "question" | "personal_review" | "work_action_v1";token:string}}[],view?:DecisionView){
+  async sendCaseChoices(actor:string,heading:string,choices:{label:string;value:{kind:"case_choice" | "question" | "personal_review" | "work_action_v1" | "trusted_permission";token:string}}[],view?:DecisionView){
     if(!this.channel||!/^ou_\w+$/.test(actor)||!choices.length||choices.length>5)throw Error("Invalid case choice");
     const content = choiceCard(heading, choices, view);
     const group = view?.readAccess?.group;
@@ -2135,7 +2150,7 @@ export class FeishuBridge {
         const notice = context.alert && noticeCurrent ? pending : undefined;
         const appendix = context.alert && closureCurrent ? closure : undefined;
         const noticeText = hasResult && notice?.recipients.length && !notice.feedbackKey ? undefined : notice?.text;
-        const result = groupPostReply(text, ref => context.alert || context.temporary ? undefined
+        const result = groupPostReply(text, ref => context.alert || (context.temporary && !context.temporary.scope) ? undefined
           : this.mentionRegistry.resolve({ chatId: chatId!, topicId: topic || undefined }, ref),
         { requester: context.senderId, recipients: notice?.recipients, notice: noticeText, appendix: appendix?.text });
         const sent = await this.sendGroupPost(delivery.replyToMessageId, Boolean(context.threadId), key, result.content);
@@ -2349,7 +2364,7 @@ export class FeishuBridge {
     if (context.sessionId && context.activeRunId && context.activeRunId !== excludeRunId) await this.sessionIngress.cancelRun(context.sessionId, context.activeRunId);
   }
 
-  async readAlertUserMessage(messageId: string, strict = false): Promise<FeishuMessage | undefined> {
+  async readAlertUserMessage(messageId: string, strict = false, includeMedia = false): Promise<FeishuMessage | undefined> {
     if (!this.channel) throw new Error("飞书未连接，无法核实结案指令");
     const client = this.channel.rawClient;
     const result = strict ? await client.request<Awaited<ReturnType<typeof client.im.v1.message.get>>>({
@@ -2362,7 +2377,7 @@ export class FeishuBridge {
       throw Object.assign(new Error("原消息不可用"), {code:message.deleted ? "withdrawn":"changed"});
     if (!message) return undefined;
     if (message.sender?.sender_type !== "user" || !message.sender.id?.startsWith("ou_")
-      || !message.chat_id || !["text", "post"].includes(message.msg_type ?? "")) {
+      || !message.chat_id || (!includeMedia && !["text", "post"].includes(message.msg_type ?? ""))) {
       if (strict) throw Object.assign(new Error("消息来源或格式不符"), {code:"mismatch"});
       return undefined;
     }

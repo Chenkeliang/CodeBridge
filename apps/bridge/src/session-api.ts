@@ -474,14 +474,15 @@ export function createSessionApp(options: SessionApiOptions, token: string) {
         body.attachments || body.reply_context || body.show_thinking !== false || agent.status !== "healthy" || !paired?.isCurrentRequest({
           actorId:actorRef.id, conversationId, replyToMessageId:String(body.reply_to_message_id), agentId:agent.agentId,cwd
         }))) return c.json({error:channel==="slack" ? "slack_binding_invalid" : "bot_binding_invalid"},403);
-    const temporary = (body.reply_context as { temporary?: { grantId?: unknown } } | undefined)?.temporary;
+    const temporary = (body.reply_context as { temporary?: { grantId?: unknown; scope?:unknown } } | undefined)?.temporary;
     if (temporary !== undefined && (actorRef?.channel !== "feishu" || !temporary ||
         typeof temporary.grantId !== "string" || !/^[a-f0-9]{24}$/.test(temporary.grantId)))
       return c.json({ error: "invalid_temporary_grant" }, 403);
     const slot: ChannelSlot = {
       channel,
       // A grant gets its own session. The delivery still targets the original group topic.
-      conversationId: temporary ? conversationId + "|temporary:" + temporary.grantId : conversationId,
+      conversationId: temporary ? conversationId + "|temporary:" + temporary.grantId +
+        (temporary.scope ? "|request:" + body.reply_to_message_id : "") : conversationId,
       agentId: agent.agentId,
       workspaceKey: canonicalWorkspaceKey(cwd ?? options.defaultCwd ?? "").key,
       generation,

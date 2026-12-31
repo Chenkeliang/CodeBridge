@@ -40,6 +40,7 @@ interface OutboundAppOptions {
   workItemStore?: SqliteEventStore;
   publishers?: () => OutboundPublisher[];
   followupSource?: (runId: string) => { chatId: string; topicId: string; sourceMessageId: string; creatorId: string } | undefined;
+  trustedRun?: (runId:string, token:string) => boolean;
   guardRequest?: MiddlewareHandler;
   taskTarget?: (runId: string) => AgentTaskTarget | undefined;
   taskFile?: (runId: string, filePath: string) => string | undefined;
@@ -58,7 +59,7 @@ export function createBridgeApp(
   mcpApp?: Hono,
   skillApp?: Hono,
   publishers?: () => OutboundPublisher[],
-  taskOptions?: Pick<OutboundAppOptions, "taskTarget" | "taskFile" | "followupSource" | "guardRequest">,
+  taskOptions?: Pick<OutboundAppOptions, "taskTarget" | "taskFile" | "followupSource" | "guardRequest" | "trustedRun">,
 ) {
   const app = createOutboundApp(bridge, token, {
     workItemStore,
@@ -138,6 +139,14 @@ export function createOutboundApp(
     if (auth === `Bearer ${token}`) {
       await next();
       return;
+    }
+    if (options.trustedRun && auth?.startsWith("Bearer ") && c.req.method==="POST" &&
+        ["/v1/feishu-cli/exec","/outbound/markdown","/outbound/mention","/outbound/file"].includes(c.req.path)) {
+      const body=await c.req.json().catch(()=>null);
+      if (typeof body?.runId==="string" && options.trustedRun(body.runId,auth.slice(7))) {
+        await next();
+        return;
+      }
     }
     // 发布者凭据只认已知的 /outbound/<route>，且收件人只取配置里写死的那一个：
     // 请求体给出的 chatId 依旧会被覆盖，发送方无法自己选收件人。

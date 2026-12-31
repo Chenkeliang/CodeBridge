@@ -2,6 +2,8 @@
 
 ## Unreleased — source after npm 0.1.0
 
+- Allow trusted Feishu members to request use of the host agent for an individual topic or ordinary chat. Existing temporary grants migrate to ordinary chat only. Back up the group grant database before upgrading Bridge and Runner together.
+
 - Send ordinary Feishu group messages from the host owner directly to the current agent or alert thread. Use `/group-policy` for grants and `/takeover` for case handoff.
 
 - Verify natural-language replies from Feishu alert approvers against the original message before handing them to the agent. Keep read-only investigation available when verification fails.

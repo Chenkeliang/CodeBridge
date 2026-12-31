@@ -47,6 +47,7 @@ export interface PendingFeishuStream {
 }
 
 export interface FeishuCardHost {
+  trustedPermission?(runId:string,requestId:string,title:string):Promise<void>;
   channel?: MarkdownCardStream;
   setGroupProcessing?(turn: PendingTurn, active: boolean): Promise<void>;
   sendGroupResult?(delivery: ChannelDeliveryRow, text: string, hasResult?: boolean): Promise<string>;
@@ -818,7 +819,10 @@ export class FeishuSessionWatcher {
       const resumed = this.resumedCards.get(event.runId);
       const agentEvent = event.payload.event as AgentEvent | undefined;
       const group = this.groupTurns.get(event.runId)?.turn;
-      if (group && agentEvent?.type === "permission_request") {
+      if (group?.replyContext?.deliveryMode==="group_post" && group.replyContext.temporary && agentEvent?.type==="permission_request") {
+        if (agentEvent.requestId) void this.host.trustedPermission?.(event.runId,agentEvent.requestId,agentEvent.title)
+          .catch(()=>this.host.log("工具权限请求未确认送达，未批准。"));
+      } else if (group && agentEvent?.type === "permission_request") {
         void this.host.sendMarkdown(group.chatId, `🔐 Agent 请求权限：**${escapeGroupPostMentions(agentEvent.title)}**`,
           group.sourceMessageId).catch(() => {});
       }

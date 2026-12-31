@@ -8,6 +8,7 @@ export type DecisionView = {
   deadline?: number;
   hint?: string;
   summary?: string;
+  trustedAccess?: { topicId: string };
   readAccess?: { group?: { chat: string; source: string; thread: boolean } };
   businessDecision?: "requester" | "owner";
 };
@@ -74,7 +75,19 @@ function decision(text: string, view: DecisionView, buttons: Button[]) {
   }) + " 前有效" : undefined;
   const note = [view.hint, deadline].filter(Boolean).join(" · ");
   if (note) elements.push({ tag: "note", elements: [plain(note)] });
-  if (view.readAccess) {
+  if (view.trustedAccess) {
+    const [approve, reject] = buttons;
+    if (!approve || !reject || buttons.length !== 2) throw Error("Invalid grant choices");
+    const select = (name:string, initial:string, choices:string[][]) => ({
+      tag:"select_static", name, required:true, initial_option:initial, placeholder:plain("请选择"),
+      options:choices.map(([value,label])=>({value,text:plain(label!)})),
+    });
+    elements.push({tag:"form",name:"trusted_access",elements:[
+      ...(view.trustedAccess.topicId ? [select("scope","topic",[["topic","当前话题"],["chat","普通群聊（原话题不执行）"]])] : []),
+      select("duration","10h",[["1h","1 小时"],["10h","10 小时"],["7d","7 天"],["long","长期"]]),
+      {tag:"button",name:"approve",type:"primary",action_type:"form_submit",text:plain(approve.label),value:approve.value},
+    ]},actions([reject]));
+  } else if (view.readAccess) {
     const [approve, reject] = buttons;
     if (!approve || !reject || buttons.length !== 2) throw Error("Invalid access choices");
     elements.push({ tag: "form", name: "read_access", elements: [

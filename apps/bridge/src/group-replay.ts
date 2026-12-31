@@ -57,7 +57,7 @@ function scope(ctx:ReplayContext,chat:string,user:string){
     [cfg.feishu.policy?.groupAllowlist,cfg.access?.allowedChats].every(a=>!a?.length||a.includes(chat))&&
     !cfg.access?.feishuGrants?.some(g=>g.chatId===chat),"仅支持当前机器人已纳管群的普通成员。");
   const g=dir.grants.read(chat);
-  ensure(g&&g.chatId===chat&&g.appId===app&&g.platform==="feishu"&&!dir.grants.temporary(chat,user),
+  ensure(g&&g.chatId===chat&&g.appId===app&&g.platform==="feishu"&&!dir.grants.hasAnyTemporary(chat,user),
     "请确认当前群使用能力目录授权，且成员不在个人临时授权中。");
   const pins=[...memberEntries(g,user),...g.readLeases?.[user]??[],...g.requestableReads??[]];
   const catalog=dir.snapshot(pins.map(x=>x.capabilityId));

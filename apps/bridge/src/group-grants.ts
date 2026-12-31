@@ -103,33 +103,78 @@ export class GroupGrantStore {
     this.db.exec(
       "CREATE TABLE IF NOT EXISTS grants(app TEXT, chat TEXT, version INTEGER, body TEXT, PRIMARY KEY(app,chat)); CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY, app TEXT,chat TEXT,actor TEXT,at INTEGER,version INTEGER,body TEXT)",
     );
-    this.db.exec(`CREATE TABLE IF NOT EXISTS temporary_agents(
-      appId TEXT NOT NULL, chatId TEXT NOT NULL, userId TEXT NOT NULL, grantedBy TEXT NOT NULL,
-      expiresAt INTEGER NOT NULL, revokedAt INTEGER, grantId TEXT NOT NULL, senderName TEXT NOT NULL,
-      PRIMARY KEY(appId,chatId,userId))`);
+    this.transaction(() => {
+      const columns = this.db.prepare("PRAGMA table_info(temporary_agents)").all();
+      const fields = "appId,chatId,userId,grantedBy,expiresAt,revokedAt,grantId,senderName";
+      const names = columns.map(c => c.name).join(",");
+      const expiry = columns.find(c=>c.name==="expiresAt");
+      const keys = columns.filter(c => c.pk).sort((a,b) => Number(a.pk)-Number(b.pk)).map(c => c.name).join(",");
+      if (names === fields + ",scope,topicId" && keys === "appId,chatId,userId,scope,topicId" && expiry?.notnull===0 && columns.filter(c=>c.name==="scope" || c.name==="topicId").every(c=>c.notnull===1)) return;
+      if (columns.length && (names !== fields || keys !== "appId,chatId,userId" || expiry?.notnull!==1))
+        throw Error("Unexpected temporary_agents schema");
+      this.db.exec(`CREATE TABLE scoped_agents(
+        appId TEXT NOT NULL, chatId TEXT NOT NULL, userId TEXT NOT NULL, grantedBy TEXT NOT NULL,
+        expiresAt INTEGER CHECK(expiresAt IS NULL OR (typeof(expiresAt)='integer' AND expiresAt BETWEEN 1 AND 9007199254740991)),
+        revokedAt INTEGER, grantId TEXT NOT NULL, senderName TEXT NOT NULL,
+        scope TEXT NOT NULL, topicId TEXT NOT NULL,
+        CHECK((scope='chat' AND topicId='') OR (scope='topic' AND length(trim(topicId))>0)),
+        PRIMARY KEY(appId,chatId,userId,scope,topicId))`);
+      if (columns.length) {
+        this.db.exec(`INSERT INTO scoped_agents SELECT ${fields},'chat','' FROM temporary_agents`);
+        const mismatch = this.db.prepare(`SELECT (SELECT count(*) FROM temporary_agents) !=
+          (SELECT count(*) FROM scoped_agents WHERE scope='chat' AND topicId='') OR
+          EXISTS(SELECT ${fields} FROM temporary_agents EXCEPT SELECT ${fields} FROM scoped_agents) AS bad`).get();
+        if (mismatch?.bad) throw Error("Temporary grant migration mismatch");
+        this.db.exec("DROP TABLE temporary_agents");
+      }
+      this.db.exec("ALTER TABLE scoped_agents RENAME TO temporary_agents");
+    });
+  }
+
+  temporaryChats() {
+    return this.db.prepare(`SELECT DISTINCT chatId FROM temporary_agents WHERE appId=? AND revokedAt IS NULL
+      AND (expiresAt IS NULL OR expiresAt>?)`).all(this.appId,Date.now()).map(row => String(row.chatId));
   }
 
   activeTemporary(chat: string) {
-    return this.db.prepare("SELECT userId, grantedBy, expiresAt FROM temporary_agents WHERE appId=? AND chatId=? AND revokedAt IS NULL AND expiresAt>?")
-      .all(this.appId, chat, Date.now()).map(row => ({ id:String(row.userId), grantedBy:String(row.grantedBy), expiresAt:Number(row.expiresAt) }));
+    return this.db.prepare(`SELECT userId,grantedBy,expiresAt,grantId,scope,topicId FROM temporary_agents
+      WHERE appId=? AND chatId=? AND revokedAt IS NULL AND (expiresAt IS NULL OR expiresAt>?)`)
+      .all(this.appId, chat, Date.now()).map(row => ({
+        id:String(row.userId), grantedBy:String(row.grantedBy), expiresAt:row.expiresAt===null ? null : Number(row.expiresAt),
+        grantId:String(row.grantId), scope:row.scope as "chat"|"topic", topicId:String(row.topicId),
+      }));
   }
 
-  temporary(chat: string, user: string): TemporaryAgentGrant | undefined {
-    const row = this.db.prepare(`SELECT appId, grantId, grantedBy, expiresAt, senderName FROM temporary_agents
-      WHERE appId=? AND chatId=? AND userId=? AND revokedAt IS NULL AND expiresAt>?`)
-      .get(this.appId, chat, user, Date.now());
+  hasAnyTemporary(chat:string,user:string) {
+    return !!this.db.prepare(`SELECT 1 FROM temporary_agents WHERE appId=? AND chatId=? AND userId=?
+      AND revokedAt IS NULL AND (expiresAt IS NULL OR expiresAt>?) LIMIT 1`).get(this.appId,chat,user,Date.now());
+  }
+
+  temporary(chat: string, user: string, topicId: string): TemporaryAgentGrant | undefined {
+    const row = this.db.prepare(`SELECT appId, grantId, grantedBy, expiresAt, senderName, scope, topicId FROM temporary_agents
+      WHERE appId=? AND chatId=? AND userId=? AND revokedAt IS NULL AND (expiresAt IS NULL OR expiresAt>?)
+      AND scope=? AND topicId=?`)
+      .get(this.appId, chat, user, Date.now(), topicId ? "topic":"chat", topicId);
     if (row) return { appId: this.appId, grantId: String(row.grantId), grantedBy: String(row.grantedBy),
-      expiresAt: Number(row.expiresAt), senderName: String(row.senderName) };
+      scope:row.scope as "chat"|"topic", topicId:String(row.topicId),
+      expiresAt: row.expiresAt===null ? null : Number(row.expiresAt), senderName: String(row.senderName) };
   }
 
   activateTemporary(chat: string, user: string, grant: TemporaryAgentGrant) {
     if (this.read(chat)?.agents?.[user]) throw Error("受限助手与个人临时授权不能并存");
     if (!/^oc_\w+$/.test(chat) || grant.appId !== this.appId || !/^ou_\w+$/.test(user) ||
-        user === grant.grantedBy || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= Date.now())
+        user === grant.grantedBy || (grant.expiresAt !== null && (!Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= Date.now())) ||
+        (grant.scope===undefined) !== (grant.topicId===undefined) || (grant.expiresAt===null && !grant.scope))
       throw Error("Invalid temporary grant");
     this.db.prepare(`INSERT OR REPLACE INTO temporary_agents
-      (appId, chatId, userId, grantedBy, expiresAt, revokedAt, grantId, senderName) VALUES(?,?,?,?,?,NULL,?,?)`)
-      .run(this.appId, chat, user, grant.grantedBy, grant.expiresAt, grant.grantId, grant.senderName);
+      (appId,chatId,userId,grantedBy,expiresAt,revokedAt,grantId,senderName,scope,topicId) VALUES(?,?,?,?,?,NULL,?,?,?,?)`)
+      .run(this.appId,chat,user,grant.grantedBy,grant.expiresAt,grant.grantId,grant.senderName,grant.scope??"chat",grant.topicId??"");
+  }
+
+  revokePosition(chat:string,user:string,scope:string,topicId:string,grantId:string) {
+    return this.db.prepare(`UPDATE temporary_agents SET revokedAt=? WHERE appId=? AND chatId=? AND userId=?
+      AND scope=? AND topicId=? AND grantId=? AND revokedAt IS NULL AND (expiresAt IS NULL OR expiresAt>?)`)
+      .run(Date.now(),this.appId,chat,user,scope,topicId,grantId,Date.now()).changes===1;
   }
 
   revokeTemporary(chat: string, user?: string) {
@@ -205,6 +250,11 @@ export class GroupGrantStore {
     }));
   }
 
+  trustedDecision(chat:string,id:string) {
+    return !!this.db.prepare("SELECT 1 FROM decisions WHERE app=? AND chat=? AND proposal=? AND decision='trusted_granted'")
+      .get(this.appId,chat,id);
+  }
+
   hasDecision(chat: string, id: string) {
     return !!this.db
       .prepare("SELECT 1 FROM decisions WHERE app=? AND chat=? AND proposal=?")
@@ -249,7 +299,7 @@ export class GroupGrantStore {
           !Number.isSafeInteger(lease.expiresAt) || lease.expiresAt <= at ||
           !validLeaseDuration(lease.expiresAt - lease.grantedAt) ||
           g.readLeases?.[user]?.some(l => l.capabilityId === lease.capabilityId && l.grantedAt >= lease.grantedAt) ||
-          this.temporary(chat, user) || !leaseInScope(g, user, lease))
+          this.hasAnyTemporary(chat, user) || !leaseInScope(g, user, lease))
         throw Error("Invalid read lease");
       const leases = g.readLeases ??= {};
       leases[user] = [...(leases[user] ?? []).filter(l => l.capabilityId !== lease.capabilityId && l.expiresAt > at), lease];
@@ -279,7 +329,7 @@ export class GroupGrantStore {
       const live = this.read(grant.chatId);
       if ((live?.grantVersion ?? 0) !== grant.grantVersion) throw Error("Grant version conflict");
       for (const id of Object.keys(grant.agents ?? {})) {
-        if (this.temporary(grant.chatId, id)) throw Error("请先收回成员的个人临时授权");
+        if (this.hasAnyTemporary(grant.chatId, id)) throw Error("请先收回成员的个人临时授权");
       }
       const at = Date.now();
       // Management drafts carry a configuration version, not a lease revision. Merge
@@ -359,7 +409,10 @@ export class GroupGrantStore {
   }
   depart(chat: string, users: string[]) {
     const row = this.read(chat);
-    if (!row) return;
+    if (!row) return this.transaction(()=>{
+      for (const user of users) this.revokeTemporary(chat,user);
+      this.invalidateMemberProposals(chat,users,true);
+    });
     for (const id of users) {
       delete row.userAllows[id];
       delete row.agents?.[id];

@@ -29,7 +29,7 @@ export function directReview(port: Port) {
   const {ctx, dir, proposals, hash} = port;
   const sending = new Map<string, Pending>();
   const identity = (g:GroupGrantRecord,actor:string) => ({
-    ownerId:ctx.ownerId?.(), isOwner:ctx.owner(actor), temporaryAgent:!!dir.grants.temporary(g.chatId,actor),
+    ownerId:ctx.ownerId?.(), isOwner:ctx.owner(actor), temporaryAgent:dir.grants.hasAnyTemporary(g.chatId,actor),
   });
   function policy(g:GroupGrantRecord,actor:string,id:string) {
     return resolveMemberPolicy(g,dir.snapshot([id]),actor,Date.now(),identity(g,actor)).get(id);

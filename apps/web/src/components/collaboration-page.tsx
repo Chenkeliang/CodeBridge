@@ -104,7 +104,7 @@ export function CollaborationPage({initial,navigate}:{initial?:Tab;navigate:(are
     {(g.users.length>0 || !!g.temporary?.length) && <small>{[
       g.users.length ? g.users.length+" 人单独设置" : "",
       g.agents&&Object.keys(g.agents).length ? "其中 "+Object.keys(g.agents).length+" 人使用受限助手" : "",
-      g.temporary?.length ? g.temporary.length+" 人临时使用" : "",
+      g.temporary?.length ? g.temporary.length+" 条使用授权" : "",
     ].filter(Boolean).join(" · ")}</small>}</span>
     <span className="resource-state" data-state={g.writes?"pending":"paused"}>{g.writes?"受控写入":"写入关闭"}</span><ChevronRight size={15}/></button>;
   const visibleGroups=groups.filter(g=>find([g.chat,groupName(g.chat),...(users(g.chat)??[]).map(u=>u.name),...Object.values(g.agents??{}).map(a=>a.name),...g.defaults.map(cap),...g.users.flatMap(u=>u.effective.map(cap))].join(" "),query));
@@ -197,9 +197,9 @@ export function CollaborationPage({initial,navigate}:{initial?:Tab;navigate:(are
             <small>{row.reason}</small></span><ChevronRight size={15}/></button>)))}
       <button className="co-link" onClick={()=>{open("audit");search(selected.name)}}>近期调用记录 <ChevronRight size={14}/></button></>}
     </>}
-    {tab==="temporary"&&<><p>临时使用个人 Agent 仅在指定群有效，不可转授权。所有者在群中原生 @ 成员发起，私聊确认后生效。</p>
-      {!visibleTemporary.length&&<p>{query?"没有匹配的临时授权。":"暂无有效临时授权。"}</p>}{visibleTemporary.map(t=><div key={t.chat+t.id} className="co-row"><button className="min-w-0 flex-1 text-left" onClick={()=>open("groups",t.chat)}><strong>{name(t.id,t.chat)}</strong> · {groupName(t.chat)}<small>{name(t.grantedBy,t.chat)} 授予 · {new Date(t.expiresAt).toLocaleString()} 到期</small></button>
-      <Button size="sm" variant="outline" disabled={busy} onClick={()=>void operate("groups/"+t.chat+"/revoke-temporary",{user:t.id,expiresAt:t.expiresAt},"收回 "+name(t.id,t.chat)+" 在 "+groupName(t.chat)+" 的临时 Agent 权限，保留专项能力。","临时授权已收回。")}>收回临时权限</Button></div>)}</>}
+    {tab==="temporary"&&<><p>普通群聊与各话题分别授权，收回一条不影响其他位置。</p>
+      {!visibleTemporary.length&&<p>{query?"没有匹配的临时授权。":"暂无有效临时授权。"}</p>}{visibleTemporary.map(t=><div key={t.grantId??t.chat+t.id} className="co-row"><button className="min-w-0 flex-1 text-left" onClick={()=>open("groups",t.chat)}><strong>{name(t.id,t.chat)}</strong> · {groupName(t.chat)}<small>{t.topicId ? "话题 "+t.topicId : "普通群聊"} · {name(t.grantedBy,t.chat)} 授予 · {t.expiresAt===null?"长期":new Date(t.expiresAt).toLocaleString()+" 到期"}</small></button>
+      <Button size="sm" variant="outline" disabled={busy} onClick={()=>void operate("groups/"+t.chat+"/revoke-temporary",{user:t.id,grantId:t.grantId,scope:t.scope,topicId:t.topicId},"收回 "+name(t.id,t.chat)+" 在 "+groupName(t.chat)+" · "+(t.topicId?"话题 "+t.topicId:"普通群聊")+" 的 Agent 使用权。","临时授权已收回。")}>收回临时权限</Button></div>)}</>}
     {tab==="audit"&&<><p>每群最近 20 条提案和执行记录。点击记录查看对应群组。</p>
       {logs.filter(a=>find(groupName(a.chat)+name(a.actor,a.chat)+cap(a.action)+display(a.state),query)).map((a,i)=><button className="co-row" key={i} onClick={()=>open("groups",a.chat)}>
         <span className="flex-1"><strong>{cap(a.action)}</strong><small>{groupName(a.chat)} · {name(a.actor,a.chat)} {a.confirmedBy?" · 确认人 "+name(a.confirmedBy,a.chat):""}</small></span>
@@ -293,7 +293,7 @@ function GroupEditor({chat,group,members,owner,model,catalog,busy,change,name,in
       const id=member.id,personal=group?.users.find(user=>user.id===id),effective=personal?.effective??group?.defaults??[];
       const agent=group?.agents?.[id];
       const rules=group?.effectiveRules?.[personal?id:""];
-      const temp=group?.temporary?.find(t=>t.id===id);
+      const temp=group?.temporary?.filter(t=>t.id===id);
       return <div className="co-row" key={id}>
         {editable&&!all&&id!==owner&&<input type="checkbox" aria-label={"选择 "+name(id)} checked={ids.includes(id)} disabled={busy||ids.length>=20&&!ids.includes(id)}
           onChange={e=>setIds(e.target.checked?[...ids,id]:ids.filter(x=>x!==id))}/>}
@@ -302,7 +302,7 @@ function GroupEditor({chat,group,members,owner,model,catalog,busy,change,name,in
             <AgentScope group={group} agent={agent} id={id} model={model} catalog={catalog} inspect={inspect}/>:
             <small>{id===owner?"主机所有者":group?.denied?.[id]?.includes("*")?"已拒绝继承":personal?"个人配置":"继承群默认"}</small>}
           {group?.denied?.[id]?.filter(key=>key!=="*").map(key=><small key={key}>已拒绝 · {catalog.find(c=>c.id===key)?.name??"历史能力"}</small>)}
-          {temp&&<small>临时使用个人 Agent · {new Date(temp.expiresAt).toLocaleString()} 到期</small>}
+          {temp?.map(t=><small key={t.grantId??id}>{t.topicId?"话题 "+t.topicId:"普通群聊"} · {t.expiresAt===null?"长期":new Date(t.expiresAt).toLocaleString()+" 到期"}</small>)}
           {group?.bindings&&!agent&&id!==owner&&<details className="text-xs text-muted"><summary>查看权限依据</summary>
             {["",id].flatMap(actor=>(group.bindings?.[actor]??[]).map(row=>{
               const deny=group.denied?.[id]??[];

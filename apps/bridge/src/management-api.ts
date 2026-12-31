@@ -231,7 +231,7 @@ export function createManagementApp(options: ManagementOptions): Hono {
     if(!options.groups?.revokeTemporaryAccess || c.req.header("x-codebridge-run-id"))return c.json({error:"local_management_only"},403);
     const body=record(await c.req.json());
     checkRevision(c.req.header("if-match"));
-    options.groups.revokeTemporaryAccess(c.req.param("chat"),body.user,body.expiresAt);
+    options.groups.revokeTemporaryAccess(c.req.param("chat"),body.user,body.scope,body.topicId,body.grantId);
     return c.json({ok:true});
   });
   app.post("/v1/management/groups/:chat/propose", async c => {

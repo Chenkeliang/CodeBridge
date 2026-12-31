@@ -161,7 +161,7 @@ export function registerCapCommand(program: Command) {
           const valid = allowedChat(cfg, chat);
           const identity = {
             ownerId: cfg.access?.superAdmin,
-            temporaryAgent: !!dir.grants.temporary(chat, user),
+            temporaryAgent: dir.grants.hasAnyTemporary(chat, user),
           };
           const policy = valid ? resolveMemberPolicy(grant, dir.snapshot([id]), user, Date.now(), identity).get(id) : undefined;
           const read = policy?.read ?? "deny", write = policy?.write ?? "deny";

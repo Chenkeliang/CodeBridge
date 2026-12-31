@@ -68,6 +68,29 @@ WEB_ASSET = re.compile(r"assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8,}\.[a-zA-Z0-9]+"
 WEB_DIST = "apps/web/dist/"
 GROUP_AGENT = "group-agent-v1"
 GROUP_REVIEW = "group-review-v1"
+SCOPED_GRANTS = "empty-temporary-agents-v2"
+GRANT_MODULE = "apps/bridge/src/group-grants.ts"
+GRANT_FIXTURE = "apps/bridge/src/catalog.test.ts"
+GRANT_REVIEW_FILES = {
+    GRANT_MODULE, GRANT_FIXTURE, "apps/bridge/src/group-policy-runtime.ts", "apps/bridge/src/cli.ts",
+    "apps/bridge/src/session-api.ts", "apps/bridge/src/session-runtime-api.ts",
+    "apps/bridge/src/management-api.ts", "apps/bridge/src/outbound-api.ts",
+    "packages/channel-feishu/src/bridge.ts", "packages/channel-feishu/src/decision-card.ts",
+    "packages/core/src/types.ts", "packages/runner-host/src/server.ts",
+}
+# Only these controller-owned definitions can be executed. Neither the receipt nor
+# the candidate supplies SQL. The original spacing also preserves the schema hash.
+GRANTS_V1 = """CREATE TABLE temporary_agents(
+      appId TEXT NOT NULL, chatId TEXT NOT NULL, userId TEXT NOT NULL, grantedBy TEXT NOT NULL,
+      expiresAt INTEGER NOT NULL, revokedAt INTEGER, grantId TEXT NOT NULL, senderName TEXT NOT NULL,
+      PRIMARY KEY(appId,chatId,userId))"""
+GRANTS_V2 = """CREATE TABLE temporary_agents(
+        appId TEXT NOT NULL, chatId TEXT NOT NULL, userId TEXT NOT NULL, grantedBy TEXT NOT NULL,
+        expiresAt INTEGER CHECK(expiresAt IS NULL OR (typeof(expiresAt)='integer' AND expiresAt BETWEEN 1 AND 9007199254740991)),
+        revokedAt INTEGER, grantId TEXT NOT NULL, senderName TEXT NOT NULL,
+        scope TEXT NOT NULL, topicId TEXT NOT NULL,
+        CHECK((scope='chat' AND topicId='') OR (scope='topic' AND length(trim(topicId))>0)),
+        PRIMARY KEY(appId,chatId,userId,scope,topicId))"""
 PAIRED_REVIEW_FILES = {
     "apps/bridge/src/slack-journal.ts", "apps/bridge/src/slack.ts", "apps/bridge/src/bot-accounts.ts",
     "apps/bridge/src/paired-session.ts", "apps/bridge/src/cli.ts", "apps/bridge/src/catalog.ts",
@@ -1332,7 +1355,7 @@ class Deployer:
         except DeployError:
             return None
 
-    def restart(self, kind="bridge"):
+    def stop_service(self, kind):
         try:
             self.a.command(["/bin/launchctl", "bootout", self.service(kind)], timeout=30)
         except DeployError:
@@ -1346,7 +1369,13 @@ class Deployer:
             if time.monotonic() >= deadline:
                 raise DeployError("launchd bootout did not finish")
             self.a.sleep(0.2)
+
+    def bootstrap(self, kind):
         self.a.command(["/bin/launchctl", "bootstrap", "gui/" + str(os.getuid()), self.c[kind + "Plist"]], timeout=30)
+
+    def restart(self, kind="bridge"):
+        self.stop_service(kind)
+        self.bootstrap(kind)
 
     def check_bot_connections(self, base, token, summary):
         # Require an exact account set. A count alone cannot distinguish two
@@ -1746,6 +1775,8 @@ class Deployer:
 
     def require_rollback_readers(self, job):
         self.check_journal_rollback(job)
+        if "scopedGrants" in job:
+            self.switch_scoped_grants(job, rollback=True, check_only=True)
 
         def previous_directory(name, component):
             plist = plistlib.loads(Path(name).read_bytes())
@@ -1933,6 +1964,126 @@ class Deployer:
         # either gets a stable pass or aborts the switch.
         guard["version"] = version
 
+    @staticmethod
+    def grant_state(db, schema_hash):
+        objects = db.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+        tables = {name: sql for kind, name, sql in objects if kind == "table"}
+        sql = tables.get("temporary_agents")
+        if (sql not in (GRANTS_V1, GRANTS_V2) or "scoped_agents" in tables
+                or not {"grants", "changes", "proposal_journal", "decisions"} <= tables.keys()
+                or db.execute("""SELECT 1 FROM sqlite_master WHERE tbl_name='temporary_agents'
+                                 AND type IN ('trigger','index') AND sql IS NOT NULL""").fetchone()):
+            raise DeployError("unexpected group authorization schema")
+        # The empty-table rebuild may change only its definition, never another object.
+        normalized = [(kind, name, GRANTS_V1 if name == "temporary_agents" else statement)
+                      for kind, name, statement in objects]
+        if (hashlib.sha256(json.dumps(normalized).encode()).hexdigest() != schema_hash
+                or db.execute("PRAGMA quick_check").fetchall() != [("ok",)]
+                or db.execute("PRAGMA foreign_key_check").fetchone()
+                or db.execute("SELECT 1 FROM temporary_agents LIMIT 1").fetchone()):
+            raise DeployError("group schema changed, damaged or temporary grants not empty")
+        proposals = []
+        for app, body in db.execute("SELECT app,body FROM proposal_journal ORDER BY app"):
+            rows = json.loads(body)
+            if not isinstance(rows, dict):
+                raise DeployError("invalid group approval journal")
+            for key, row in sorted(rows.items()):
+                if isinstance(row, dict) and "temporary" in row:
+                    if row.get("state") not in ("verified", "failed"):
+                        raise DeployError("unresolved temporary grant request")
+                    proposals.append((app, key, row))
+        decisions = db.execute("""SELECT app,chat,proposal,actor,decision,at FROM decisions
+            WHERE decision GLOB 'temporary_*' OR decision GLOB 'trusted_*' ORDER BY app,chat,proposal""").fetchall()
+        return sql, hashlib.sha256(json.dumps([proposals, decisions], sort_keys=True).encode()).hexdigest()
+
+    def review_scoped_grants(self, job, review, sources, ddl):
+        fixture = '+  db.exec("' + GRANTS_V1.replace("\n      ", "").replace(", ", ",") + '");'
+        expected = [(GRANT_FIXTURE, fixture),
+                    (GRANT_MODULE, "-    this.db.exec(`CREATE TABLE IF NOT EXISTS temporary_agents("),
+                    (GRANT_MODULE, "+      this.db.exec(`CREATE TABLE scoped_agents("),
+                    (GRANT_MODULE, '+        this.db.exec("DROP TABLE temporary_agents");'),
+                    (GRANT_MODULE, '+      this.db.exec("ALTER TABLE scoped_agents RENAME TO temporary_agents");')]
+        candidate = GRANTS_V2.replace("temporary_agents", "scoped_agents", 1)
+        if sorted(ddl) != sorted(expected) or "this.db.exec(`" + candidate + "`)" not in sources[GRANT_MODULE]:
+            raise DeployError("unexpected scoped grant migration")
+        file = self.data / "group-grants.sqlite"
+        self.check_approval_file(file, 0o077)
+        with read_state(file) as db:
+            version, decisions = self.grant_state(db, review.get("schemaHash"))
+            if version != GRANTS_V1:
+                raise DeployError("expected original temporary grant table")
+        job["scopedGrants"] = {"schema": review["schemaHash"], "decisions": decisions}
+
+    def grant_backup(self, job):
+        return self.root / "backups" / job["id"] / "group-grants.sqlite"
+
+    def backup_scoped_grants(self, job):
+        proof = job["scopedGrants"]
+        file = self.data / "group-grants.sqlite"
+        backup = self.grant_backup(job)
+        if backup.parent.parent.is_symlink():
+            raise DeployError("unsafe grant backup directory")
+        backup.parent.mkdir(parents=True, mode=0o700, exist_ok=False)
+        self.check_approval_file(file, 0o077)
+        # Apple SQLite can leave a stale -shm after converting the copy to DELETE.
+        # Seal only the standalone copy after the last SQLite handle closes.
+        with tempfile.TemporaryDirectory(dir=backup.parent) as stage:
+            snapshot = Path(stage) / backup.name
+            os.close(os.open(snapshot, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600))
+            with read_state(file) as db, contextlib.closing(sqlite3.connect(snapshot)) as copy_db:
+                identity = file.stat()
+                proof["databaseId"] = [identity.st_dev, identity.st_ino]
+                if self.grant_state(db, proof["schema"]) != (GRANTS_V1, proof["decisions"]):
+                    raise DeployError("temporary grants changed before backup")
+                db.backup(copy_db)
+                if copy_db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                    raise DeployError("cannot seal group grant backup")
+            os.link(snapshot, backup)
+        with backup.open("rb") as stream:
+            os.fsync(stream.fileno())
+            proof["backupHash"] = hashlib.sha256(stream.read()).hexdigest()
+        for directory in (backup.parent, backup.parent.parent):
+            fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        with read_state(backup) as db, contextlib.closing(sqlite3.connect(":memory:")) as restored:
+            db.backup(restored)
+            if self.grant_state(restored, proof["schema"]) != (GRANTS_V1, proof["decisions"]):
+                raise DeployError("group grant backup could not be restored")
+
+    def switch_scoped_grants(self, job, *, rollback=False, check_only=False):
+        proof = job["scopedGrants"]
+        backup = self.grant_backup(job)
+        self.check_approval_file(backup, 0o077)
+        if (backup.parent.is_symlink() or backup.parent.parent.is_symlink()
+                or any(os.path.lexists(str(backup) + suffix) for suffix in ("-wal", "-shm", "-journal"))
+                or hashlib.sha256(backup.read_bytes()).hexdigest() != proof["backupHash"]):
+            raise DeployError("group grant backup changed")
+        file = self.data / "group-grants.sqlite"
+        self.check_approval_file(file, 0o077)
+        mode = "ro" if check_only else "rw"
+        with contextlib.closing(sqlite3.connect(file.as_uri() + "?mode=" + mode, uri=True)) as db, db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN" if check_only else "BEGIN IMMEDIATE")
+            identity = file.stat()
+            if [identity.st_dev, identity.st_ino] != proof["databaseId"]:
+                raise DeployError("group grant database replaced after backup")
+            current, decisions = self.grant_state(db, proof["schema"])
+            if decisions != proof["decisions"]:
+                raise DeployError("grant decisions changed; reconcile before rollback")
+            target = GRANTS_V1 if rollback else GRANTS_V2
+            if check_only or (rollback and current == target):
+                return
+            if current == target:
+                raise DeployError("unexpected grant migration state")
+            # Never overwrite the rest of the live database from the snapshot.
+            db.execute("DROP TABLE temporary_agents")
+            db.execute(target)
+            if self.grant_state(db, proof["schema"]) != (target, decisions):
+                raise DeployError("grant migration verification failed")
+
     def review_schema_change(self, job, baseline, changes, ddl, guard=None):
         failure = "database schema change requires a separately reviewed migration"
         path, review = self.review_document(job["commit"])
@@ -1952,6 +2103,12 @@ class Deployer:
                     or any(re.search(r"\b(?:TABLE|DROP|ALTER)\b", line, re.I) or not re.match(r"^\+\s*(CREATE (?:INDEX|TRIGGER) IF NOT EXISTS |"
                                         r'if \(!version\) database.exec\("PRAGMA user_version = 1"\);$)', line)
                            for _, line in ddl)):
+                raise DeployError(failure)
+        elif scope == SCOPED_GRANTS:
+            if (review.get("database") != "group-grants.sqlite" or "databases" in review
+                    or set(hashes) != GRANT_REVIEW_FILES or not set(hashes).issubset(changes)
+                    or not re.fullmatch(r"[0-9a-f]{40}", job["commit"])
+                    or self.git("rev-parse", job["commit"] + "^").decode().strip() != baseline):
                 raise DeployError(failure)
         elif scope == "new-paired-journals-v1":
             if (ddl_files != {journal} or set(hashes) != PAIRED_REVIEW_FILES or
@@ -1979,6 +2136,8 @@ class Deployer:
                 self.refresh_session_scan(guard, final=True)
             job["appliedSessionRepairReview"] = str(path)
             return
+        if scope == SCOPED_GRANTS:
+            return self.review_scoped_grants(job, review, sources, ddl)
         if historic:
             return self.check_historic_schema(job, review, path, sources, ddl)
         # Fresh files only. A removed table or even one non-idempotent operation
@@ -2293,8 +2452,13 @@ class Deployer:
                     if job.get("commandEvidence"):
                         runner_new["EnvironmentVariables"]["CODEBRIDGE_COMMAND_EVIDENCE"] = json.dumps(job["commandEvidence"], separators=(",", ":"))
                     job["runnerLaunchHash"] = self.runner_launch_hash(runner_new)
+                if "scopedGrants" in job:
+                    self.backup_scoped_grants(job)
                 self.change(job, "switching")
                 switched = True
+                if "scopedGrants" in job:
+                    self.stop_service("bridge")
+                    self.switch_scoped_grants(job)
                 if job["restartRunner"]:
                     atomic(self.c["runnerPlist"], plistlib.dumps(runner_new), True)
                 new = dict(old)
@@ -2310,7 +2474,10 @@ class Deployer:
                 with measure(job, "restartRunner"):
                     self.restart("runner")
             with measure(job, "restartBridge"):
-                self.restart()
+                if "scopedGrants" in job:
+                    self.bootstrap("bridge")
+                else:
+                    self.restart()
             self.change(job, "verifying")
             with measure(job, "verifyCandidate"):
                 self.verify(job["id"], job["commit"], candidate=job if fast_ack else None)
@@ -2621,11 +2788,17 @@ class Deployer:
             return
         try:
             self.change(job, "rolling_back")
+            if "scopedGrants" in job:
+                self.stop_service("bridge")
+                self.switch_scoped_grants(job, rollback=True)
             atomic(self.c["bridgePlist"], Path(job["previousPlist"]).read_bytes(), True)
             if job.get("previousRunnerPlist"):
                 atomic(self.c["runnerPlist"], Path(job["previousRunnerPlist"]).read_bytes(), True)
                 self.restart("runner")
-            self.restart()
+            if "scopedGrants" in job:
+                self.bootstrap("bridge")
+            else:
+                self.restart()
             self.verify(job.get("previousReleaseId"), job.get("previousCommit"))
             self.verify_runner(self.state["jobs"].get(job.get("previousReleaseId"), {}))
             if job.get("previousWebId"):

@@ -71,7 +71,7 @@ export function planAgent(
   });
   next.agents ??= {};
   for (const id of users) {
-    if (dir.grants.temporary(next.chatId, id)) throw Error("请先收回成员的个人临时授权");
+    if (dir.grants.hasAnyTemporary(next.chatId, id)) throw Error("请先收回成员的个人临时授权");
     const denied = next.userDenies[id] ?? [];
     if (denied.includes("*") || entries.some(e => denied.includes(e.capabilityId)))
       throw Error("该成员已有明确拒绝，请先核对授权或移除冲突的工具");

@@ -915,6 +915,29 @@ describe("RunnerHost session lifecycle", () => {
     } finally { host.shutdown(); }
   });
 
+  it("keeps the last slot for the host and gives a trusted run only its own delivery credential", async()=>{
+    const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),"trusted-slot-"));
+    tmpDirs.push(dataDir);
+    const host=new RunnerHost({token:"owner-secret",config:defaultConfig(),dataDir,maxConcurrentRuns:2});
+    const active=Reflect.get(host,"active") as Map<string,unknown>;
+    const execute=vi.spyOn(host as unknown as {
+      executeAcpRun(id:string,ctx:RunContext,lost?:unknown,delegated?:boolean,trusted?:boolean):AsyncGenerator<AgentEvent>;
+    },"executeAcpRun").mockImplementation(async function*(){yield {type:"done",exitCode:0};});
+    active.set("waiting",{runId:"waiting"});
+    try {
+      const member=collect(host.executeRun({...request(dataDir),runId:"member",delegated:true,trustedRunToken:"one-run"}));
+      await collect(host.executeRun({...request(dataDir),runId:"owner"}));
+      expect(execute.mock.calls.map(call=>call[0])).toEqual(["owner"]);
+      active.delete("waiting");
+      await member;
+      const call=execute.mock.calls[1]!;
+      expect(call[4]).toBe(true);
+      expect(call[1].extraEnv).toMatchObject({FCB_TOKEN:"one-run",FCB_RUN_ID:"member",RUNNER_TOKEN:""});
+      expect(call[1].mcpServers).toEqual([]);
+      expect(JSON.stringify(call[1])).not.toContain("owner-secret");
+    } finally {active.delete("waiting");host.shutdown();}
+  });
+
   it("refuses to resume a session already running in this Runner", async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "fcb-runner-"));
     tmpDirs.push(dataDir);
