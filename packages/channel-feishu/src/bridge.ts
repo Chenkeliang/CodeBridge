@@ -1,3 +1,4 @@
+import { normalizeRehearsalMessages } from "./rehearsal-message.js";
 import { choiceCard, proposalCard, resultCard, workCenterCard, type WorkCardView, type CardButtons, type DecisionView, type DecisionSummary } from "./decision-card.js";
 import { FeishuCli } from "./feishu-cli.js";
 import { canonicalSlashCommand, parseNativeSessionCommand } from "@codebridge/core/native-session-command";
@@ -51,7 +52,7 @@ import { feishuHttpClient } from "./feishu-http.js";
 import { redactingLogger } from "./redacting-logger.js";
 import { buildInboundPromptPrefix } from "./feishu-inbound-context.js";
 import { downloadInboundAttachments, resolveInboundPrompt } from "./feishu-inbound-media.js";
-import { shouldAcceptGroupMessage, topicActiveForMessage } from "./feishu-mention-gate.js";
+import { groupEntry, shouldAcceptGroupMessage, topicActiveForMessage } from "./feishu-mention-gate.js";
 import { resolveOutboundFile } from "./feishu-outbound-file.js";
 import { extractMessageText, fetchMessageContext, formatQuotedContext } from "./feishu-quoted-message.js";
 import {
@@ -104,6 +105,23 @@ export interface ProposalResult {
   private: boolean;
   privateOnly?: boolean;
   proposalId: string;
+}
+
+export interface RehearsalMessage {
+  id: string;
+  chat: string;
+  sender: string;
+  kind: string;
+  time: number;
+  type: string;
+  threadId: string | null;
+  rootId?: string;
+  parentId?: string;
+  mentions: string[];
+  text: string;
+  bodyHash: string;
+  updated: boolean;
+  attachments: { type:string; name?:string; size?:number }[];
 }
 
 export interface FeishuBridgeOptions {
@@ -745,8 +763,8 @@ export class FeishuBridge {
     // Owner speech belongs to the host or alert thread. Never classify the
     // arguments of unrelated slash commands as group-management requests.
     const explicitGroup = /^\/(?:group-policy|group-run|group-confirm|group-check|cap|capabilities|case|escalate|takeover)(?:\s|$)/iu.test(msg.content.trim());
-    const trusted = !isDm && !hostOwner && msg.senderKind==="user" && !msg.content.trim().startsWith("/")
-      && !this.options.isAlertMessage?.(msg.chatId,msg.rootId??boundTopic??msg.messageId)
+    const trusted = !isDm && groupEntry(msg, hostOwner) === "member"
+      && !this.options.isAlertMessage?.(msg.chatId, msg.rootId ?? boundTopic ?? msg.messageId)
       && !this.options.usesRestrictedAgent?.(msg) && this.options.trustedAccess;
     const direct=action || (!trusted && (isDm || !hostOwner || explicitGroup) && this.options.groupCommand?.(msg));
     if (saved[scope]) return;
@@ -2067,6 +2085,32 @@ export class FeishuBridge {
       if (!pageToken) throw new Error("飞书成员分页不完整，请稍后重新读取");
     }
     throw new Error("群成员过多，未返回不完整的身份列表，请使用已核实的成员 ID");
+  }
+
+  rehearsalParticipation(thread: string) {
+    return this.botParticipatedTopics.has(thread);
+  }
+
+  /** No delivery, attachment download, reactions, or conversation registration. */
+  async rehearsalMessages(chat: string, query: { messageId:string } | {
+    start:number; end:number; thread?:string; cursor?:string;
+  }) {
+    const channel = this.channel;
+    if (!channel || !this.isConnected) throw Error("飞书未连接");
+    const api = channel.rawClient.im.v1.message;
+    const response = "messageId" in query
+      ? await api.get({ path: { message_id:query.messageId } })
+      : await api.list({ params:{
+        container_id_type:query.thread ? "thread" : "chat", container_id:query.thread ?? chat,
+        start_time:String(query.start), end_time:String(query.end), sort_type:"ByCreateTimeDesc",
+        page_size:50, page_token:query.cursor,
+      } });
+    if (this.channel !== channel || response.code !== 0 || !response.data?.items)
+      throw Error("无法核实飞书消息");
+    const messages = normalizeRehearsalMessages(chat,channel.botIdentity?.openId,response.data.items);
+    const page = response.data;
+    return {messages,more:"has_more" in page && !!page.has_more,
+      cursor:"page_token" in page && typeof page.page_token==="string" ? page.page_token : undefined};
   }
 
   async readAlertMessages(chatId: string, startTime: number, endTime: number, pageToken?: string): Promise<FeishuAlertPage> {

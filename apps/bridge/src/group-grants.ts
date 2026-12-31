@@ -150,11 +150,11 @@ export class GroupGrantStore {
       AND revokedAt IS NULL AND (expiresAt IS NULL OR expiresAt>?) LIMIT 1`).get(this.appId,chat,user,Date.now());
   }
 
-  temporary(chat: string, user: string, topicId: string): TemporaryAgentGrant | undefined {
+  temporary(chat: string, user: string, topicId: string, nowMs = Date.now()): TemporaryAgentGrant | undefined {
     const row = this.db.prepare(`SELECT appId, grantId, grantedBy, expiresAt, senderName, scope, topicId FROM temporary_agents
       WHERE appId=? AND chatId=? AND userId=? AND revokedAt IS NULL AND (expiresAt IS NULL OR expiresAt>?)
       AND scope=? AND topicId=?`)
-      .get(this.appId, chat, user, Date.now(), topicId ? "topic":"chat", topicId);
+      .get(this.appId, chat, user, nowMs, topicId ? "topic":"chat", topicId);
     if (row) return { appId: this.appId, grantId: String(row.grantId), grantedBy: String(row.grantedBy),
       scope:row.scope as "chat"|"topic", topicId:String(row.topicId),
       expiresAt: row.expiresAt===null ? null : Number(row.expiresAt), senderName: String(row.senderName) };

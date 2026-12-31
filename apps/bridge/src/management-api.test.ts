@@ -5,6 +5,8 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { stringify, parse } from "yaml";
 import { ConfigStore, VERSION, defaultConfig } from "@codebridge/core";
+import type { RehearsalSource } from "./group-rehearsal-api.js";
+import type { RehearsalMessage } from "@codebridge/channel-feishu";
 import { createManagementApp } from "./management-api.js";
 import { LocalTaskManager } from "./managed-local-tasks.js";
 import { ManagedRunbooks } from "./managed-runbooks.js";
@@ -18,7 +20,7 @@ vi.mock("@codebridge/core", async (original) => {
 });
 const roots: string[] = [];
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); keys.clear(); roots.splice(0).forEach((p) => fs.rmSync(p, { recursive: true, force: true })); });
-function fixture(connectionFactory?: (store: ConfigStore) => ChannelConnections) {
+function fixture(connectionFactory?: (store: ConfigStore) => ChannelConnections, rehearsal?:RehearsalSource) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codebridge-management-test-")); roots.push(root);
   const dataDir = path.join(root, "data"); fs.mkdirSync(dataDir);
   const skill = path.join(root, "skills", "fixture-rules"); fs.mkdirSync(path.join(skill, "references"), { recursive: true });
@@ -40,11 +42,11 @@ function fixture(connectionFactory?: (store: ConfigStore) => ChannelConnections)
   const members = vi.fn().mockResolvedValue([{ id: "ou_fixture_new", name: "Fixture member" }]);
   const chats = vi.fn().mockResolvedValue([{ id: "oc_fixture", name: "Fixture group" }, { id: "oc_other", name: "Other group" }]);
   const sources = vi.fn().mockResolvedValue({ sources: [{ id: "cli_fixture_alarm", preview: "Synthetic alarm" }] });
-  const app = createManagementApp({ dataDir, store, token, members, chats, sources, connections: connectionFactory?.(store), local: new LocalTaskManager({ dataDir, home: root, platform: "darwin", run: vi.fn(() => "") }), runbooks: new ManagedRunbooks(dataDir) });
+  const app = createManagementApp({ dataDir, store, token, members, chats, sources, rehearsal, connections: connectionFactory?.(store), local: new LocalTaskManager({ dataDir, home: root, platform: "darwin", run: vi.fn(() => "") }), runbooks: new ManagedRunbooks(dataDir) });
   const request = (url: string, method = "GET", body?: unknown, revision?: string, origin?: string) => app.request(`/v1/management${url}`, { method,
     headers: { authorization: `Bearer ${token}`, ...(revision ? { "if-match": revision } : {}), ...(origin ? { origin } : {}), "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   const snapshot = async () => (await request("")).json() as Promise<any>;
-  return { root, dataDir, store, app, members, chats, sources, request, snapshot, runbook };
+  return { root, dataDir, store, app, members, chats, sources, request, snapshot, runbook, token };
 }
 
 describe("system settings in the local management app", () => {
@@ -681,4 +683,176 @@ it("rejects replay without local consent or with a runner identity before access
   expect((await replay("history",{"x-codebridge-run-id":"run"})).status).toBe(403);
   expect((await replay("history",{origin:"https://example.invalid"})).status).toBe(403);
   expect(members).not.toHaveBeenCalled();
+});
+
+describe("read-only group rehearsal",()=>{
+  const chatId="oc_fixture",appId="cli_fixture",ownerId="ou_owner",botId="ou_bot",user="ou_staff";
+  async function setup(){
+    const base:RehearsalMessage={id:"om_a",chat:chatId,sender:user,kind:"user",time:Date.now()-5000,
+      type:"text",threadId:null,mentions:[],text:"private sample",updated:false,attachments:[],bodyHash:"original"};
+    const quote={...base,id:"om_b",parentId:base.id,rootId:base.id,mentions:[botId]};
+    const root={...base,id:"om_root",kind:"app",sender:"cli_other",type:"interactive",threadId:"omt_a"};
+    const child={...quote,id:"om_child",parentId:root.id,rootId:root.id,threadId:root.threadId};
+    const other={...base,id:"om_other",chat:"oc_other"};
+    const read=vi.fn<RehearsalSource["read"]>(async(_chat,query)=>{
+      if("messageId" in query) return {messages:[base,quote,root,child].filter(row=>row.id===query.messageId),more:false,cursor:undefined};
+      if(query.thread) return {messages:[child],more:false,cursor:undefined};
+      if(query.cursor) return {messages:[quote,base],more:false,cursor:undefined};
+      return {messages:[root,other,base],more:true,cursor:"second"};
+    });
+    const verifyOwner=vi.fn(async()=>true);
+    const people=[{id:user,name:"甲"},{id:ownerId,name:"机主"}];
+    const source:RehearsalSource={verifyOwner,read,binding:()=>({appId,ownerId,botId}),members:async()=>people,
+      grants:()=>[],alert:()=>false,participated:()=>false,restricted:()=>false,requireMention:()=>true};
+    const f=fixture(undefined,source);
+    const snapshot=await f.snapshot();
+    const client=crypto.randomUUID();
+    const call=(path:string,body:unknown,rev:string,key=crypto.randomUUID() as string,method="POST",headers:Record<string,string>={})=>
+      f.app.request("/v1/management/group-sandbox/sessions"+path,{method,headers:{authorization:"Bearer "+f.token,
+        "x-rehearsal-client":client,"content-type":"application/json","idempotency-key":key,"if-match":rev,...headers},
+        body:method==="POST"?JSON.stringify(body):undefined});
+    const open=async()=>{
+      const response=await call("",{chatId,appId,hours:1},snapshot.revision);
+      expect(response.status).toBe(200);
+      const result=await response.json() as {sessionId:string};
+      return "/"+result.sessionId;
+    };
+    return {call,read,verifyOwner,source,revision:snapshot.revision,open,people,quote,child};
+  }
+
+  it("requires verified local presence, valid binding, revision and client",async()=>{
+    const f=await setup();
+    const blocked:Record<string,string>[]=[{"x-codebridge-run-id":"run_example"},{origin:"https://example.invalid"},{"x-rehearsal-client":""}];
+    for (const headers of blocked)
+      expect((await f.call("",{chatId,appId,hours:1},f.revision,"create","POST",headers)).status).toBe(403);
+    expect((await f.call("",{chatId,appId,hours:1},"outdated")).status).toBe(409);
+    expect((await f.call("",{chatId:"oc_other",appId,hours:1},f.revision)).status).toBe(403);
+    expect(f.verifyOwner).not.toHaveBeenCalled();
+    f.verifyOwner.mockResolvedValueOnce(false);
+    expect((await f.call("",{chatId,appId,hours:1},f.revision)).status).toBe(403);
+    const path=await f.open();
+    expect((await f.call(path+"/messages",{hours:1},"0","abc","POST",{"x-rehearsal-client":crypto.randomUUID()})).status).toBe(403);
+    expect(f.read).not.toHaveBeenCalled();
+  });
+
+  it("discovers threads before filtering, checks original quotes, consumes one simulated click and redacts reports",async()=>{
+    const f=await setup(), path=await f.open();
+    expect(f.read).not.toHaveBeenCalled();
+    const history=await f.call(path+"/messages",{hours:1,userId:user},"0");
+    expect(history.headers.get("cache-control")).toBe("no-store");
+    const list=await history.json() as {messages:RehearsalMessage[]};
+    expect(list.messages.map(m=>m.id).sort()).toEqual(["om_a","om_b","om_child"]);
+    expect(f.read).toHaveBeenCalledTimes(3);
+    const inspect=async (id:string,revision:string)=>{
+      const res=await f.call(path+"/inspect",{messageId:id},revision);
+      expect(res.status).toBe(200);
+      return (await res.json() as {view:{requestId:string;cardId:string;route:string;threadId:string|null}}).view;
+    };
+    expect((await inspect("om_a","1")).route).toBe("ignored");
+    const a=await inspect("om_b","2");
+    expect(a).toMatchObject({threadId:null,route:"apply"});
+    const b=await inspect("om_child","3");
+    expect(b.threadId).toBe("omt_a");
+    expect((await inspect("om_b","4")).cardId).toBe(a.cardId);
+    const body={action:"approve",scope:"chat",duration:"10h",requestId:a.requestId,cardId:a.cardId};
+    const decide=()=>f.call(path+"/actions",body,"5","one");
+    const [left,right]=await Promise.all([decide(),decide()]);
+    expect([left.status,right.status].sort()).toEqual([200,409]);
+    const replay=await decide();
+    expect(await replay.json()).toMatchObject({wouldResume:true,revision:"6"});
+    expect((await f.call(path+"/actions",{...body,duration:"long"},"5","one")).status).toBe(409);
+    expect((await inspect("om_b","6")).route).toBe("allowed");
+    expect((await inspect("om_child","7")).route).toBe("apply");
+    expect((await f.call(path+"/actions",{action:"advance",milliseconds:36000000},"8")).status).toBe(200);
+    expect((await inspect("om_b","9")).route).toBe("apply");
+    const report=await f.call(path+"/report",null,"10","report","GET");
+    const text=await report.text();
+    expect(text).not.toMatch(/private sample|ou_staff|oc_fixture|om_child|cardId/);
+    expect(JSON.parse(text)).toMatchObject({productionGrantWrites:null,feishuSends:null,agentStarts:null,businessCalls:null});
+    expect((await f.call(path,null,"10","done","DELETE")).status).toBe(200);
+    expect((await decide()).status).toBe(410);
+  });
+
+  it("does not expand the approved time window or return a stale card on retry",async()=>{
+    const f=await setup(), path=await f.open();
+    expect((await f.call(path+"/messages",{hours:72},"0")).status).toBe(403);
+    expect(f.read).not.toHaveBeenCalled();
+    await f.call(path+"/messages",{hours:1},"0");
+    const inspect=()=>f.call(path+"/inspect",{messageId:f.quote.id},"1","same");
+    expect((await inspect()).status).toBe(200);
+    f.quote.updated=true;
+    expect((await inspect()).status).toBe(409);
+    f.quote.updated=false;
+    f.people.shift();
+    expect((await inspect()).status).toBe(409);
+    f.source.binding=()=>undefined;
+    expect((await f.call(path,null,"1","close","DELETE")).status).toBe(200);
+    expect((await f.call(path,null,"1","close","DELETE")).status).toBe(200);
+  });
+
+  it("revalidates a retried page without appending another event or returning withdrawn text",async()=>{
+    const f=await setup(), path=await f.open();
+    const read=()=>f.call(path+"/messages",{hours:1},"0","repeat");
+    const first=await (await read()).json();
+    expect(await (await read()).json()).toEqual(first);
+    const report=await f.call(path+"/report",null,"1","report","GET");
+    expect((await report.json() as {events:unknown[]}).events).toHaveLength(1);
+    f.read.mockResolvedValueOnce({messages:[],more:false,cursor:undefined});
+    const retry=await read();
+    expect(retry.status).toBe(409);
+    expect(await retry.text()).not.toContain("private sample");
+    expect((await f.call(path,null,"333","close","DELETE")).status).toBe(409);
+  });
+
+  it("does not return pending data after the creating session is closed during a read",async()=>{
+    const f=await setup(), path=await f.open();
+    let release!:()=>void;
+    const delayed=new Promise<void>(resolve=>{release=resolve;});
+    f.read.mockImplementationOnce(async()=>{await delayed;return {messages:[f.quote],more:false,cursor:undefined};});
+    const loading=f.call(path+"/messages",{hours:1},"0");
+    await vi.waitFor(()=>expect(f.read).toHaveBeenCalledOnce());
+    const closed=await f.call(path,null,"0","closed","DELETE");
+    release();
+    expect(closed.status).toBe(200);
+    const result=await loading;
+    expect(result.status).toBe(410);
+    expect(await result.text()).not.toContain("private sample");
+  });
+
+  it("expires by real idle time even when the rehearsal clock has not advanced",async()=>{
+    vi.useFakeTimers();
+    try {
+      const f=await setup(), path=await f.open();
+      await vi.advanceTimersByTimeAsync(15*60*1000);
+      expect((await f.call(path+"/messages",{hours:1},"0")).status).toBe(410);
+      expect(f.read).not.toHaveBeenCalled();
+    } finally {vi.useRealTimers();}
+  });
+
+  it("stops on repeated cursors and marks a bounded scan incomplete",async()=>{
+    const f=await setup(), path=await f.open();
+    f.read.mockResolvedValue({messages:[],more:true,cursor:"repeat"});
+    expect((await f.call(path+"/messages",{hours:1},"0")).status).toBe(422);
+    let n=0;
+    f.read.mockImplementation(async()=>({messages:[],more:true,cursor:String(++n)}));
+    const response=await f.call(path+"/messages",{hours:1},"0");
+    expect(await response.json()).toMatchObject({truncated:true,messages:[]});
+    expect(n).toBe(10);
+  });
+
+  it("fails closed on out-of-scope reads, edited messages, withdrawal, drift and stale sessions",async()=>{
+    const f=await setup(), path=await f.open();
+    for (const op of ["send","runs","compare"]) expect((await f.call(path+"/"+op,{},"0")).status).toBe(400);
+    expect((await f.call(path+"/inspect",{messageId:"om_other"},"0")).status).toBe(422);
+    expect((await f.call(path+"/messages",{hours:1,as:"owner"},"0")).status).toBe(400);
+    await f.call(path+"/messages",{hours:1},"0");
+    f.quote.updated=true;
+    expect((await f.call(path+"/inspect",{messageId:"om_b"},"1")).status).toBe(409);
+    f.read.mockResolvedValueOnce({messages:[],more:false,cursor:undefined});
+    expect((await f.call(path+"/inspect",{messageId:"om_child"},"1")).status).toBe(409);
+    f.people.shift();
+    expect((await f.call(path+"/inspect",{messageId:"om_child"},"1")).status).toBe(409);
+    f.source.binding=()=>undefined;
+    expect((await f.call(path+"/messages",{hours:1},"1")).status).toBe(503);
+  });
 });

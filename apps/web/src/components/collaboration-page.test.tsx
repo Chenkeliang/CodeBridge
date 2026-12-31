@@ -250,9 +250,66 @@ it("separates owner proposals from immediate scoped read revocation",async()=>{
   expect(JSON.parse(init.body)).toMatchObject({user:"ou_d",grantedAt:123,capability:"lookup"});
 });
 
+it("opens the rehearsal without reading messages, previews a topic card and resets the local copy",async()=>{
+  api.management.mockResolvedValue({revision:"v1",alerts:[],channels:[{channel:"feishu",configured:true,
+    connection:{identity:"机器人",appId:"cli_demo"},groupAccess:[]}]});
+  api.managementChats.mockResolvedValue({chats:[{id:"oc_room",name:"普通群"}]});
+  await act(async()=>root.render(<CollaborationPage navigate={vi.fn()}/>));
+  await click("群聊沙盒");
+  expect(host.textContent).toContain("路由与授权演练");
+  expect(api.request).not.toHaveBeenCalled();
+  const select=host.querySelector<HTMLSelectElement>("select")!;
+  await act(async()=>{select.value="oc_room";select.dispatchEvent(new Event("change",{bubbles:true}));});
+  const nowMs=Date.now(), expires=nowMs+900000;
+  const source={id:"om_one",text:"样本",threadId:"omt_a",time:nowMs,user:"甲",userId:"ou_a",attachments:[]};
+  api.request.mockResolvedValueOnce({sessionId:"session",revision:"0",expires})
+    .mockResolvedValueOnce({revision:"1",expires,nowMs,grants:[],messages:[source],truncated:true});
+  await click("读取消息");
+  expect(host.textContent).toContain("列表不完整");
+  expect(JSON.parse(api.request.mock.calls[0]![1].body)).toEqual({chatId:"oc_room",appId:"cli_demo",hours:1});
+  api.request.mockResolvedValueOnce({revision:"2",expires,nowMs,grants:[],view:{route:"apply",
+    reason:"缺少授权",messageId:source.id,threadId:source.threadId,requestId:"request",cardId:"card",
+    card:{fields:[["群","普通群"]],sections:[["原问题","样本"]],deadline:expires}}});
+  await click("检查路由");
+  expect(host.textContent).toContain("机主私聊");
+  api.request.mockResolvedValueOnce({revision:"3",expires,nowMs,grants:[],wouldResume:true});
+  await click("模拟批准");
+  expect(JSON.parse(api.request.mock.calls.at(-1)![1].body)).toEqual({action:"approve",scope:"topic",duration:"10h",requestId:"request",cardId:"card"});
+  expect(host.textContent).toContain("未启动 Agent");
+  api.request.mockResolvedValueOnce({closed:true});
+  await click("重置演练");
+  expect(host.textContent).not.toContain("样本");
+  expect(api.request.mock.calls.every(([route])=>route.startsWith("/v1/management/group-sandbox/sessions"))).toBe(true);
+});
+
+it("clears withdrawn rehearsal text and distinguishes a failed read from an empty window",async()=>{
+  api.management.mockResolvedValue({revision:"rev",alerts:[],channels:[{channel:"feishu",configured:true,
+    connection:{identity:"样本",appId:"cli_demo"},groupAccess:[]}]});
+  api.managementChats.mockResolvedValue({chats:[{id:"oc_room",name:"测试群"}]});
+  await act(async()=>root.render(<CollaborationPage navigate={vi.fn()}/>));
+  await click("群聊沙盒");
+  const select=host.querySelector<HTMLSelectElement>("select")!;
+  await act(async()=>{select.value="oc_room";select.dispatchEvent(new Event("change",{bubbles:true}));});
+  const nowMs=Date.now(), expires=nowMs+900000;
+  api.request.mockResolvedValueOnce({sessionId:"session",revision:"0",expires})
+    .mockResolvedValueOnce({revision:"1",expires,nowMs,grants:[],messages:[]});
+  await click("读取消息");
+  expect(host.textContent).toContain("未返回可见的真人消息");
+  api.request.mockResolvedValueOnce({revision:"2",expires,nowMs,grants:[],messages:[
+    {id:"om_msg",text:"需清除的原文",time:nowMs,user:"甲",userId:"ou_a",attachments:[]}]});
+  await click("重新读取");
+  expect(host.textContent).toContain("需清除的原文");
+  api.request.mockRejectedValueOnce(Object.assign(Error("原消息已变化"),{status:409})).mockResolvedValueOnce({closed:true});
+  await click("检查路由");
+  expect(host.textContent).not.toContain("需清除的原文");
+  expect(host.textContent).toContain("原消息已变化");
+  expect(api.request.mock.calls.at(-1)![1].method).toBe("DELETE");
+});
+
 it("starts a sandbox without a model and requires explicit consent on each model message",async()=>{
   await openAgentGroup();
   await click("群聊沙盒");
+  await click("离线模拟");
   api.request.mockResolvedValue({session:"example",turn:1,events:[{kind:"group",text:"已完成核查"}],submissions:0});
   await click("模拟发送");
   expect(api.request.mock.calls[0]![0]).toBe("/v1/management/group-sandbox");
@@ -273,6 +330,7 @@ it("starts a sandbox without a model and requires explicit consent on each model
 it("runs the offline matrix without forwarding message text, session or model settings",async()=>{
   await openAgentGroup();
   await click("群聊沙盒");
+  await click("离线模拟");
   api.request.mockResolvedValueOnce({sources:[],agents:["codex"],warnings:["无技能"]});
   await click("选择本机工具");
   expect(host.textContent).toContain("无技能");

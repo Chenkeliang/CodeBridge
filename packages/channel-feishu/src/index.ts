@@ -1,4 +1,5 @@
 export * from "./access-doctor.js";
+export { groupEntry, shouldAcceptGroupMessage } from "./feishu-mention-gate.js";
 export { openPrivateFeishu } from "./private-bot.js";
 export { FeishuBridge, runDoctor } from "./bridge.js";
 export type { DecisionView, WorkCardView } from "./decision-card.js";
@@ -6,6 +7,7 @@ export type {
   FeishuBridgeOptions,
   FeishuMention,
   FeishuMessage,
+  RehearsalMessage,
 } from "./bridge.js";
 
 export type { FeishuAlertMessage, FeishuAlertPage, FeishuAlertReply } from "./alert-types.js";

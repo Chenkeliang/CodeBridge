@@ -2,6 +2,8 @@
 
 ## Unreleased — source after npm 0.1.0
 
+- Preview Feishu routing and scoped access in the local Workbench. Read a bounded message window with macOS authentication, simulate grant decisions and expiry, and export a redacted report without starting a model or posting replies.
+
 - Remove the unused group case classifier and its conversation cache. Case notices now point to `/takeover`. Private follow-ups still use the original case. The collaboration Runner accepts group protocol 2 only.
 
 - Allow trusted Feishu members to request use of the host agent for an individual topic or ordinary chat. Existing temporary grants migrate to ordinary chat only. Back up the group grant database before upgrading Bridge and Runner together.

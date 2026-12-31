@@ -21,6 +21,7 @@ import { FeishuBridge, FeishuCli, runDoctor, probeGroupAccess } from "@codebridg
 import { TelegramBridge } from "@codebridge/channel-telegram";
 import {
   ConfigStore,
+  resolveRequireMention,
   DEFAULT_BACKEND_PROFILES,
   isSupportedAgentId, isPairedChannel, isBotChannel,
   canonicalWorkspaceKey,
@@ -35,6 +36,7 @@ import { catalogCheck } from "./cap-command.js";
 import { registerCapCommand } from "./cap-command.js";
 import { GroupDirectory, catalogCapability } from "./group-grants.js";
 import { GroupPolicyRuntime } from "./group-policy-runtime.js";
+import { verifyRehearsalOwner } from "./group-rehearsal-api.js";
 import { FeishuCollaboration, feishuRole } from "./feishu-collaboration.js";
 import { initDefaults, runInitWizard, terminalIo } from "./init-wizard.js";
 import {
@@ -1051,6 +1053,31 @@ skillApp,
     questions.mount(apiApp);
     apiApp.route("/", createManagementApp({
       groups, isHostOwner, personal:surfaces.web ? personal : undefined, sandboxInfer:prompt=>inferCollaboration(prompt),
+      rehearsal: {
+        verifyOwner:verifyRehearsalOwner,
+        binding:()=>{
+          const config=store.get(), appId=config.feishu.appId;
+          const ownerId=config.access?.superAdmin??config.access?.admins?.find(isHostOwner);
+          const botId=bridge?.replayBotId(appId);
+          if (!ownerId || !isHostOwner(ownerId) || !botId || directory.grants.appId!==appId ||
+              deployment.isMaintenance() || connections?.isApplying("feishu")) return;
+          return {ownerId,appId,botId};
+        },
+        members:async chat=>await bridge?.listManagedChatMembers(chat)??[],
+        read:async(chat,query)=>{
+          if (!bridge?.isConnected) throw Error("飞书未连接");
+          return bridge.rehearsalMessages(chat,query);
+        },
+        grants:chat=>directory.grants.activeTemporary(chat).flatMap(row=>{
+          const grant=groups.currentTemporary(chat,row.id,row.grantId,row.topicId);
+          return grant ? [{...grant,chatId:chat,userId:row.id,topicId:row.topicId}] : [];
+        }),
+        restricted:(chat,user)=>!!directory.grants.read(chat)?.agents?.[user],
+        alert:(chat,id)=>alertMonitor?.isAlertMessage(chat,id) ??
+          (store.get().feishu.alertMonitor?.groups.some(g=>g.chatId===chat && g.enabled!==false) ? undefined : false),
+        participated:thread=>bridge?.rehearsalParticipation(thread) || undefined,
+        requireMention:chat=>resolveRequireMention(store.get().feishu.policy,chat),
+      },
       replay:{
         config:()=>store.get(),directory,policy:policyEngine,owner:isHostOwner,
         bot:app=>!deployment.isMaintenance()&&!connections?.isApplying("feishu")?bridge?.replayBotId(app):undefined,

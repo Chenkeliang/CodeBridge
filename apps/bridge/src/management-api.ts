@@ -1,3 +1,4 @@
+import { registerRehearsals, type RehearsalSource } from "./group-rehearsal-api.js";
 import {groupReplay,ReplayError,type ReplayContext} from "./group-replay.js";
 import { resolveSandboxSource, sandboxInventory, SandboxSelectionError } from "./sandbox-sources.js";
 import { runSandboxChecks, sandboxService } from "./group-sandbox.js";
@@ -41,6 +42,7 @@ export interface AlertSettings {
   name?: string; enabled: boolean; groupEnabled?: boolean; pollIntervalMs: number;
 }
 export interface ManagementOptions {
+  rehearsal?:RehearsalSource;
   replay?:ReplayContext;
   sandboxInfer?: (prompt:string)=>Promise<string>;
   personal?: PersonalAssistant;
@@ -129,6 +131,8 @@ export function createManagementApp(options: ManagementOptions): Hono {
     if (origin && origin !== new URL(c.req.url).origin) return c.json({ error: "management_origin_forbidden" }, 403);
     await next();
   });
+  // The authenticated rehearsal routes check their own per-session revision after creation.
+  if (options.rehearsal) registerRehearsals(app,options.rehearsal,revision,availableChats);
   // This app is mounted at "/" before /deploy/command. Only management writes
   // edit a versioned snapshot; sibling routes retain the origin and token checks.
   app.use("/v1/management/*", async (c, next) => {

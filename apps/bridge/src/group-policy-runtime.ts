@@ -28,6 +28,7 @@ import {
 } from "@codebridge/policy";
 
 import { accessDelivery, matchesPin } from "./group-policy-eval.js";
+import { applyDecision, decideRoute, REQUEST_TTL_MS, trustedCardView } from "./trusted-access.js";
 import { directReview } from "./group-direct-review.js";
 import { GroupDirectory, grantEntry, catalogCapability, type GroupGrantRecord } from "./group-grants.js";
 import { agentProfiles, planAgent } from "./group-agent.js";
@@ -1582,11 +1583,11 @@ export class GroupPolicyRuntime {
       privateOnly: true, private: true, ids: [event.messageId], source: row.source, thread: false, proposalId: id };
   }
 
-  currentTemporary(chat: string, user: string, expectedId?: string, topicId = "") {
+  currentTemporary(chat: string, user: string, expectedId?: string, topicId = "", nowMs = Date.now()) {
     const dir = this.dir;
     if (!dir || dir.grants.appId !== this.ctx.config().feishu.appId || this.ctx.owner(user)) return;
     if (this.entries(chat)?.agents?.[user]) return;
-    const grant = dir.grants.temporary(chat, user, topicId);
+    const grant = dir.grants.temporary(chat, user, topicId, nowMs);
     if (!grant || (expectedId && grant.grantId !== expectedId) || !this.ctx.owner(grant.grantedBy) ||
         !this.permittedChat(chat) || (!dir.grants.trustedDecision(chat,grant.grantId) && !this.policy(chat))) return;
     return grant;
@@ -1600,10 +1601,15 @@ export class GroupPolicyRuntime {
     const dir=this.dir, owner=this.ctx.ownerId?.(), chat=m.chatId, user=m.senderId;
     const topicId=m.threadId ?? "", appId=this.ctx.config().feishu.appId;
     if (!dir || dir.grants.appId!==appId || !owner || !this.ctx.owner(owner) || this.ctx.owner(user) ||
-        m.chatType!=="group" || m.senderKind!=="user" || !/^ou_\w+$/.test(user) || !this.permittedChat(chat) ||
-        (m.threadId!==undefined && !/^\w+$/.test(topicId))) return "无法核实群、话题或使用人，未执行。";
-    const existing=this.temporaryAgent(m);
-    if (existing) return existing;
+        m.chatType!=="group" || m.senderKind!=="user" || !this.permittedChat(chat) ||
+        (m.threadId!==undefined && !topicId)) return "无法核实群、话题或使用人，未执行。";
+    const position = { appId, chatId: chat, userId: user, topicId };
+    const checkedAt = Date.now();
+    const existing = this.temporaryAgent(m, checkedAt);
+    const grants = existing ? [{ ...existing, chatId: chat, userId: user, topicId: existing.topicId! }] : [];
+    const route = decideRoute(position, grants, checkedAt, owner);
+    if (route === "unverified") return "无法核实群、话题或使用人，未执行。";
+    if (route === "allowed" && existing) return existing;
     if (this.entries(chat)?.agents?.[user]) return "此成员已配置受限助手，不能同时使用个人 Agent。";
     if (!this.ctx.chooseCase || !this.ctx.resumeTrusted) return "暂时无法发送使用申请。";
     const [people,group,original]=await Promise.all([this.ctx.members(chat),this.ctx.chatName?.(chat),this.ctx.read(m.messageId)]);
@@ -1616,7 +1622,7 @@ export class GroupPolicyRuntime {
         (incoming?.content && original.raw.body.content!==incoming.content && original.content!==m.content) ||
         this.ctx.ownerId?.()!==owner || !this.permittedChat(chat) || this.ctx.config().feishu.appId!==appId)
       return "原消息或群成员无法核实，未申请。";
-    const id=this.id(m), now=Date.now(), expires=now+86400000;
+    const id=this.id(m), now=Date.now(), expires=now+REQUEST_TTL_MS;
     const allow=randomBytes(24).toString("hex"), deny=randomBytes(24).toString("hex");
     const {content,rootId,replyToMessageId,resources,mentions,rawContentType,threadId}=m;
     const name=member.name.replace(/[\r\n<>]/g," ").slice(0,80);
@@ -1638,10 +1644,7 @@ export class GroupPolicyRuntime {
       const card=await this.ctx.chooseCase(owner,"申请使用个人 Agent",[
         {label:"批准使用",value:{kind:"case_choice",token:allow}},
         {label:"拒绝",value:{kind:"case_choice",token:deny}},
-      ],{kind:"temporary",trustedAccess:{topicId},deadline:expires,fields:[["使用人",name],["群",group]],
-        sections:[["原问题",content.slice(0,500)||"附件消息"],["来源",topicId?"话题 "+topicId:"普通群聊（不含话题）"],
-          ["将使用你的本机登录态","共享 Agent、Skill 和 CLI。可能读取本机文件、历史消息或以你的账号写入生产。仅授权给可信同事。"],
-          ["核对身份",user+" · "+chat]]});
+      ],trustedCardView(position, name, group, content, expires));
       if (!card.messageId || !/^oc_\w+$/.test(card.chatId) || card.chatId===chat) throw Error("Unverified private delivery");
       this.proposals.update(rows=>{
         const live=rows[id];
@@ -1666,15 +1669,17 @@ export class GroupPolicyRuntime {
   private async decideTrusted(id:string,row:Pending,event:CardClick,accept:boolean):Promise<Outcome|undefined> {
     const dir=this.dir!, temp=row.temporary!, request=temp.request!;
     const form=isRecord(event.formValue)?event.formValue:{};
-    const duration=form.duration;
-    const scope=temp.grant.topicId ? form.scope : "chat";
-    if (accept && ((scope!=="chat" && scope!=="topic") ||
-        (duration!=="1h" && duration!=="10h" && duration!=="7d" && duration!=="long"))) return;
-    const topicId=scope==="topic" ? temp.grant.topicId! : "";
+    const input = { accept, scope: form.scope, duration: form.duration };
+    const origin = { topicId: temp.grant.topicId!, deadline: row.expires };
+    const initial = applyDecision(origin, input, Date.now());
+    if (initial.kind === "invalid" || initial.kind === "expired") return;
     const [original,people]=accept ? await Promise.all([this.ctx.read(row.source),this.ctx.members(row.chat)]) : [undefined,[]];
-    const now=Date.now();
-    const grant:TemporaryAgentGrant={...temp.grant,scope:topicId?"topic":"chat",topicId,
-      expiresAt:duration==="long"?null:now+(duration==="1h"?1:duration==="7d"?168:10)*3600000};
+    const decision = accept ? applyDecision(origin, input, Date.now()) : initial;
+    if (decision.kind === "expired" || decision.kind === "invalid") return;
+    const grant: TemporaryAgentGrant = decision.kind === "granted"
+      ? { ...temp.grant, scope: decision.scope, topicId: decision.topicId, expiresAt: decision.expiresAt }
+      : temp.grant;
+    const topicId = grant.topicId!;
     const valid=accept && original?.chatType==="group" && original.senderId===temp.user && original.chatId===row.chat &&
       original.messageId===row.source && isRecord(original.raw) && !original.raw.deleted && !original.raw.updated &&
       isRecord(original.raw.body) && (original.raw.thread_id??"")===temp.grant.topicId &&
@@ -1701,7 +1706,7 @@ export class GroupPolicyRuntime {
     let text=valid ? "已授权 "+grant.senderName+" 使用"+(topicId?"当前话题":"普通群聊")+"，"+
       (grant.expiresAt===null?"长期有效。":"截止 "+new Date(grant.expiresAt).toLocaleString("zh-CN")+"。")
       : accept?"原消息或成员已变化，未授权。":"已拒绝。";
-    const resume=valid && topicId===temp.grant.topicId;
+    const resume=valid && decision.kind === "granted" && decision.wouldResume;
     if (resume) {
       try {
         await this.ctx.resumeTrusted!({...request,chatType:"group",chatId:row.chat,messageId:row.source,
@@ -1712,11 +1717,11 @@ export class GroupPolicyRuntime {
       proposalId:id,text};
   }
 
-  temporaryAgent(m: FeishuMessage) {
+  temporaryAgent(m: FeishuMessage, nowMs = Date.now()) {
     if (m.chatType !== "group" || m.senderKind !== "user" || !/^ou_\w+$/.test(m.senderId) ||
         !/^oc_\w+$/.test(m.chatId)) return;
     if (m.content.trim().startsWith("/")) return;
-    return this.currentTemporary(m.chatId, m.senderId, undefined, m.threadId ?? "");
+    return this.currentTemporary(m.chatId, m.senderId, undefined, m.threadId ?? "", nowMs);
   }
 
   async authorizeTemporaryRun(chat: string, user: string, grant: TemporaryAgentGrant, sourceId: string, runId: string) {

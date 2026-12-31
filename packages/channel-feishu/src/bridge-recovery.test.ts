@@ -71,6 +71,42 @@ describe("FeishuBridge interrupted stream recovery", () => {
     } finally {fs.rmSync(dataDir,{recursive:true,force:true});}
   });
 
+  it("reads native rehearsal fields, strips only the bot mention and never downloads or sends",async()=>{
+    const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),"cb-read-sample-"));
+    const bridge=new FeishuBridge({config:defaultConfig(),dataDir});
+    const row={message_id:"om_b",chat_id:"oc_room",create_time:"1000",root_id:"om_a",parent_id:"om_a",
+      sender:{sender_type:"user",id:"ou_person"},msg_type:"text",body:{content:JSON.stringify({text:"@_user_1 /takeover @_user_2"})},
+      mentions:[{key:"@_user_1",id:"ou_bot",name:"Bot"},{key:"@_user_2",id:"ou_person",name:"甲"}]};
+    const forbidden=vi.fn(()=>{throw Error("unexpected delivery");});
+    const get=vi.fn(async()=>({code:0,data:{items:[row]}}));
+    const list=vi.fn(async()=>({code:0,data:{items:[{...row,thread_id:"omt_thread",msg_type:"image",
+      body:{content:JSON.stringify({image_key:"fixture-key"})}}],has_more:false}}));
+    Object.assign(bridge,{inboundWebSocketState:"connected",channel:{
+      botIdentity:{openId:"ou_bot"},send:forbidden,downloadResource:forbidden,rawClient:{
+        im:{v1:{message:{get,list,create:forbidden,reply:forbidden},messageResource:{get:forbidden}}}}}});
+    try {
+      const detail=await bridge.rehearsalMessages("oc_room",{messageId:"om_b"});
+      expect(detail.messages[0]).toMatchObject({threadId:null,rootId:"om_a",parentId:"om_a",text:"/takeover @甲"});
+      row.msg_type="post";
+      row.body.content=JSON.stringify({content:[[{tag:"at",user_id:"ou_bot",user_name:"Bot"},
+        {tag:"text",text:" /takeover "},{tag:"at",user_id:"ou_person",user_name:"Bot"}]]});
+      const rich=await bridge.rehearsalMessages("oc_room",{messageId:"om_b"});
+      expect(rich.messages[0]?.text).toBe("/takeover @Bot");
+      get.mockResolvedValueOnce({code:0,data:{items:[
+        {...row,message_id:"om_root",sender:{sender_type:"app",id:"cli_other"},body:{content:""}},
+        row,
+      ]}});
+      const mixed=await bridge.rehearsalMessages("oc_room",{messageId:"om_b"});
+      expect(mixed.messages.map(m=>m.text)).toEqual(["[post]","/takeover @Bot"]);
+      get.mockResolvedValueOnce({code:0,data:{items:[{...row,body:{content:""}}]}});
+      await expect(bridge.rehearsalMessages("oc_room",{messageId:"om_b"})).rejects.toThrow("正文");
+      const page=await bridge.rehearsalMessages("oc_room",{start:0,end:10,thread:"omt_thread"});
+      expect(page.messages[0]).toMatchObject({threadId:"omt_thread",attachments:[{type:"image"}]});
+      expect(JSON.stringify(page)).not.toContain("fixture-key");
+      expect(forbidden).not.toHaveBeenCalled();
+    } finally {fs.rmSync(dataDir,{recursive:true,force:true});}
+  });
+
   it("keeps the reviewed run and exact permission through the native slash-command path",async()=>{
     const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),"codebridge-native-approval-"));
     let run="run1";

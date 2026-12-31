@@ -12,6 +12,7 @@ import { CapabilityRegistry, PolicyEngine } from "@codebridge/policy";
 import { FeishuBridge, probeGroupAccess, type FeishuMessage } from "@codebridge/channel-feishu";
 import { catalogCapability, grantEntry, GroupDirectory, GroupGrantStore } from "./group-grants.js";
 import { computePackageDigest, privateDatabase } from "./catalog.js";
+import { inspectMessage, applyLocalAction, type RehearsalFacts } from "./group-rehearsal.js";
 import { GroupPolicyRuntime, groupReviewDigest } from "./group-policy-runtime.js";
 import { Command } from "commander";
 import { registerCapCommand, migrationPlan, catalogCheck } from "./cap-command.js";
@@ -1774,6 +1775,70 @@ it("isolates stale private card refresh errors from preview, delivery and closur
   expect(deliver).toHaveBeenCalledOnce();
   expect(f.rt.proposals.read()[id]).toMatchObject({state:"verified",feedbackDelivered:true});
   expect(f.dir.catalog.history(chat)[0]?.action).toBe("case_card_refresh_failed");
+});
+
+it("rehearses a real-shaped request with no live writes, delivery, execution or model access",async()=>{
+  const f=fixture();
+  const first=f.message("临时查一下",a);
+  first.threadId="omt_fixture";
+  Object.assign(f.messages.get(first.messageId)!.raw as object,{thread_id:first.threadId});
+  f.options.chatName=async()=>"演练群";
+  const choose=vi.fn<NonNullable<typeof f.options.chooseCase>>().mockResolvedValue({chatId:"oc_dm",messageId:"om_card"});
+  f.options.chooseCase=choose;
+  const resume=vi.fn(async()=>{});
+  f.options.resumeTrusted=resume;
+  // Freeze the reference response on an isolated database and an inert transport.
+  await f.rt.trustedAccess(first);
+  const reference=choose.mock.calls[0]!;
+  const now=reference[3]!.deadline!-86400000;
+  const facts:RehearsalFacts={
+    appId:f.config.feishu.appId,chatId:chat,messageId:first.messageId,userId:a,name:"示例成员0",group:"演练群",
+    content:first.content,threadId:first.threadId,verified:true,senderKind:"user",ownerId:owner,
+    alert:false,restricted:false,requireMention:true,mentionedBot:true,
+  };
+  const dump=()=>{
+    const db=privateDatabase(f.root,"group-grants.sqlite",{readOnly:true});
+    const catalog=privateDatabase(f.root,"catalog.sqlite",{readOnly:true});
+    try {
+      return [db.prepare("SELECT * FROM temporary_agents").all(),db.prepare("SELECT * FROM proposal_journal").all(),
+        db.prepare("SELECT * FROM decisions").all(),catalog.prepare("SELECT * FROM audit").all()];
+    } finally { db.close(); catalog.close(); }
+  };
+  const before=dump();
+  const fail=()=>{throw Error("unexpected live effect");};
+  const preview=(()=>{
+    const guards=[
+      vi.spyOn(f.dir.grants,"activateTemporary").mockImplementation(fail),
+      vi.spyOn(f.dir.grants,"claim").mockImplementation(fail),
+      vi.spyOn(f.rt.proposals,"update").mockImplementation(fail),
+      vi.spyOn(f.dir.catalog,"audit").mockImplementation(fail),
+      choose.mockClear().mockImplementation(fail),
+      resume.mockImplementation(fail),
+      f.sendPrivateCard.mockImplementation(fail),
+      f.infer.mockImplementation(fail),
+      vi.spyOn(globalThis,"fetch").mockImplementation(fail),
+    ];
+    try {
+      const view=inspectMessage(facts,[],[],now);
+      expect(view.card).toEqual(reference[3]);
+      expect(JSON.stringify(view)).not.toContain(reference[2][0]!.value.token);
+      const pending=[{appId:facts.appId,chatId:chat,userId:a,topicId:first.threadId!,deadline:view.deadline!,
+        requestId:"req_local",cardId:"card_local"}];
+      const local=applyLocalAction({ownerId:owner,nowMs:now,grants:[],pending},
+        {action:"approve",scope:"topic",duration:"long",requestId:"req_local",cardId:"card_local"},owner);
+      expect(inspectMessage(facts,local.state.grants,[],now).route).toBe("allowed");
+      expect(dump()).toEqual(before);
+      expect(f.phases).toEqual([]);
+      for (const guard of guards) expect(guard).not.toHaveBeenCalled();
+      return local;
+    } finally {for (const guard of guards) guard.mockRestore();}
+  })();
+  resume.mockResolvedValue(undefined);
+  await f.rt.handleCardAction({actor:owner,chatId:"oc_dm",messageId:"om_card",value:reference[2][0]!.value,
+    formValue:{scope:"topic",duration:"long"}});
+  expect(preview.wouldResume).toBe(true);
+  expect(resume).toHaveBeenCalledOnce();
+  expect(f.rt.currentTemporary(chat,a,undefined,first.threadId)).toMatchObject({scope:"topic",expiresAt:null});
 });
 
 it("binds trusted access to the native position and resumes the original question only once",async()=>{

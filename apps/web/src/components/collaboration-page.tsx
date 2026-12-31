@@ -1,6 +1,7 @@
 import "./resource-pages.css";
 import "./collaboration-page.css";
 import { useCallback, useRef, useState } from "react";
+import { GroupRehearsal } from "./group-rehearsal";
 import { GroupReplay } from "./group-replay";
 import { GroupSandbox } from "./group-sandbox";
 import { MessagesSquare, ArrowLeft, ArrowUpRight, BookOpen, ChevronRight, Clock, History, RefreshCw, Users } from "@/components/icons";
@@ -48,6 +49,7 @@ async function loadMembers(key:string):Promise<Record<string,Person[]>>{
 }
 export function CollaborationPage({initial,navigate}:{initial?:Tab;navigate:(area:PanelArea,target?:WorkbenchTarget)=>void}) {
   const [sandbox,setSandbox]=useState(false),[replay,setReplay]=useState(false);
+  const [rehearsing,setRehearsing]=useState(true);
   const [tab,setTab]=useState<Tab>(initial??"groups"), [chat,setChat]=useState(""), [item,setItem]=useState("");
   const [query,search]=useState(""), [busy,lock]=useState(false), [note,show]=useState(""), [error,fail]=useState("");
   const [ask,dialog]=useDecision();
@@ -71,7 +73,7 @@ export function CollaborationPage({initial,navigate}:{initial?:Tab;navigate:(are
   const selected=catalog.find(c=>c.id===item);
   const uses=(g:Group,id:string)=>g.defaults.includes(id)||g.users.some(u=>u.effective.includes(id));
   function open(next:Tab,id=""){
-    setSandbox(false);setReplay(false);setTab(next); setItem(next==="catalog"?id:"");setChat(next==="groups"?id:"");search("");show("");fail("");
+    setSandbox(false);setReplay(false);setRehearsing(true);setTab(next); setItem(next==="catalog"?id:"");setChat(next==="groups"?id:"");search("");show("");fail("");
   }
   async function refresh(){await Promise.all([resource.reload(),chats.reload(),people.reload()]);}
   async function change(id:string,body:Record<string,unknown>,message:string,immediate=false){
@@ -120,10 +122,13 @@ export function CollaborationPage({initial,navigate}:{initial?:Tab;navigate:(are
     {!resource.data?<p>{resource.loading?"正在读取权限…":"权限暂时不可用，请刷新"}</p>:<>
     {sandbox?<div className="grid min-w-0 gap-4">
       <div className="resource-switcher" aria-label="沙盒模式">
-        <button aria-pressed={!replay} onClick={()=>setReplay(false)}>离线模拟</button>
-        <button aria-pressed={replay} onClick={()=>setReplay(true)}>真实消息重放</button>
+        <button aria-pressed={rehearsing} onClick={()=>setRehearsing(true)}>路由与授权演练</button>
+        <button aria-pressed={!rehearsing&&!replay} onClick={()=>{setRehearsing(false);setReplay(false)}}>离线模拟</button>
+        <button aria-pressed={!rehearsing&&replay} onClick={()=>{setRehearsing(false);setReplay(true)}}>真实消息重放</button>
       </div>
-      {replay?<GroupReplay key={resource.data.revision} revision={resource.data.revision}
+      {rehearsing?<GroupRehearsal key={resource.data.revision} revision={resource.data.revision}
+        appId={feishu?.connection?.appId} bot={feishu?.connection?.identity} groups={directory}/>:
+        replay?<GroupReplay key={resource.data.revision} revision={resource.data.revision}
         groups={groups.filter(g=>g.grantVersion!==undefined).map(g=>({
           id:g.chat,name:groupName(g.chat),environment:g.environment,
           people:users(g.chat)?.filter(u=>u.id!==feishu?.superAdmin).map(u=>({id:u.id,name:name(u.id,g.chat)}))

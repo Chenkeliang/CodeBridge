@@ -1,5 +1,12 @@
 import type { FeishuMessage } from "./bridge.js";
 
+// The authenticated channel supplies these facts. Never classify quoted text as the sender.
+export function groupEntry(msg: Pick<FeishuMessage, "senderKind" | "content">, owner: boolean) {
+  if (msg.senderKind !== "user") return "nonhuman";
+  if (msg.content.trim().startsWith("/")) return "command";
+  return owner ? "owner" : "member";
+}
+
 export interface GroupMentionGateInput {
   chatId: string;
   mentionedBot?: boolean;
