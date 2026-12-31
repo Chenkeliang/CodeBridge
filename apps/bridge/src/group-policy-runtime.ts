@@ -248,7 +248,7 @@ const temporaryIntent = /(?:临时|限时).{0,50}(?:开|授权|权限|能力|使
 
 // Parse only explicit requests. An invalid duration must never silently become ten hours.
 function temporaryRequest(text: string, now: number) {
-  const s = text.normalize("NFKC").replace(/@_user_\d+\b|\s/gu, "").replace(/[。!]+$/u, "")
+  const s = text.replace(/^\/group-policy\s+/u, "").normalize("NFKC").replace(/@_user_\d+\b|\s/gu, "").replace(/[。!]+$/u, "")
     .replace(/^(?:请)?(?:帮我)?/, "").replace(/(?:在|仅限)(?:这个群|本群)/, "").replace("个人能力", "能力");
   if (/^(?:(?:收回|撤销|取消|关闭)(?:给|对)?的?(?:临时|限时)(?:使用)?(?:个人agent)?(?:权限|授权|能力)?|(?:临时|限时)(?:权限|授权)(?:收回|撤销))$/i.test(s))
     return "revoke";

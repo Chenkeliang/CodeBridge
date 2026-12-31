@@ -52,6 +52,25 @@ describe("FeishuBridge interrupted stream recovery", () => {
     vi.clearAllMocks();
   });
 
+  it.each(["开通","看一下处理一下","给我看下权限","深入排查一下","/steer 开通"])("keeps owner text on its original route: %s",async content=>{
+    const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),"cb-owner-route-"));
+    const groupCommand=vi.fn(()=>true),routeOwner=vi.fn(async()=>true),collaborate=vi.fn(async()=>null);
+    const prepareAlertReply=vi.fn(()=>({allowed:true,handled:true,topicId:"om_alert",instructions:""}));
+    const bridge=new FeishuBridge({config:defaultConfig(),dataDir,isHostOwner:id=>id==="ou_owner",
+      groupCommand,routeOwner,collaborate,prepareAlertReply,isAlertMessage:()=>true});
+    const entry=bridge as unknown as {dispatchInboundMessage:(m:unknown)=>Promise<void>};
+    const msg={messageId:"om_reply",chatType:"group",chatId:"oc_alerts",rootId:"om_alert",
+      rawContentType:"text",senderId:"ou_owner",mentionedBot:false,content,
+      raw:{sender:{sender_type:"user",sender_id:{open_id:"ou_owner"}}}};
+    try {
+      await entry.dispatchInboundMessage(msg);
+      expect(prepareAlertReply).toHaveBeenCalledWith(expect.objectContaining({content}),"om_alert");
+      expect(groupCommand).not.toHaveBeenCalled();
+      expect(routeOwner).not.toHaveBeenCalled();
+      expect(collaborate).not.toHaveBeenCalled();
+    } finally {fs.rmSync(dataDir,{recursive:true,force:true});}
+  });
+
   it("keeps the reviewed run and exact permission through the native slash-command path",async()=>{
     const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),"codebridge-native-approval-"));
     let run="run1";

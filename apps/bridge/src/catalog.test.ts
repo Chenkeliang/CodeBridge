@@ -576,7 +576,7 @@ it("routes a native group grant card and binds a private card to its delivery re
     dispatchInboundMessage(m: FeishuMessage): Promise<void>;
   };
   internal.channel = { rawClient: { request: patch, im: { v1: { message: { reply, create } } } } };
-  const m = f.message("全群开通示例查询修复");
+  const m = f.message("/group-policy 全群开通示例查询修复");
   m.raw = { ...(m.raw as object), sender: { sender_type: "user", sender_id: { open_id: owner } } };
   await internal.dispatchInboundMessage({ ...m, threadId: topic, rootId: topic });
   const data = reply.mock.calls[0]![0].data;
@@ -1407,8 +1407,7 @@ it("keeps quoted questions as verified clues through the live-shaped Feishu rout
   expect(create.mock.calls[0]?.[0]).toMatchObject({data:{receive_id:owner}});
   expect(JSON.stringify(create.mock.calls)).toContain("有一笔问题需要技术排查");
   create.mockClear();
-  f.infer.mockResolvedValueOnce('{"intent":"takeover"}');
-  await dispatch({ ...f.message("我来处理"), replyToMessageId: "om_answer_2" });
+  await dispatch({ ...f.message("/takeover"), replyToMessageId: "om_answer_2" });
   expect(create).toHaveBeenCalledOnce();
   expect(JSON.stringify(create.mock.calls)).not.toContain("/case");
   f.infer.mockResolvedValueOnce('{"intent":"investigate"}').mockResolvedValueOnce('{"answer":"仅本人结论"}');
@@ -1525,7 +1524,7 @@ it.each(["question","reply"])("passes a blocked member's %s through the Feishu o
   const entry=bridge as unknown as {dispatchInboundMessage(m:FeishuMessage):Promise<void>};
   Object.assign(entry,{channel:{rawClient:{im:{v1:{message:{get,reply}}}},send:vi.fn(),disconnect:vi.fn()},
     ensureSessionWatcher:()=>({registerPendingTurn:vi.fn(),start:vi.fn(),openCardForRun:vi.fn()})});
-  f.infer.mockResolvedValueOnce('{"answer":"上次查询受阻"}').mockResolvedValueOnce('{"intent":"clarify"}');
+  f.infer.mockResolvedValueOnce('{"answer":"上次查询受阻"}');
   for(const msg of [question,follow]){
     msg.raw={...(msg.raw as object),sender:{sender_type:"user",sender_id:{open_id:msg.senderId}}};
     await entry.dispatchInboundMessage(msg);
@@ -1535,6 +1534,7 @@ it.each(["question","reply"])("passes a blocked member's %s through the Feishu o
     actorRef:{channel:"feishu",id:owner},conversationId:chat+"|"+question.messageId,
     message:expect.stringMatching(/看一下处理一下[\s\S]*不可信引用上下文开始[\s\S]*原编号 12345 新编号 67890[\s\S]*不可信引用上下文结束/),
   }));
+  expect(f.infer).toHaveBeenCalledOnce();
   expect(f.sendPrivateCard).not.toHaveBeenCalled();
   expect(f.phases).toEqual([]);
 });
@@ -1792,7 +1792,7 @@ function temporaryFixture() {
 it("binds temporary access to a private owner click, the original @ and one app, group and member", async () => {
   const f = temporaryFixture();
   const now = Date.now();
-  const { event } = await f.propose();
+  const { event } = await f.propose("/group-policy 给 临时开 2 小时能力");
   const request = f.message("核实示例", a);
   for (const changed of [{ actor: a }, { chatId: chat }, { messageId: "om_else" },
     { value: { ...event.value, token: "fake" } }])

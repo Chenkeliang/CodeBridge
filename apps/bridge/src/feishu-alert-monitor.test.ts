@@ -512,14 +512,61 @@ describe("source recovery at the action boundary",()=>{
       closure:{mode:"direct",sourceRef:ref}});
     return {f,msg,original,monitor,opts,read,issue,status,resume,edit,click,close,delivery,permission}
   }
+  it("verifies natural approver instructions without approving a runner step",async()=>{
+    const x=await setup("嗯你按这个流程修复下这单看看。");
+    const reply=await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    expect(x.read).toHaveBeenCalledWith(x.msg.messageId,true);
+    expect(reply?.instructions).toContain("审批人本条原文已核实");
+    expect(reply?.instructions).not.toContain("原文未核实不得");
+    const row=JSON.parse(fs.readFileSync(x.f.statePath,"utf8")).oc_alerts.incidents.om_alert;
+    expect(row.inputSource).toMatchObject({ref:reply?.sourceRef,hash:expect.any(String),proof:expect.any(Object)});
+    expect(reply?.permission).toBeUndefined();
+    expect(x.issue).not.toHaveBeenCalled();
+    expect((await x.monitor.prepareReply(x.msg,x.msg.rootId))?.allowed).toBe(false);
+  });
   it.each(["只查进度","可以结束这次跟进","看看为什么没发货"])("does not guess actions or ask for an approval at ingress: %s",async content=>{
     const x=await setup(content);
     x.read.mockRejectedValue({code:"ECONNRESET"});
     const reply=await x.monitor.prepareReply(x.msg,x.msg.rootId);
     expect(reply?.allowed).toBe(true);expect(reply?.instructions).toContain("未授权");
-    expect(x.read).not.toHaveBeenCalled();expect(x.issue).not.toHaveBeenCalled();
+    expect(x.read).toHaveBeenCalledTimes(3);expect(x.issue).not.toHaveBeenCalled();
+    expect(reply?.instructions).not.toContain("审批人本条原文已核实");
     await expect(x.close("fake-source")).rejects.toThrow();
     expect(x.issue).not.toHaveBeenCalled();
+  });
+  it.each([true,false])("keeps a newer correction across monitors (older GET finishes first: %s)",async olderFirst=>{
+    const x=await setup("请处理这单");
+    const next={...x.msg,messageId:"om_cancel",content:"先不要处理",raw:{message:{content:'{"text":"先不要处理"}'}}};
+    let release!:()=>void;
+    const gate=new Promise<void>(resolve=>{release=resolve});
+    x.read.mockImplementation(async (id:string)=>{
+      if ((id===next.messageId)===olderFirst) await gate;
+      return id===x.msg.messageId ? x.original : {...x.original,messageId:next.messageId,
+        content:next.content,raw:{...x.original.raw,body:next.raw.message}};
+    });
+    const first=x.monitor.prepareReply(x.msg,x.msg.rootId);
+    const second=new FeishuAlertMonitor(x.opts).prepareReply(next,next.rootId);
+    await (olderFirst ? first : second);
+    release();
+    const [older,newer]=await Promise.all([first,second]);
+    expect(newer?.instructions).toContain("审批人本条原文已核实");
+    expect(older?.allowed).toBe(false);
+    expect((await x.monitor.prepareReply(x.msg,x.msg.rootId))?.allowed).toBe(false);
+    expect(JSON.parse(fs.readFileSync(x.f.statePath,"utf8")).oc_alerts.incidents.om_alert.inputSource.messageId).toBe(next.messageId);
+  });
+  it.each(["edited","withdrawn","foreign","nonApprover","denied"])("does not attest an ordinary reply on %s",async problem=>{
+    const x=await setup("请处理这单");
+    if(problem==="edited") x.original.raw.body.content='{"text":"另一单"}';
+    if(problem==="withdrawn") Object.assign(x.original.raw,{deleted:true});
+    if(problem==="foreign") x.original.senderId="ou_other";
+    if(problem==="nonApprover") x.msg.senderId="ou_other";
+    if(problem==="denied") x.read.mockRejectedValue({response:{status:403}});
+    const reply=await x.monitor.prepareReply(x.msg,x.msg.rootId);
+    expect(reply?.allowed).toBe(true);
+    expect(reply?.instructions).not.toContain("审批人本条原文已核实");
+    expect(x.read).toHaveBeenCalledTimes(problem==="nonApprover"?0:1);
+    expect(x.issue).not.toHaveBeenCalled();
+    expect(JSON.parse(fs.readFileSync(x.f.statePath,"utf8")).oc_alerts.incidents.om_alert.inputSource.hash).toBeUndefined();
   });
   it("restores a real proposal only, then requires a fresh post-display decision",async()=>{
     const x=await setup("可以结束这次跟进");
@@ -716,10 +763,11 @@ describe("source recovery at the action boundary",()=>{
   it("silently recovers a transient read and preserves the original attribution",async()=>{
     const x=await setup("可以停止这次跟进了");x.read.mockRejectedValueOnce({response:{status:429,headers:{"retry-after":"1"}}});
     const reply=await x.monitor.prepareReply(x.msg,x.msg.rootId);
-    expect(reply?.sourceRef).toBeTruthy();expect(x.read).not.toHaveBeenCalled();
+    expect(reply?.sourceRef).toBeTruthy();expect(x.read).toHaveBeenCalledTimes(2);
+    expect(reply?.instructions).toContain("审批人本条原文已核实");
     expect((await x.close(reply!.sourceRef!)).status).toBe("dismissed");
-    // Initial read, rate-limited retry, then an independent pre-commit freshness check.
-    expect(x.read).toHaveBeenCalledTimes(3);
+    // Ingress read and retry, independent closure and pre-commit reads.
+    expect(x.read).toHaveBeenCalledTimes(4);
     expect(x.opts.wait).toHaveBeenCalledWith(1000);expect(x.issue).not.toHaveBeenCalled();
   });
   it("respects a throttle beyond the budget and never issues an early card", async()=>{
@@ -784,7 +832,7 @@ describe("source recovery at the action boundary",()=>{
     expect(await x.monitor.prepareReply(nested,nested.rootId)).toMatchObject({topicId:x.msg.rootId,allowed:true});
     const other={...nested,messageId:"om_wrong",rootId:"om_unknown"};
     expect((await x.monitor.prepareReply(other,other.rootId))?.allowed).toBe(false);
-    expect(x.read).not.toHaveBeenCalled();
+    expect(x.read.mock.calls.map(([id])=>id)).toEqual([x.msg.messageId,nested.messageId]);
   });
   it.each(["forbidden","deleted","edited","actor","topic","format","failed"])("does not issue a review for %s",async failure=>{
     const x=await setup(),m=structuredClone(x.original);

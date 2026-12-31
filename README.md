@@ -75,7 +75,7 @@ Send `/status` in a direct message to check the agent and directory. Use `/resum
 
 > “The link for tomorrow’s demo is broken. Can someone take a look?”
 
-1. **Take over.** In a [configured Feishu group](docs/zh-CN/feishu-collaboration.md#专项接管), the owner replies to the case notice to start an investigation.
+1. **Take over.** In a [configured Feishu group](docs/zh-CN/feishu-collaboration.md#专项接管), the owner replies to the case notice with `/takeover` to start an investigation.
 2. **Check privately.** Compare the old link with the new one in a DM. Preview the destination, requester and full reply.
 3. **Decide.** Choose **Send & close** to reply in the original thread or **Close only** to respond yourself.
 

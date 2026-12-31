@@ -45,6 +45,7 @@ interface Incident {
   submitted: boolean;
   active: boolean;
   replies: string[];
+  latestApproverInput?: string;
   runbookPath?: string;
   sourceMessageIds?: string[];
   status?: FeishuAlertStatus;
@@ -743,8 +744,8 @@ export class FeishuAlertMonitor {
       !!installation && message.chatType==="group" && /^ou_\w+$/.test(senderId) && !!expected.body;
     const existing=incident.sourceReview;
     const awaiting=!!existing && ["checking","sent","claimed"].includes(existing.state) && existing.expires>now;
-    // Only actual commands can act at ingress. A normal turn gets a locator
-    // for this exact input; the closure handler must verify it before use.
+    // Verify provenance for ordinary approver turns too. Only explicit commands
+    // may act at ingress; closure still rechecks the live source independently.
     const immediate=dismiss || command;
     const active=this.options.transport;
     let permission:Awaited<ReturnType<FeishuBridge["pendingAlertPermission"]>>;
@@ -754,13 +755,26 @@ export class FeishuAlertMonitor {
     }
     if(command && strict && !permission)return stop("未找到唯一待批的运行步骤，未执行审批。");
     if(immediate && strict && (!bound || !active.readAlertUserMessage))return stop("无法核实这条操作的原始来源，未执行。");
-    const superseding=awaiting && isApprover && isInput && bound;
-    if (active.readAlertUserMessage && (immediate || superseding || (!this.options.reviewIdentity && isInput))) {
+    const ordinary = !immediate && isInput && isApprover && bound;
+    if (ordinary) {
+      // Claim in arrival order, not in the order the native GETs finish.
+      // A later correction supersedes an in-flight instruction even across monitors.
+      let claimed = false;
+      this.updateIncident(incident.alert, item => {
+        if (item.replies.includes(messageId)) return;
+        item.replies.push(messageId);
+        item.latestApproverInput = messageId;
+        claimed = true;
+      });
+      if (!claimed) return stopped();
+    }
+    if (active.readAlertUserMessage && (immediate || ordinary || (!this.options.reviewIdentity && isInput))) {
       const result=await checkOriginal({...expected,content:message.content},
         ()=>active.readAlertUserMessage!(messageId,strict),this.options.wait);
       verified=result.native;
       if(this.options.reviewIdentity){
         const fresh=this.store.read()[chatId]?.incidents[incident.alert.messageId];
+        if (ordinary && fresh?.latestApproverInput !== messageId) return stopped();
         if (!fresh || this.sourceRevision(incident)!==this.sourceRevision(fresh) ||
             binding!==digest([this.options.reviewIdentity(),this.options.config()?.groups.find(g=>g.chatId===chatId)]) ||
             this.options.config()?.enabled===false || this.options.isMaintenance?.() || this.stopped)
@@ -861,9 +875,12 @@ export class FeishuAlertMonitor {
     const confirmation = proposal
       ? `\n【后端待确认清单】${JSON.stringify({ proposalId: proposal.id, incidentIds: proposal.targets.map(item => item.id), displayed: proposal.displayedThrough !== undefined })}。结合本条真实发言判断同意、否定或改变范围；确认用confirm和proposalId，否定/改范围先cancel，普通补充不视为撤销。`
       : "";
-    const sourceInstruction = source?.proof
+    const sourceInstruction = source?.proof && source.hash
+      ? "\n【审批人本条原文已核实】"+JSON.stringify({sourceRef:source.ref,actorId:source.actorId,messageId:source.messageId})+
+        "。仅按本条真实指令明确同意的对象和动作处理。核验本身不代表批准，询问、引用和历史消息不授予新权限。执行前核对当前状态和既有回执，遵守原有工具审批。人工结案仍须携带本条 sourceRef 重新核验。"
+      : source?.proof
       ? "\n【本轮原生消息定位】"+JSON.stringify({sourceRef:source.ref,actorId:source.actorId,messageId:source.messageId})+
-        "。此引用仅定位原话，未授权任何修改。直接答疑或只读核查，无需对方重说。仅当确实要求人工结案，才把引用传给结案工具核验。原文未核实不得据此写入或审批。工具返回待核对时停止，不重试。"
+        "。此引用仅定位原话，未授权任何修改。直接答疑或只读核查。原文由系统核验，不要自行翻查群聊、要求重发或要求开通权限。仅当确实要求人工结案，才把引用传给结案工具核验。原文未核实不得据此写入或审批。工具返回待核对时停止，不重试。"
       : source?.hash
       ? `\n【本条原生输入来源】${JSON.stringify({ sourceRef: source.ref, actorId: source.actorId, messageId: source.messageId })}。人工结案工具必须显式携带这个sourceRef，只依据本条真实发言；旧请求不能换绑成后来消息。`
       : "\n本条消息尚未核实原始内容，只能回答或排查，不得人工结案。";

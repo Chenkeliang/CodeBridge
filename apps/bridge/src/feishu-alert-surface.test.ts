@@ -93,6 +93,31 @@ function fixture() {
 }
 
 describe("alert polling through the active Feishu adapter", () => {
+  it("submits a short owner reply to the bound alert instead of the group grant parser",async()=>{
+    const f=fixture();
+    await f.monitor.tick(); f.advance(); await f.monitor.tick();
+    f.submit.mockClear();
+    const body={content:JSON.stringify({text:"开通"})};
+    const sender={sender_type:"user",sender_id:{open_id:"ou_owner"}};
+    const collaborate=vi.fn(async()=>null);
+    Object.assign(Reflect.get(f.bridge,"options"),{
+      isHostOwner:(id:string)=>id==="ou_owner",groupCommand:()=>true,routeOwner:async()=>true,collaborate
+    });
+    Object.assign(Reflect.get(f.monitor,"options"),{reviewIdentity:()=>"app"});
+    Object.assign(Reflect.get(f.internal.channel as object,"rawClient"),{request:async()=>({code:0,data:{items:[{
+      message_id:"om_short",chat_id:"oc_alerts",root_id:"om_alert",sender:{sender_type:"user",id:"ou_owner"},
+      msg_type:"text",body
+    }]}})});
+    await f.internal.dispatchInboundMessage({messageId:"om_short",chatId:"oc_alerts",chatType:"group",
+      senderId:"ou_owner",rootId:"om_alert",threadId:"omt_topic",rawContentType:"text",mentionedBot:false,
+      content:"开通",raw:{sender,message:body}});
+    expect(collaborate).not.toHaveBeenCalled();
+    expect(f.submit).toHaveBeenCalledOnce();
+    expect(f.submit).toHaveBeenCalledWith(expect.objectContaining({
+      conversationId:"oc_alerts|om_alert",actorRef:{channel:"feishu",id:"ou_owner"},
+      message:expect.stringMatching(/开通[\s\S]*审批人本条原文已核实/),
+    }));
+  });
   it("only skips legacy CardKit conversion for the exact acknowledged group post", async () => {
     const f = fixture();
     const convert = (f.internal.channel as { rawClient: { cardkit: { v1: { card: { idConvert: unknown } } } } }).rawClient.cardkit.v1.card.idConvert;

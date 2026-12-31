@@ -2,6 +2,10 @@
 
 ## Unreleased — source after npm 0.1.0
 
+- Send ordinary Feishu group messages from the host owner directly to the current agent or alert thread. Use `/group-policy` for grants and `/takeover` for case handoff.
+
+- Verify natural-language replies from Feishu alert approvers against the original message before handing them to the agent. Keep read-only investigation available when verification fails.
+
 - Combine personal Feishu reminders in one daily private card. Keep local inbox decisions separate from business approvals. Recheck alert sources without replaying an operation and route ordinary quoted group questions without requiring a technical case.
 
 - Separate personal draft review from permission to send. Check message and comment grants independently, support signed local CLI requests with labeled identifiers, and verify the result after approving a group read.

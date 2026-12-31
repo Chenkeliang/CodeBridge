@@ -740,11 +740,14 @@ export class FeishuBridge {
     const saved = this.collaborationReplies.read();
     const prior = [msg.replyToMessageId, msg.rootId].map(id => id ? saved[this.chatKey(msg.chatId, id)] : undefined).find(Boolean);
     const boundTopic=prior?prior.topic:topicId;
-    const direct=action || this.options.groupCommand?.(msg);
+    // Owner speech belongs to the host or alert thread. Never classify the
+    // arguments of unrelated slash commands as group-management requests.
+    const explicitGroup = /^\/(?:group-policy|group-run|group-confirm|group-check|cap|capabilities|case|escalate|takeover)(?:\s|$)/iu.test(msg.content.trim());
+    const direct=action || ((isDm || !hostOwner || explicitGroup) && this.options.groupCommand?.(msg));
     if (saved[scope]) return;
     const parent = prior && (prior.source === msg.replyToMessageId || prior.reply === msg.replyToMessageId) ? prior : undefined;
-    const natural = !restricted && !direct && collaboration && this.options.routeOwner && hostOwner &&
-      !this.options.isMaintenance?.() && (isDm || msg.mentionedBot || prior || route.replyingToBot || !resolveRequireMention(policy,msg.chatId)) &&
+    const natural = isDm && !restricted && !direct && collaboration && this.options.routeOwner && hostOwner &&
+      !this.options.isMaintenance?.() &&
       await this.options.routeOwner(msg,boundTopic??msg.messageId,parent?.source,parent?.reply);
     if (!isDm && hostOwner && parent && topicId === parent.reply) topicId = parent.topic;
     if (restricted || ((direct || natural) && collaboration)) {
