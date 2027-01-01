@@ -781,6 +781,16 @@ program
           return live && live.accountRef + "/" + live.generation;
         },
         hasActiveFollowup: (chatId, rootId) => tasks?.hasActiveFollowup(chatId, rootId) ?? false,
+        receiptContext: () => {
+          const current = store.get().feishu;
+          const followup = tasks?.activeFollowupIndex();
+          const pending = new Set(workItemStore.listDeliveries("feishu")
+            .map(d => d.conversationId.split("|").slice(0, 2).join("|")));
+          return {
+            appId: current.appId,
+            busy: (chat, root) => !followup || followup(chat, root) || pending.has(chat + "|" + root),
+          };
+        },
         isMaintenance: () => deployment.isMaintenance() || Boolean(connections?.isApplying("feishu")),
         log: (message) => console.log(message),
       }) : undefined;

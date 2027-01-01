@@ -27,6 +27,18 @@ function fixture() {
 }
 
 describe("FeishuAlertMonitor", () => {
+  it("does not submit an already terminal incident whose submitted bit is stale", async () => {
+    const f = fixture();
+    await f.monitor.tick();
+    f.advance();
+    f.transport.readAlertMessages.mockResolvedValueOnce({messages:[f.message()],hasMore:false});
+    const paused = new FeishuAlertMonitor({...f.options, config:()=>({...f.config,maxConcurrent:0})});
+    await paused.tick();
+    await paused.setStatus("oc_alerts","om_alert","resolved","verified recovery");
+    await f.monitor.tick();
+    expect(f.transport.investigateAlert).not.toHaveBeenCalled();
+    expect(f.monitor.listIncidents("oc_alerts")[0]?.status).toBe("resolved");
+  });
   it("keeps a delegated followup investigating without reserving an alert execution slot", async () => {
     const f = fixture(); f.config.maxConcurrent = 1;
     Object.assign(f.options, { hasActiveFollowup: (_chatId: string, rootId: string) => rootId === "om_alert" });
@@ -869,5 +881,124 @@ describe("source recovery at the action boundary",()=>{
     if(cause==="left")x.opts.transport.listManagedChatMembers=async()=>[];
     await x.monitor.handleSourceReview(event);await x.monitor.handleSourceReview(event);
     expect(x.resume).not.toHaveBeenCalled()
+  });
+});
+
+describe("local reviewed alert receipts", () => {
+  async function pending() {
+    const f = fixture();
+    const paused = new FeishuAlertMonitor({...f.options,config:()=>({...f.config,maxConcurrent:0})});
+    await paused.tick();
+    f.advance();
+    f.transport.readAlertMessages.mockResolvedValueOnce({messages:[f.message()],hasMore:false});
+    await paused.tick();
+    const file=f.statePath+".receipts";
+    const state=()=>JSON.parse(fs.readFileSync(f.statePath,"utf8"));
+    const row=()=>state().oc_alerts.incidents.om_alert;
+    const {digest}=await import("./alert-source-review.js");
+    const receipt={messageId:"om_alert",snapshot:digest(row()),checkedAt:f.options.now(),status:"resolved",emoji:"DONE",summary:"已核对完成"};
+    const write=()=>fs.writeFileSync(file,JSON.stringify({appId:"cli_test",chatId:"oc_alerts",receipts:[receipt]}),{mode:0o600});
+    const readAlertReceipts=vi.fn().mockResolvedValue(new Map([["om_alert","DONE"]]));
+    const busy=vi.fn(()=>false);
+    const options={...f.options,receiptContext:()=>({appId:"cli_test",busy}),transport:{...f.transport,readAlertReceipts}};
+    return {f,options,file,write,state,row,receipt,readAlertReceipts,busy};
+  }
+
+  it("commits once, survives restart, and dispatches a different question",async()=>{
+    const x=await pending();
+    x.write();
+    await new FeishuAlertMonitor(x.options).tick();
+    expect(x.row()).toMatchObject({submitted:true,status:"resolved",reactionApplied:{om_alert:"DONE"}});
+    expect(x.row().dismissal).toBeUndefined();
+    expect(fs.existsSync(x.file)).toBe(false);
+    x.write();
+    x.f.advance();
+    x.f.transport.readAlertMessages.mockResolvedValueOnce({messages:[x.f.message("om_next","another")],hasMore:false});
+    await new FeishuAlertMonitor(x.options).tick();
+    expect(x.f.transport.investigateAlert).toHaveBeenCalledOnce();
+    expect(x.f.transport.investigateAlert.mock.calls[0]![0].messageId).toBe("om_next");
+  });
+
+  it.each(["busy","reply","reopened","edited","wrong-bot","insecure","stale","duplicate","manual"])("rejects %s",async problem=>{
+    const x=await pending();
+    if(problem==="busy")x.busy.mockReturnValue(true);
+    if(problem==="stale")x.receipt.checkedAt=0;
+    if(problem==="manual")x.receipt.status="dismissed";
+    if(problem==="wrong-bot")x.readAlertReceipts.mockResolvedValue(new Map());
+    x.write();
+    if(problem==="insecure")fs.chmodSync(x.file,0o644);
+    if(problem==="duplicate"){
+      const d=JSON.parse(fs.readFileSync(x.file,"utf8"));
+      d.receipts.push(x.receipt);
+      fs.writeFileSync(x.file,JSON.stringify(d));
+    }
+    if(["reply","reopened","edited"].includes(problem))x.readAlertReceipts.mockImplementation(async()=>{
+      const s=x.state(),i=s.oc_alerts.incidents.om_alert;
+      if(problem==="reply")i.replies.push("om_new");
+      if(problem==="reopened")i.reopenedAt=x.f.options.now();
+      if(problem==="edited")i.alert.content="other";
+      fs.writeFileSync(x.f.statePath,JSON.stringify(s));
+      return new Map([["om_alert","DONE"]]);
+    });
+    await new FeishuAlertMonitor({...x.options,config:()=>({...x.f.config,maxConcurrent:0})}).tick();
+    expect(x.row().reconciled).toBeUndefined();
+    expect(x.row().submitted).toBe(false);
+  });
+
+  it("defers only the receipt batch on transport failure and recovers without launching it",async()=>{
+    const x=await pending();
+    const setAlertMessageReaction=vi.fn();
+    Object.assign(x.options.transport,{setAlertMessageReaction});
+    Object.assign(x.f.config,{statusReactions:{investigating:"OnIt",resolved:"DONE",blocked:"Sigh",waiting:"OneSecond",no_action:"CrossMark"}});
+    x.write();
+    x.readAlertReceipts.mockRejectedValueOnce(Error("offline"));
+    x.f.transport.readAlertMessages.mockResolvedValueOnce({messages:[x.f.message("om_other","other")],hasMore:false});
+    const m=new FeishuAlertMonitor(x.options);
+    await m.tick();
+    expect(setAlertMessageReaction.mock.calls.some(([id])=>id==="om_alert")).toBe(false);
+    expect(x.f.transport.investigateAlert.mock.calls[0]![0].messageId).toBe("om_other");
+    await m.tick();
+    expect(x.row().status).toBe("resolved");
+    expect(x.f.transport.investigateAlert).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the next batch when it arrives during a receipt lookup",async()=>{
+    const x=await pending();
+    x.write();
+    x.readAlertReceipts.mockImplementationOnce(async()=>{
+      expect(fs.existsSync(x.file)).toBe(false);
+      fs.writeFileSync(x.file,"next",{flag:"wx",mode:0o600});
+      return new Map([["om_alert","DONE"]]);
+    });
+    await new FeishuAlertMonitor(x.options).tick();
+    expect(x.row().status).toBe("resolved");
+    expect(fs.readFileSync(x.file,"utf8")).toBe("next");
+  });
+
+  it("survives expiry during a read without interrupting other work",async()=>{
+    const x=await pending();
+    x.write();
+    x.readAlertReceipts.mockImplementationOnce(async()=>{
+      x.f.advance(73*3600000);
+      return new Map([["om_alert","DONE"]]);
+    });
+    x.f.transport.readAlertMessages.mockResolvedValueOnce({messages:[x.f.message("om_other","other")],hasMore:false});
+    await new FeishuAlertMonitor(x.options).tick();
+    expect(x.row().reconciled).toBeUndefined();
+    expect(x.f.transport.investigateAlert.mock.calls.some(([a])=>a.messageId==="om_other")).toBe(true);
+  });
+
+  it("keeps an operator stop distinct from a recovery and a human dismissal",async()=>{
+    const x=await pending();
+    x.receipt.status="no_action";
+    x.write();
+    const setAlertMessageReaction=vi.fn();
+    const opts={...x.options,config:()=>({...x.f.config,statusReactions:{investigating:"OnIt",resolved:"DONE",blocked:"Sigh",waiting:"OneSecond",no_action:"CrossMark"}}),
+      transport:{...x.options.transport,setAlertMessageReaction}};
+    await new FeishuAlertMonitor(opts).tick();
+    await new FeishuAlertMonitor(opts).tick();
+    expect(x.row().status).toBe("no_action");
+    expect(x.row().dismissal).toBeUndefined();
+    expect(setAlertMessageReaction).not.toHaveBeenCalled();
   });
 });

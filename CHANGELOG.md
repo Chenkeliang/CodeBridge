@@ -2,6 +2,8 @@
 
 ## Unreleased — source after npm 0.1.0
 
+- Reconcile reviewed Feishu alert receipts before dispatch. Skip terminal cases even when an older queue flag still says pending.
+
 - Reconcile Feishu personal inbox items against later replies, prepare drafts for unresolved messages and reuse verified query patterns within existing permissions.
 
 - Preview Feishu routing and scoped access in the local Workbench. Read a bounded message window with macOS authentication, simulate grant decisions and expiry, and export a redacted report without starting a model or posting replies.

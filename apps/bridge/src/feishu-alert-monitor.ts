@@ -6,6 +6,7 @@ import type { FeishuBridge } from "@codebridge/channel-feishu";
 import fs from "node:fs";
 import { matchAlertNotificationRule } from "./alert-notification-rules.js";
 import { matchAlertClosureRule } from "./alert-closure-rules.js";
+import { claimBatch, readBatch } from "./alert-receipts.js";
 import { FEISHU_ALERT_STATUSES, isAlertDismissal, type FeishuAlertStatus } from "@codebridge/channel-feishu";
 import { JsonMapStore, normalizeNotificationNames, type AppConfig } from "@codebridge/core";
 import type { FeishuAlertMessage, FeishuAlertPage, FeishuAlertReply, FeishuMessage, FeishuAlertReaction } from "@codebridge/channel-feishu";
@@ -35,6 +36,7 @@ function reviewToken(r:SourceReview,token:string) {
   return digest([token,r.chatId,r.topicId,r.messageId,r.actorId,r.body,r.nativeRoot,r.binding,r.revision,r.action,r.operationDigest,r.expires]);
 }
 interface Incident {
+  reconciled?: { batch: string; at: number; status: "resolved" | "no_action"; emoji: string };
   sourceReview?: SourceReview;
   alert: FeishuAlertMessage;
   /** Primary approver, kept for older state files; approverOpenIds is authoritative when present. */
@@ -92,6 +94,7 @@ interface GroupState {
 }
 
 export interface FeishuAlertTransport {
+  readAlertReceipts?: FeishuBridge["readAlertReceipts"];
   displayAlertClosure?(chatId: string, topicId: string, sourceMessageId: string, runId: string, text: string, isCurrent: () => boolean, proposalId?: string, incidentRootId?: string): Promise<{ messageId: string; displayedThrough: number } | undefined>;
   readAlertDone?(messageId: string, after?: number): Promise<FeishuAlertReaction | undefined>;
   /** Root message of the thread a message belongs to, so reactions on any thread message map to the incident. */
@@ -170,6 +173,7 @@ export class FeishuAlertMonitor {
     reviewIdentity?: () => string | undefined;
     wait?: (ms:number) => Promise<void>;
     hasActiveFollowup?: (chatId: string, rootId: string) => boolean;
+    receiptContext?: () => { appId: string; busy: (chatId: string, rootId: string) => boolean };
     isMaintenance?: () => boolean;
     now?: () => number;
     log: (message: string) => void;
@@ -286,6 +290,81 @@ export class FeishuAlertMonitor {
     return this.running;
   }
 
+  private async reconcileReceipts() {
+    if (!this.options.receiptContext || this.stopped || this.options.isMaintenance?.()) return;
+    const now = (this.options.now ?? Date.now)();
+    let input;
+    try { input = claimBatch(this.options.statePath, now); }
+    catch (error) {
+      this.options.log("告警对账文件无效，未采纳：" + (error instanceof Error ? error.name : "unknown"));
+      return;
+    }
+    if (!input) return;
+    const {batch, id, file, dev, ino} = input;
+    const cfg = this.options.config();
+    const group = cfg?.groups.find(g => g.chatId === batch.chatId && g.enabled !== false);
+    if (!group || cfg?.enabled === false || this.options.receiptContext().appId !== batch.appId ||
+        !this.options.transport.readAlertReceipts) {
+      try { fs.renameSync(file, file+"."+id+".rejected"); }
+      catch { this.options.log("告警对账文件归档失败"); }
+      return;
+    }
+    const stopped = () => this.stopped || !!this.options.isMaintenance?.();
+    const binding = digest([this.options.reviewIdentity?.(), group]);
+    const keys = batch.receipts.map(r => r.messageId);
+    let native;
+    try {
+      native = await this.options.transport.readAlertReceipts(batch.appId, keys, stopped);
+    } catch {
+      this.options.log("告警对账查询失败，仅暂缓本批，下轮重试");
+      return { chat: batch.chatId, ids: new Set(keys) };
+    }
+    const current = this.options.config();
+    const live = current?.groups.find(g => g.chatId === batch.chatId && g.enabled !== false);
+    if (stopped() || current?.enabled === false || !live || binding !== digest([this.options.reviewIdentity?.(),live])) return;
+    const context = this.options.receiptContext();
+    const committedAt = (this.options.now ?? Date.now)();
+    try {
+      const check = readBatch(file, committedAt);
+      if (context.appId !== batch.appId || check?.id !== id || check.ino !== ino || check.dev !== dev)
+        return {chat:batch.chatId,ids:new Set(keys)};
+    } catch {
+      this.options.log("告警对账文件在核验期间失效，本轮不处理");
+      return {chat:batch.chatId,ids:new Set(keys)};
+    }
+    // No await between checking live work and committing the accepted subset.
+    const accepted: string[] = [];
+    this.store.update(all => {
+      const incidents = all[batch.chatId]?.incidents;
+      for (const receipt of batch.receipts) {
+        const key = receipt.messageId, item = incidents?.[key];
+        if (!item || native.get(key) !== receipt.emoji || item.alert.chatId !== batch.chatId || item.alert.messageId !== key ||
+            item.alert.senderType !== "app" || !group.senderAppIds.includes(item.alert.senderId) ||
+            !approversOf(group).includes(item.ownerOpenId) || item.active || item.dismissal ||
+            item.reopenedAt !== undefined || item.inputSource || item.latestApproverInput || item.replies.length ||
+            item.awaitingReplyDispatch || item.sourceReview || item.closureProposal || item.ruleClosure ||
+            item.followupNoticeSource || item.reconciled || TERMINAL_STATUSES.has(item.status ?? "") ||
+            (item.submitted && item.status === "investigating") ||
+            (item.sourceMessageIds && (item.sourceMessageIds.length !== 1 || item.sourceMessageIds[0] !== key)) ||
+            Math.max(item.alert.createdAt,item.lastSeen,item.statusAt ?? 0) > receipt.checkedAt ||
+            digest(item) !== receipt.snapshot || context.busy(batch.chatId,key)) continue;
+        item.status = receipt.status;
+        item.submitted = true;
+        item.statusAt = committedAt;
+        item.summary = receipt.summary;
+        item.reconciled = {batch:id,at:committedAt,status:receipt.status,emoji:receipt.emoji};
+        (item.reactionApplied ??= {})[key] = receipt.emoji;
+        accepted.push(key);
+      }
+      return all;
+    });
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.dev === dev && stat.ino === ino) fs.renameSync(file, file + "." + id + ".processed");
+    } catch { this.options.log("告警对账已落盘，归档未确认，请按批次核对"); }
+    this.options.log(`告警回执对账 ${id}，采纳 ${accepted.length}，跳过 ${batch.receipts.length - accepted.length}`);
+  }
+
   private async poll(): Promise<void> {
     const config = this.options.config();
     if (!config || this.stopped || this.options.isMaintenance?.()) return;
@@ -300,6 +379,7 @@ export class FeishuAlertMonitor {
     }
     if (this.stopped || this.options.isMaintenance?.()) return;
     await this.reconcileOwnerReactions(config);
+    let deferred = await this.reconcileReceipts();
     for (const state of Object.values(this.store.read())) {
       for (const incident of Object.values(state.incidents).filter(item => item.ruleClosure && !item.dismissal)) {
         await this.completeRuleClosure(incident)
@@ -367,12 +447,13 @@ export class FeishuAlertMonitor {
     this.purgeExpiredIncidents(config);
     for (const [chatId, state] of Object.entries(this.store.read())) {
       for (const incident of Object.values(state.incidents)) {
+        if (deferred?.chat === chatId && deferred.ids.has(incident.alert.messageId)) continue;
         if (!incident.status && !incident.submitted) {
           this.updateIncident(incident.alert, (item) => { item.status = "investigating"; item.summary = "已接收，等待按 SKILL 分类"; });
           incident.status = "investigating";
         }
         if (!incident.status) continue;
-        const emoji = this.statusEmoji(incident.status);
+        const emoji = this.statusEmoji(incident.status, incident);
         const pendingReaction = emoji && (incident.sourceMessageIds ?? [incident.alert.messageId]).some((id) => incident.reactionApplied?.[id] !== emoji);
         const pendingNotice = (!incident.ruleClosure || incident.ruleClosure.error) && !incident.followupNoticeSource && ["waiting", "blocked"].includes(incident.status)
           && incident.ownerNotice !== this.noticeKey(incident);
@@ -383,16 +464,23 @@ export class FeishuAlertMonitor {
     if (config.enabled === false) return;
     for (const target of config.groups.filter((group) => group.enabled !== false)) {
       const state = this.store.read()[target.chatId];
-      for (const incident of Object.values(state?.incidents ?? {}).filter((item) => !item.submitted)) {
+      for (const incident of Object.values(state?.incidents ?? {}).filter((item) => !item.submitted && !TERMINAL_STATUSES.has(item.status ?? ""))) {
         if (active >= config.maxConcurrent || this.stopped || this.options.isMaintenance?.()) return;
         // A removed sender or changed owner must not run a previously queued task.
+        if (!deferred) deferred = await this.reconcileReceipts();
+        if (deferred?.chat === target.chatId && deferred.ids.has(incident.alert.messageId)) continue;
+        const live = this.store.read()[target.chatId]?.incidents[incident.alert.messageId];
+        if (!live || live.submitted || live.active || live.dismissal || TERMINAL_STATUSES.has(live.status ?? "") ||
+            this.sourceRevision(live) !== this.sourceRevision(incident)) continue;
         const currentConfig = this.options.config();
         const currentTarget = currentConfig?.enabled === false ? undefined : currentConfig?.groups.find((group) => group.chatId === target.chatId);
         if (!currentTarget?.senderAppIds.includes(incident.alert.senderId) || !approversOf(currentTarget).includes(incident.ownerOpenId)) continue;
         try {
           const instructions = ALERT_INVESTIGATION_INSTRUCTIONS + this.runbookInstructions(incident.runbookPath) + this.historyInstructions(incident) + this.reactionInstructions(incident);
           await this.setStatus(incident.alert.chatId, incident.alert.messageId, "investigating", "正在按本群告警矩阵排查并核对处理条件");
-          if (this.store.read()[incident.alert.chatId]?.incidents[incident.alert.messageId]?.dismissal) continue;
+          const ready = this.store.read()[incident.alert.chatId]?.incidents[incident.alert.messageId];
+          if (!ready || ready.dismissal || ready.active || ready.submitted || ready.status !== "investigating" ||
+              this.stopped || this.options.isMaintenance?.()) continue;
           await this.options.transport.investigateAlert(incident.alert, this.currentApprovers(incident), instructions);
           if (this.store.read()[incident.alert.chatId]?.incidents[incident.alert.messageId]?.dismissal) {
             await this.options.transport.cancelAlertInvestigation?.(incident.alert.chatId, incident.alert.messageId);
@@ -974,7 +1062,9 @@ export class FeishuAlertMonitor {
     }
   }
 
-  private statusEmoji(status: FeishuAlertStatus): string | undefined {
+  private statusEmoji(status: FeishuAlertStatus, row: Incident): string | undefined {
+    if (row.reconciled?.at === row.statusAt && row.reconciled?.status === status)
+      return row.reconciled.emoji;
     const mapping = this.options.config()?.statusReactions;
     return status === "dismissed" ? (mapping ? "DONE" : undefined) : mapping?.[status];
   }
@@ -1448,7 +1538,7 @@ export class FeishuAlertMonitor {
       return Boolean(latest && !latest.dismissal && !latest.followupNoticeSource && this.noticeKey(latest) === key);
     };
     const mapping = this.options.config()?.statusReactions;
-    const emoji = this.statusEmoji(incident.status);
+    const emoji = this.statusEmoji(incident.status, incident);
     const noticeKey = this.noticeKey(incident);
     const needsNotice = (!incident.ruleClosure || incident.ruleClosure.error) && !incident.followupNoticeSource && ["waiting", "blocked"].includes(incident.status) && incident.ownerNotice !== noticeKey;
     if (!["waiting", "blocked"].includes(incident.status)) {

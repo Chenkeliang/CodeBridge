@@ -100,4 +100,6 @@ pnpm run start --web
 
 ## 深入了解
 
+已在其他流程核实的告警可通过[本机回执对账](docs/zh-CN/feishu-alert-triage.md#本机回执对账)退出待派发队列。机器人表情本身不授予审批权。
+
 [文档导航](docs/README.md) · [配置示例](examples/config.full.yaml) · [架构与扩展](docs/orchestration/architecture.md) · [贡献指南](CONTRIBUTING.md) · [更新记录](CHANGELOG.md) · [MIT 许可](LICENSE)

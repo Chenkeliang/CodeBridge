@@ -100,4 +100,6 @@ The [macOS deployment guide](docs/zh-CN/safe-deployment.md) explains how to upda
 
 ## Learn more
 
+For alerts handled outside the running agent, see [reconciling reviewed Feishu receipts](docs/zh-CN/feishu-alert-triage.md#本机回执对账). A bot reaction alone never grants approval.
+
 [Documentation](docs/README.md) · [Example configuration](examples/config.full.yaml) · [Architecture](docs/orchestration/architecture.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

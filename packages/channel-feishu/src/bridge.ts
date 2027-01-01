@@ -5,6 +5,7 @@ import { canonicalSlashCommand, parseNativeSessionCommand } from "@codebridge/co
 import type { FeishuAlertMessage, FeishuAlertPage, FeishuAlertReply, FeishuAlertReaction } from "./alert-types.js";
 import { isAlertDismissal } from "./alert-types.js";
 import { clearOwnedReaction, setAlertReaction, findHumanDoneReaction } from "./alert-reactions.js";
+import { readBotReceipts } from "./alert-receipts.js";
 import { escapeGroupPostMentions, groupPostReply, groupPostUuid } from "./group-post-reply.js";
 import {
   formatMentionGuidance,
@@ -2395,6 +2396,11 @@ export class FeishuBridge {
     const item = response.data?.items?.[0];
     if (!item?.chat_id) return undefined;
     return { chatId: item.chat_id, rootId: item.root_id || item.message_id || messageId };
+  }
+
+  async readAlertReceipts(appId: string, ids: string[], stopped: () => boolean) {
+    if (!this.channel || appId !== this.config.feishu.appId) throw Error("告警应用已变更");
+    return readBotReceipts(this.channel.rawClient, appId, ids, stopped);
   }
 
   async readAlertDone(messageId: string, after?: number): Promise<FeishuAlertReaction | undefined> {
